@@ -12,8 +12,7 @@ import re
 import signal
 import sys
 
-# how the run ended, among the notes in the first line of the link's run.txt. The second one is what is kept of a note
-# that goes on with where the game was
+# how the run ended, among the notes in the first line of the link's run.txt
 RUN_END_RE = re.compile(r"^the run (?:stopped|ended|was interrupted|was still going)\b")
 # a time limit's or an interrupt's note goes on with where the game was at
 # that moment ("...: at the time limit it was in ...") or with "(stopped;
@@ -182,9 +181,9 @@ def frame_table(rows, whole=False):
     """the frames' table for a person: a heading and a row a frame, the
     first FRAME_ROWS_FIRST and the last FRAME_ROWS_LAST of a longer run
     (every row when whole).
-    A row says when the frame is black, or when a non-black frame is the
-    same picture as the row before (the same checksum: nothing moved, or
-    the game stood still)"""
+    A row says when the frame is black, or when a non-black frame has the
+    same checksum as the row before. Different pictures can share a
+    checksum, and the picture can change between samples."""
     if not rows:
         return []
     lines = ["%7s  %9s  %9s  %-17s  %s" % ("frame", "seconds", "a second", "not black", "checksum")]
@@ -331,7 +330,7 @@ def run_end(text):
 def run_end_lines(end, log):
     """Return the run_end note and any explanation the log supports.
     Missing physics values can explain a memory fault at the first level,
-    but only the link can identify where the fault occurred. Also recognise
+    but only the link can identify where the fault occurred. Also recognize
     a window close followed by SIGINT and a run stopped by its time limit."""
     if not end:
         return []

@@ -37,7 +37,7 @@ public class ButtonsPageTest {
         return line(wanted).text.contains("text " + R.string.press_button);
     }
 
-    // Whether a line shows this button of the controller. The stand-in texts have the place of each name in it.
+    // Returns true if the line shows this named controller button. The stand-in numbers the names from A, starting at zero.
     private boolean shows(ConsoleButton wanted, int button) {
         return line(wanted).text.endsWith("name " + (button - BUTTON_A) + "]");
     }
@@ -51,10 +51,10 @@ public class ButtonsPageTest {
     private boolean press(int device, int code) {
         assert page.isShowing();
         int before = page.passedOn;
-        page.dispatchKeyEvent(new KeyEvent(device, ACTION_DOWN, code));
+        page.dispatchKeyEvent(new KeyEvent(device, KeyEvent.ACTION_DOWN, code));
         boolean kept = page.passedOn == before;
         assert page.isShowing();
-        page.dispatchKeyEvent(new KeyEvent(device, ACTION_UP, code));
+        page.dispatchKeyEvent(new KeyEvent(device, KeyEvent.ACTION_UP, code));
         return kept;
     }
 
@@ -64,6 +64,8 @@ public class ButtonsPageTest {
         return page.dispatchGenericMotionEvent(new MotionEvent(controller).with(AXIS_BRAKE, left).with(AXIS_GAS, right));
     }
 
+    // Check the saved text. It has each of the console's buttons that the player changed, with Android's code for the
+    // button that stands for it now (ButtonChoice.text).
     private void saved(String text) {
         assert values.get(SAVED).equals(text) : values;
         assert ButtonsPage.saved(Preferences.in(values)).text().equals(text);
@@ -96,7 +98,7 @@ public class ButtonsPageTest {
         assert !pull(CONTROLLER, .3f, 0) && waits(ConsoleButton.BLACK);
         assert pull(CONTROLLER, .7f, 0);
         saved("BLACK=104 LEFT_TRIGGER=103");
-        // Some controllers send the trigger's key behind the axis. It finds no line that waits.
+        // Some controllers send a key event after the trigger axis event, when no row is waiting for a key.
         assert !press(CONTROLLER, BUTTON_L2);
         line(ConsoleButton.X).tap();
         assert press(CONTROLLER, BUTTON_R2);
@@ -107,7 +109,7 @@ public class ButtonsPageTest {
 
     // A trigger that is down when a line begins to wait has to be let go before it can answer.
     private void heldTriggers() {
-        // The page opens and finds both triggers of the first controller held.
+        // Both triggers of the first controller are held before the page opens. Its first events show neither at rest.
         page = open();
         line(ConsoleButton.Y).tap();
         assert !pull(CONTROLLER, .8f, .8f) && !pull(CONTROLLER, 1, .9f);
@@ -128,7 +130,7 @@ public class ButtonsPageTest {
         assert !pull(CONTROLLER, 1, 1) && !pull(SECOND_CONTROLLER, 0, 1) && waits(ConsoleButton.A);
 
         // A trigger that is a key and held sends its press again and again.
-        KeyEvent held = new KeyEvent(SECOND_CONTROLLER, ACTION_DOWN, BUTTON_L2);
+        KeyEvent held = new KeyEvent(SECOND_CONTROLLER, KeyEvent.ACTION_DOWN, BUTTON_L2);
         held.repeats = 1;
         page.dispatchKeyEvent(held);
         assert waits(ConsoleButton.A);
@@ -141,7 +143,8 @@ public class ButtonsPageTest {
         // The page passes direction keys and the phone's own buttons to Android.
         // Neither answers the waiting line.
         assert !press(CONTROLLER, KEYCODE_DPAD_DOWN) && !press(PHONE, BUTTON_A) && waits(ConsoleButton.B);
-        // The controller's Back is the answer of a line that waits, and the page stays open.
+        // The controller's Back answers the waiting line and leaves the page open.
+        // Pads.button treats it as Select, so the saved code is 109.
         assert press(CONTROLLER, KEYCODE_BACK) && page.isShowing() && !waits(ConsoleButton.B);
         saved("B=109 BACK=97");
         // A second tap ends the waiting, and then the same button leaves.

@@ -19,10 +19,13 @@
 
    For the last two kinds, count both the settings and the draws they
    could affect. Skip a blend factor when blending is off, for example,
-   and skip a stage's settings when the program reads no texel there.
+   and skip a stage's settings when it has no texture or its mode is
+   not one that reads texels. The report does not check whether the
+   pixel stage accepts that mode on that stage.
 
    A draw that reads a state the game has not set yet is counted apart. The
-   tables start at 0 (but for the colour channels, all written), and the
+   tables start at 0 (but for the color channels, all written, and a line's
+   width of one pixel), and the
    console's device starts with values of its own; whether 0 is the same there
    is for the reader of the list to say, state by state.
 
@@ -37,11 +40,12 @@
    state tables in those files. It expects a reference for a state
    classified as read and none for a state classified as ignored.
    The check also matches writes. It skips HOW_PROGRAM because the
-   setter copies those words into the pixel program by number.
+   setter copies those words into the pixel program or its separate
+   final combiner constants.
 
-   The list is written when the program ends. A run that is stopped (a function
-   the port does not have, a fault, a signal) runs no exit-time function, so a
-   list that goes to a file is also written anew every so many draws
+   The list is written when the program ends. A missing function, a fault
+   or a signal can stop the run without calling the exit-time functions.
+   A list that goes to a file is also written anew every so many draws
    (HALO2_PORT_PASSED_OVER_EVERY: unset a million, 0 at the end alone). */
 
 #define _GNU_SOURCE
@@ -66,12 +70,12 @@ enum
 	HOW_FACTOR,      /* read: a blend factor port_factor knows */
 	HOW_OPERATION,   /* read: a blend operation port_pixel_begin knows */
 	HOW_STENCIL,     /* read: a stencil operation port_pixel_stencil_word knows */
-	HOW_CULL,        /* read: none, or one of the two turns */
-	HOW_FRONT,       /* read: one of the two turns */
+	HOW_CULL,        /* read: none, clockwise or counterclockwise */
+	HOW_FRONT,       /* read: clockwise or counterclockwise */
 	HOW_DEPTH,       /* read: off, on z, on w */
 	HOW_CLIP,        /* read: 0, bit 0, 0x10 */
 	HOW_ADDRESS,     /* read: wrap, mirror, clamp, border */
-	HOW_FILTER,      /* read: point, linear, the filter along a slant */
+	HOW_FILTER,      /* read: point (1), linear (2), anisotropic (3) */
 	HOW_MIP,         /* read: none, point, linear */
 	HOW_KILL,        /* 0 disables the test. 4 discards pixels whose filtered alpha rounds to byte 0. */
 	HOW_PROGRAM,     /* a word of the pixel program set as a state: goes into the program */
@@ -142,13 +146,15 @@ static struct port_passed_rule const port_passed_render_rules[] = {
 	{ D3DRS_DEPTHCLIPCONTROL, HOW_CLIP, 0, "D3DRS_DEPTHCLIPCONTROL" },
 	{ D3DRS_STIPPLEENABLE, HOW_SWITCH, 0, "D3DRS_STIPPLEENABLE" },
 	{ D3DRS_FOGENABLE, HOW_SWITCH, 0, "D3DRS_FOGENABLE" },
-	/* the device runs vertex programs alone: no lighting of its own, and
-	   the program's second colour always reaches the pixel program */
+	/* The device runs vertex programs alone and does no lighting of its own.
+	   It passes the second color to the pixel program. With two-sided lighting
+	   on, back-facing triangles use the second back color instead. */
 	{ D3DRS_LIGHTING, HOW_FIXED, 0, "D3DRS_LIGHTING" },
 	{ D3DRS_SPECULARENABLE, HOW_FIXED, 1, "D3DRS_SPECULARENABLE" },
 	{ D3DRS_POINTSPRITEENABLE, HOW_SWITCH, 0, "D3DRS_POINTSPRITEENABLE" },
-	/* port_point_triangles always takes point size from the vertex
-	   program. Public console tests find the same with point scaling on.
+	/* port_point_triangles takes point size from the vertex program.
+	   If the program writes no size, the port supplies one pixel.
+	   Public console tests find the same with point scaling on.
 	   They vary factor A. We treat B and C alike because all three enter
 	   the same sum. With scaling off the console uses a fixed size, so
 	   count point draws with scaling off. The game enables scaling for
@@ -204,7 +210,7 @@ static struct port_passed_rule const port_passed_stage_rules[] = {
 	{ D3DTSS_BUMPENVMAT10, HOW_ANY, 0, "D3DTSS_BUMPENVMAT10" },
 	{ D3DTSS_TEXCOORDINDEX, HOW_OWN, 0, "D3DTSS_TEXCOORDINDEX" },
 	{ D3DTSS_BORDERCOLOR, HOW_ANY, 0, "D3DTSS_BORDERCOLOR" },
-	/* the key colour matters with a key operation alone, which has its
+	/* the key color matters with a key operation alone, which has its
 	   own row */
 	{ D3DTSS_COLORKEYCOLOR, HOW_FIXED, 0, "D3DTSS_COLORKEYCOLOR" }
 };
@@ -242,14 +248,15 @@ static struct
 	unsigned long draws, clears;
 	unsigned long draws_no_program, draws_no_program_textured;
 	unsigned long draws_compare_word;
-	/* draws with fog on whose pixel program reads the fog register, and of
-	   them those whose vertex program wrote no fog output (the count of
-	   such vertices as it stood at the draw before) */
+	/* Draws with fog on whose pixel program reads the fog register, and
+	   those among them for which the count of vertices without fog output
+	   differs from the previous draw's count. The last field holds the previous count.
+	   A vertex finished after the check can count toward the next draw. */
 	unsigned long draws_fog, draws_fog_unwritten, fog_unwritten_seen;
 	unsigned long clear_flags[256], clears_other_bits;
 	/* draws counted once per stage with a color sign, by the format of the
 	   texture the stage reads (carried out for every one but a depth) */
-	unsigned long sign_draws[256];
+	unsigned long sign_stages[256];
 	/* draws with a nonzero slope and depth offset enabled on w.
 	   Only the constant offset contributes to the pixel's w. */
 	unsigned long draws_slope_on_w;
@@ -266,7 +273,7 @@ static int port_passed_reads(struct port_passed_rule const *rule)
 		rule->how != HOW_UNUSED;
 }
 
-/* Return 1 if the blend factor uses the constant colour or its alpha. */
+/* Return 1 if the blend factor uses the constant color or its alpha. */
 static inline __attribute__((always_inline)) int port_passed_constant_factor(DWORD factor)
 {
 	return factor >= D3DBLEND_CONSTANTCOLOR && factor <= D3DBLEND_INVCONSTANTALPHA;
@@ -334,6 +341,15 @@ static void port_passed_not_written(void)
 	port_graphics_note("graphics: the list of what the device passes over (HALO2_PORT_PASSED_OVER) could not be written");
 }
 
+/* Notes that a state has a value of the device's before the game sets one, so
+   a draw that reads it is not one that the game forgot. */
+static void port_passed_set_by_device(unsigned state)
+{
+	port_passed.render[state].sets = 1;
+	port_passed.render[state].sets_by[PASSED_DONE] = 1;
+	port_passed.render_unset--;
+}
+
 /* Initializes the report on the first call and returns 1 if reporting is
    on, 0 otherwise. Each state listed in the tables gets its rule.
    Other states keep a null rule. */
@@ -369,11 +385,11 @@ int port_passed_read(void)
 			port_passed.stage[stage][port_passed_stage_rules[i].state].rule = &port_passed_stage_rules[i];
 			port_passed.stage_unset[stage] += (unsigned)port_passed_reads(&port_passed_stage_rules[i]);
 		}
-	/* the one state the device sets itself when it is made (every colour
-	   channel written: graphics_device.c) is not one the game left unset */
-	port_passed.render[D3DRS_COLORWRITEENABLE].sets = 1;
-	port_passed.render[D3DRS_COLORWRITEENABLE].sets_by[PASSED_DONE] = 1;
-	port_passed.render_unset--;
+	/* Two states have a value before the game sets one: the device writes
+	   every color channel (graphics_device.c), and lines are one pixel wide
+	   (graphics_state.c). */
+	port_passed_set_by_device(D3DRS_COLORWRITEENABLE);
+	port_passed_set_by_device(D3DRS_LINEWIDTH);
 	port_passed.ready = 1;
 	port_passed_on = 1;
 	atexit(port_passed_at_exit);
@@ -471,8 +487,6 @@ static DWORD port_passed_switch(DWORD state)
 	}
 }
 
-enum { PASSED_LINE_PRIMITIVE = 3 };
-
 /* Extract the stage's five-bit texture mode from the current pixel program. */
 static inline __attribute__((always_inline)) DWORD port_passed_texture_mode(unsigned stage)
 {
@@ -480,15 +494,13 @@ static inline __attribute__((always_inline)) DWORD port_passed_texture_mode(unsi
 }
 
 /* Decides whether a render state applies to this draw once the caller
-   has checked its switch. Line width counts for lines, point settings
-   for points, blend color for constant blend factors and fog color for
-   programs that read the fog register. The shadow function counts for
-   a depth texture on any stage with a nonzero texture mode. */
+   has checked its switch. Point settings count for points, blend color
+   for constant blend factors and fog color for programs that read the
+   fog register. The shadow function counts for a depth texture on any
+   stage with a nonzero texture mode. */
 static int port_passed_draw_reads(DWORD state, D3DPRIMITIVETYPE primitive)
 {
 	unsigned stage;
-	if (state == D3DRS_LINEWIDTH)
-		return primitive == D3DPT_LINELIST || primitive == D3DPT_LINESTRIP || (DWORD)primitive == PASSED_LINE_PRIMITIVE;
 	if (state == D3DRS_POINTSPRITEENABLE || state == D3DRS_POINTSCALEENABLE)
 		return primitive == D3DPT_POINTLIST;
 	if (state == D3DRS_BLENDCOLOR)
@@ -510,21 +522,21 @@ static int port_passed_draw_reads(DWORD state, D3DPRIMITIVETYPE primitive)
 	return 0;
 }
 
-/* Decides whether a texture stage uses this state in its current mode.
-   Mode 6 uses the 2 by 2 matrix to offset the coordinates. Only mode 2
-   counts the W address mode. Border color counts if U, V or, in mode 2,
-   W uses border addressing (4). */
+/* Decides whether the report counts this state for a texture stage in its
+   current mode. PORT_MODE_BUMP moves the coordinates by the 2 by 2 matrix.
+   The address mode for W counts in PORT_MODE_VOLUME alone. The border color
+   counts if U, V or, in that mode, W uses border addressing. */
 static int port_passed_stage_reads(unsigned stage, unsigned state, DWORD mode)
 {
 	if (state == D3DTSS_ADDRESSW)
-		return mode == 2;
+		return mode == PORT_MODE_VOLUME;
 	if (state == D3DTSS_BUMPENVMAT00 || state == D3DTSS_BUMPENVMAT01 || state == D3DTSS_BUMPENVMAT11 ||
 		state == D3DTSS_BUMPENVMAT10)
-		return mode == 6;
+		return mode == PORT_MODE_BUMP;
 	if (state == D3DTSS_BORDERCOLOR)
 		return D3D__TextureState[stage][D3DTSS_ADDRESSU] == D3DTADDRESS_BORDER ||
 			D3D__TextureState[stage][D3DTSS_ADDRESSV] == D3DTADDRESS_BORDER ||
-			(mode == 2 && D3D__TextureState[stage][D3DTSS_ADDRESSW] == D3DTADDRESS_BORDER);
+			(mode == PORT_MODE_VOLUME && D3D__TextureState[stage][D3DTSS_ADDRESSW] == D3DTADDRESS_BORDER);
 	return 1;
 }
 
@@ -534,7 +546,8 @@ static void port_passed_draw_kinds(void)
 	/* the fog factor is the vertex program's fog output; a program that
 	   writes none leaves it 1, no fog (graphics_program.c), as the public
 	   description of such vertex programs has it. A game that meant fog
-	   there gets none, so the draws that read it then are counted */
+	   there gets none. Count draws that read fog when the number of vertices
+	   without fog output differs from the count at the previous check. */
 	if (port_graphics.has_pixel_shader_program && D3D__RenderState[D3DRS_FOGENABLE] &&
 		port_pixel_reads_fog(&port_graphics.pixel_shader_program))
 	{
@@ -559,34 +572,38 @@ static void port_passed_draw_kinds(void)
 		port_passed.draws_compare_word++;
 }
 
-/* whether the draw reads a render state: its switch, if it has one, is on */
+/* Returns true if the render state applies to this draw and its switch,
+   if any, is on. The report includes states the drawing code ignores. */
 static int port_passed_state_in_use(unsigned state, D3DPRIMITIVETYPE primitive)
 {
 	DWORD const under = port_passed_switch(state);
 	return (!under || D3D__RenderState[under]) && port_passed_draw_reads(state, primitive);
 }
 
-/* counts the draw for each render state it reads whose value the device passes over, or that the game has not set */
+/* Counts this draw for each applicable render state with an unsupported
+   value. It also counts states the drawing code reads before the game
+   first sets them. */
 static void port_passed_draw_states(D3DPRIMITIVETYPE primitive)
 {
 	unsigned state;
-	if (port_passed.render_wrong)
-		for (state = 0; state < PORT_RENDER_STATE_COUNT; state++)
-			if (port_passed.render[state].sets && port_passed.render[state].now_kind >= PASSED_VALUE &&
-				port_passed_state_in_use(state, primitive))
-				port_passed_drawn(&port_passed.render[state]);
-	/* a read state the game has not set yet: the drawing code reads the
-	   table's 0 there, where the console's device has a value of its own
-	   from the start */
-	if (port_passed.render_unset)
-		for (state = 0; state < PORT_RENDER_STATE_COUNT; state++)
-			if (!port_passed.render[state].sets && port_passed_reads(port_passed.render[state].rule) &&
-				port_passed_state_in_use(state, primitive))
-				port_passed.render[state].unset_draws++;
+	if (!port_passed.render_wrong && !port_passed.render_unset)
+		return;
+	for (state = 0; state < PORT_RENDER_STATE_COUNT; state++)
+	{
+		struct port_passed_row *row = &port_passed.render[state];
+		int const count = row->sets ? port_passed.render_wrong && row->now_kind >= PASSED_VALUE :
+			port_passed.render_unset && port_passed_reads(row->rule);
+		if (!count || !port_passed_state_in_use(state, primitive))
+			continue;
+		if (row->sets)
+			port_passed_drawn(row);
+		else
+			row->unset_draws++;
+	}
 }
 
 /* Count this draw for unsupported settings and states read before their
-   first set on this stage. Also count draws with a color sign by texture
+   first set on this stage. Count each stage with a color sign by texture
    format. Skip the stage if it has no texture or its mode reads no texel. */
 static void port_passed_draw_stage(unsigned stage)
 {
@@ -596,7 +613,7 @@ static void port_passed_draw_stage(unsigned stage)
 	if (!texture || !port_pixel_mode_reads(mode))
 		return;
 	if (D3D__TextureState[stage][D3DTSS_COLORSIGN] >> 28)
-		port_passed.sign_draws[(texture->Format >> 8) & 0xff]++;
+		port_passed.sign_stages[(texture->Format >> 8) & 0xff]++;
 	if (!port_passed.stage_wrong && !port_passed.stage_unset[stage])
 		return;
 	for (state = 0; state < PORT_TEXTURE_STATE_COUNT; state++)
@@ -637,7 +654,7 @@ void port_passed_clear(DWORD flags)
 		return;
 	port_passed.clears++;
 	port_passed.clear_flags[flags & 0xff]++;
-	/* the colour's four channels, the depth and the stencil are the bits
+	/* the color's four channels, the depth and the stencil are the bits
 	   the clear knows (graphics_target.c) */
 	if (flags & ~0xf3u)
 		port_passed.clears_other_bits++;
@@ -775,7 +792,8 @@ static void port_passed_unset_write(FILE *file, int stage, unsigned state, struc
 		"a value its reader knows" : "no value its reader knows", row->unset_draws, row->sets);
 }
 
-/* A single unsupported setting puts the entire row in the first group. */
+/* Returns true if the game ever set this state to a value the device does not
+   carry out. One such setting puts the entire row in the report's first group. */
 static int port_passed_unsupported(struct port_passed_row const *row)
 {
 	return row->sets_by[PASSED_VALUE] || row->sets_by[PASSED_OVER];
@@ -846,10 +864,10 @@ static void port_passed_calls_write(FILE *file)
 {
 	port_passed_bytes_write(file, "clears by the low byte of their flags", port_passed.clear_flags);
 	fprintf(file, "passed over\tclears with a bit the clear does not know\t%lu\n", port_passed.clears_other_bits);
-	port_passed_bytes_write(file, "draws under a colour sign by the format of the texture read", port_passed.sign_draws);
+	port_passed_bytes_write(file, "stages under a color sign by the format of the texture read", port_passed.sign_stages);
 	fprintf(file, "passed over\tdraws with the depth offset's slope set while the depth test is on w (the slope is not "
 		"read there)\t%lu\n", port_passed.draws_slope_on_w);
-	fprintf(file, "passed over\tdraws with no pixel program (the vertex colour alone is drawn), of them with a texture "
+	fprintf(file, "passed over\tdraws with no pixel program (the vertex color alone is drawn), of them with a texture "
 		"on stage 0\t%lu, %lu\n", port_passed.draws_no_program, port_passed.draws_no_program_textured);
 	fprintf(file, "passed over\tdraws whose pixel program has a compare word (no texture mode the device runs reads it)"
 		"\t%lu\n", port_passed.draws_compare_word);
@@ -876,14 +894,14 @@ static void port_passed_undrawn_write(FILE *file)
 		"drawn (an attribute type not read)\t%lu; %lu\n", port_target_counts.undrawn, undrawn);
 	fprintf(file, "passed over\tvertex program operations not known\t%lu\n", faults);
 	/* The texture counters below count stages. A single draw can contribute several times. */
-	fprintf(file, "passed over\tdraws with a texture of a format not read, with a stage in a texture mode not run"
+	fprintf(file, "passed over\tstages with a texture format not read, stages in a texture mode not run"
 		"\t%lu, %lu\n", port_pixel_counts.formats_unknown, port_pixel_counts.texture_modes_unknown);
 	for (i = 0; i < 256; i++)
 		if (port_pixel_unread.formats[i])
-			fprintf(file, "passed over\ttexture format 0x%02x not read\tdraws %lu\n", i, port_pixel_unread.formats[i]);
+			fprintf(file, "passed over\ttexture format 0x%02x not read\tstages %lu\n", i, port_pixel_unread.formats[i]);
 	for (i = 0; i < 32; i++)
 		if (port_pixel_unread.modes[i])
-			fprintf(file, "passed over\ttexture mode %u not run\tdraws %lu\n", i, port_pixel_unread.modes[i]);
+			fprintf(file, "passed over\ttexture mode %u not run\tstages %lu\n", i, port_pixel_unread.modes[i]);
 }
 
 /* the whole list, to where it goes */

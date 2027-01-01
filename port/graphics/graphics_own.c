@@ -1,10 +1,12 @@
-/* port/graphics/graphics_own.c: the shapes of the passes that the game's own
-   code draws, which no material of a level names: the pictures of the menus,
-   the blur and the glow, the fog, the sprites, the motion sensor, the weather
-   and the like. Each is a function of the game's that puts a pixel program
-   together, sets the states and draws, so its shapes are
-   known before anything is loaded. The backend makes them while the game
-   still reads its files (vulkan/level_shapes.h, port_vk_own_begin).
+/* port/graphics/graphics_own.c: goes through the passes that the game's own
+   code draws with no material of a level, so that the backend can make their
+   shapes before the first draw. A shape is the set of draw states that
+   determines a shader and a pipeline (graphics_shapes.h). The passes are the
+   pictures of the menus, the blur and the glow, the fog, the sprites, the
+   motion sensor, the weather and the like. Each is a function of the game's
+   that puts a pixel program together, sets the states and draws, so its
+   shapes are known before anything is loaded. The backend makes them while
+   the game still reads its files (vulkan/level_shapes.h, port_vk_own_begin).
 
    port_own_programs holds the pixel programs without their constants.
    The comments name the game's functions they come from. Each row of
@@ -12,14 +14,15 @@
    Several passes can share a program. The depth ramps below build their
    programs from the number of doublings instead.
 
-   port_own_passes sets the device states for each pass so the backend
+   Start at port_own_passes at the end of the file. It sets the device
+   states for each pass so the backend
    can build the same shape key as at a draw. It restores the states
    after the last call.
 
    Where a stage's picture comes from the function's caller, its kind is the
-   one seen in runs of the whole game over four maps. The rank is 0 for a pass
-   drawn on more maps than one, 1 for one drawn on one alone or known from the
-   code. */
+   one seen in runs of the whole game over four maps. The rank is 0 for a usual
+   pass, which most levels or the menus draw, 1 for one that few levels draw or
+   that is known from the code alone. */
 
 #include <stddef.h>
 #include <string.h>
@@ -44,9 +47,16 @@ enum
 	OWN_BITMAP                           /* a bitmap: swizzled, blocks or bytes */
 };
 
-/* filters and address modes of a stage, in one byte: the magnifying and
-   the minifying filter are the same in every pass here */
+/* The byte HOW of a stage holds its address mode (D3DTADDRESS_WRAP and the
+   others) in the low four bits and its filter in OWN_LINEAR. The magnifying
+   and the minifying filter are the same in every pass here. */
 #define OWN_LINEAR 0x20                  /* else the nearest texel */
+/* A flag in the same byte, set together with D3DTADDRESS_BORDER: the border has OWN_PULSE_BORDER_COLOR, which is black
+   but not transparent, where every other border here is 0. The motion sensor's pulse and mask have it
+   (motion_sensor_finish_and_composite). The lighter way reads a bitmap with such a border by hand
+   (port_vk_light_by_hand), so its shader differs. */
+#define OWN_PULSE_BORDER 0x40
+#define OWN_PULSE_BORDER_COLOR 0x46000000u
 
 struct port_own_stage
 {
@@ -77,8 +87,8 @@ struct port_own_row
 	unsigned char formats;               /* 1: its bitmap comes from the level's data, in any of port_own_formats */
 };
 
-#define OWN_RGB 0x10101u
-#define OWN_RGBA 0x1010101u
+#define OWN_RGB PORT_WRITE_RGB
+#define OWN_RGBA PORT_WRITE_RGBA
 #define OWN_ALPHA 0x1000000u
 #define OWN_BLUE 0x1u
 #define OWN_TRANSITION_OP 0xf006u        /* screen_transition_draw_bitmap sets this operation */
@@ -90,7 +100,22 @@ struct port_own_row
    bit of the alpha value for the multiplexer. Bits 0x1000 and 0x10000
    give each stage its own first and second constant, respectively.
    A clear constant bit makes all stages use stage 0's entry for that
-   constant. See port_combine in graphics_pixel_colour.c. */
+   constant.
+
+   modes holds the texture mode of each stage, five bits a stage, stage 0
+   lowest (enum port_texture_mode in graphics_pixel.h). dot holds the
+   mappings for dot products, four bits a stage from stage 1.
+   color_in and alpha_in hold four inputs a word, one byte each. The low
+   four bits name the register (PORT_REG_ZERO and the others in
+   graphics_plan.h). Bit 0x10 takes its alpha. Without that bit an alpha
+   input takes blue. The top three bits choose the mapping of the value.
+   color_out and alpha_out have three destination fields, four bits each
+   starting at the low end. They specify where to write the second product,
+   the first product and their sum. A zero field discards the result.
+   With bit 0x4000 set, the third field directs the product that R0's
+   alpha selects instead of the sum.
+   abcd and efg hold the inputs of the final combiner.
+   See port_combine in graphics_pixel_colors.c. */
 
 enum
 {
@@ -117,7 +142,7 @@ static struct port_own_program const port_own_programs[P_COUNT] = {
 	[P_MASKS_FOUR] = {0x11004, 0x8421, 0, 0x2c, 0x2c00, {0x8010902, 0xa010b02, 0x28292a2b, 0xc0d0000},
 		{0x3089, 0x30ab, 0xcd, 0xc0}},
 	/* render_filter_bloom: the glow, its first pass (with the alpha kept: the
-	   game's switch g_bloom_mask_drawn) */
+	   game's switch g_bloom_mask_pass_started) */
 	[P_GATHER_SHIFT] = {0x11004, 0x8421, 0, 0xf000d, 0xc110000, {0x8200920, 0xa200b20, 0xc200d20, 0xc200140},
 		{0x30c00, 0x30d00, 0x30c00, 0x20d00}, {0x18201920, 0x1a201b20, 0x1c201d20, 0x1c110000},
 		{0x30c00, 0x30d00, 0x30c00, 0x10d00}},
@@ -147,7 +172,7 @@ static struct port_own_program const port_own_programs[P_COUNT] = {
 	[P_SPREAD] = {0x11001, 0x1, 0, 0xc, 0, {0x8011800}, {0x10c00}},
 	[P_SPREAD_ALPHA] = {0x11001, 0x1, 0, 0xc, 0, {0x8011811}, {0x10c00}},
 	/* render_target_copy and render_filter_depth_of_field: one picture into another, whole;
-	   crosshair_capture_begin and screen_transition_copy_begin, the colour alone; render_target_copy_screen,
+	   crosshair_capture_begin and screen_transition_copy_begin, the color alone; render_target_copy_screen,
 	   with one read */
 	[P_COPY] = {0x11001, 0x1, 0, 0x8, 0x1800},
 	[P_COPY_COLOR] = {0x11001, 0x1, 0, 0x8, 0},
@@ -172,12 +197,12 @@ static struct port_own_program const port_own_programs[P_COUNT] = {
 	[P_FOG_COVERAGE] = {0x11001, 0x1, 0, 0x1c010000, 0x1c00, {0}, {0}, {0x8200000}, {0xc0}},
 	/* sprite_set_default_states: the sprites */
 	[P_SPRITE] = {0x11001, 0x1, 0, 0x80c0000, 0, {0x4140000}, {0xc0}},
-	/* screen_transition_distort_begin: the transition's picture times a colour, and pushed about
+	/* screen_transition_distort_begin: the transition's picture times a color, and pushed about
 	   by a second one */
 	[P_TINTED] = {0x11001, 0x1, 0, 0x8010000, 0},
 	[P_TINTED_PUSHED] = {0x11001, 0x2621, 0x11, 0xa010000, 0},
 	/* screen_transition_draw_bitmap: a bitmap of the transition, in its ways: plain, inverse, with
-	   a blend operation of its own, simple, and with the alpha kept */
+	   a blend operation of its own, simple, and simple with the output alpha set to zero */
 	[P_TRANSITION] = {0x11002, 0x1, 0, 0xf200000, 0xc0d1d00, {0x8200211, 0x8011811}, {0, 0xcd}},
 	[P_TRANSITION_INVERSE] = {0x11002, 0x1, 0, 0xf110000, 0xc0d1d00, {0x8200211, 0x8011811}, {0x800, 0xcd}},
 	[P_TRANSITION_BLEND] = {0x11002, 0x1, 0, 0xf200000, 0xc0d0000, {0x8200211, 0x8011811}, {0, 0xcd}},
@@ -187,7 +212,7 @@ static struct port_own_program const port_own_programs[P_COUNT] = {
 	   screen_transition_draw_scrolling_strips: its five strips */
 	[P_TRANSITION_TWO] = {0x11002, 0x21, 0, 0xc, 0, {0x8110912}, {0xc00}},
 	[P_TRANSITION_STRIPS] = {0x11001, 0x1, 0, 0x8180000, 0x1800, {0x8200000}, {0x80}, {0x18110000}, {0x10080}},
-	/* screen_flash_draw: a colour over the whole view: by its alpha or taken away, the brighter or the darker of the two,
+	/* screen_flash_draw: a color over the whole view: by its alpha or taken away, the brighter or the darker of the two,
 	   the view's inverse, and a tint */
 	[P_FLASH] = {0x1, 0, 0, 0xc, 0x1c00, {0x1200000}, {0xc00}, {0x11200000}, {0xc00}},
 	[P_FLASH_BRIGHTER] = {0x1, 0, 0, 0xc, 0x1c00, {0x1201140}, {0xc00}, {0}, {0xc00}},
@@ -202,7 +227,7 @@ static struct port_own_program const port_own_programs[P_COUNT] = {
 	[P_SENSOR_MASK] = {0x1, 0x1, 0, 0x8, 0x1800},
 	[P_SENSOR] = {0x1, 0x1, 0, 0x8, 0x1800, {0x8010000}, {0x80}, {0x18110000}, {0x80}},
 	[P_SENSOR_BLIPS] = {0x1, 0x1, 0, 0x8040000, 0},
-	/* solid_rectangle_begin: a rectangle of one colour */
+	/* solid_rectangle_begin: a rectangle of one color */
 	[P_PLAIN] = {0x1, 0, 0, 0xc, 0x1c00, {0x20040000}, {0xc0}, {0x20140000}, {0xc0}},
 	/* lens_flares_test_visibility: the lights' visibility, nothing written */
 	[P_NOTHING] = {0x11001, 0, 0, 0, 0},
@@ -217,13 +242,13 @@ static struct port_own_program const port_own_programs[P_COUNT] = {
 	[P_DECAL_DOUBLED] = {0x11002, 0x1, 0, 0xc, 0, {0, 0x81ca03c}, {0, 0xc00}, {0x18140000}, {0xc0}},
 	[P_DECAL_INVERSE] = {0x11002, 0x1, 0, 0xf140000, 0xc0d1c00, {0x8040501, 0x182b200b}, {0xcd, 0xd00},
 		{0x38140000, 0x1c0d0000}, {0xc0, 0xc0}},
-	/* water_draw_visibility_quad: the water's plane, for its count of pixels, no colour written;
+	/* water_draw_visibility_quad: the water's plane, for its count of pixels, no color written;
 	   weather_particles_set_shader: the weather's points with their bitmap */
 	[P_WATER_SEEN] = {0x11101, 0, 0, 0, 0, {0xc4200000}, {0xc0}, {0xd4301010}, {0xc0}},
 	[P_WEATHER] = {0x11101, 0x8000, 0, 0xc200000, 0x1c80, {0xc4cb0000}, {0xc0}, {0xd4db1010}, {0xc0}},
 	/* and the weather as plain lines */
 	[P_WEATHER_LINES] = {0x11101, 0, 0, 0xc200000, 0x1c80, {0xc4200000}, {0xc0}, {0xd4301010}, {0xc0}},
-	/* lens_flare_draw_glow: the rays of a light the player looks towards: the
+	/* lens_flare_draw_glow: the rays of a light the player looks toward: the
 	   alpha cleared around it, then written where the light is seen; that
 	   and a round mask into two small targets (lens_flare_capture_mask), blurred
 	   there (lens_flare_blur_mask), and added to the picture in sixteen sizes */
@@ -254,7 +279,7 @@ static struct port_own_program const port_own_programs[P_COUNT] = {
 
 /* B_OVER multiplies the source by its alpha. B_LAID takes the source
    as it is. Both multiply the destination by one minus the source alpha.
-   B_ADDED adds both colours. B_FOG uses the constant blend colour
+   B_ADDED adds both colors. B_FOG uses the constant blend color
    as the source factor. */
 #define B_OVER D3DBLEND_SRCALPHA, D3DBLEND_INVSRCALPHA, D3DBLENDOP_ADD
 #define B_LAID D3DBLEND_ONE, D3DBLEND_INVSRCALPHA, D3DBLENDOP_ADD
@@ -321,19 +346,19 @@ static struct port_own_row const port_own_rows[] = {
 	{P_FLARE, PORT_OWN_LEVELS, 0, {OWN_RGB, B_ALPHA_ADD}, S_WRAPPED(OWN_BITMAP)},
 	{P_FLARE, PORT_OWN_LEVELS, 1, {OWN_RGB, B_ALPHA_ADD, Z_BEFORE}, S_WRAPPED(OWN_BITMAP)},
 	{P_SENSOR_PULSE, PORT_OWN_LEVELS, 0, {OWN_RGB, D3DBLEND_ONE, D3DBLEND_SRCALPHA, D3DBLENDOP_ADD},
-		{{OWN_BITMAP, OWN_LINEAR | D3DTADDRESS_BORDER}}},
+		{{OWN_BITMAP, OWN_LINEAR | D3DTADDRESS_BORDER | OWN_PULSE_BORDER}}},
 	{P_SENSOR_MASK, PORT_OWN_LEVELS, 0, {OWN_RGB, PORT_BLEND_ZERO, D3DBLEND_SRCALPHA, D3DBLENDOP_ADD},
-		{{OWN_BITMAP, OWN_LINEAR | D3DTADDRESS_BORDER}}},
+		{{OWN_BITMAP, OWN_LINEAR | D3DTADDRESS_BORDER | OWN_PULSE_BORDER}}},
 	{P_SENSOR_BLIPS, PORT_OWN_LEVELS, 0, {OWN_RGB, B_ADDED}, {{OWN_BITMAP, OWN_LINEAR | D3DTADDRESS_BORDER}}},
 	{P_SENSOR, PORT_OWN_LEVELS, 0, {OWN_RGB, B_LAID, Z_ALWAYS}, S_LINEAR(OWN_SURFACE_SWIZZLED)},
 	{P_SENSOR, PORT_OWN_LEVELS, 0, {OWN_RGB, B_LAID}, S_LINEAR(OWN_SURFACE_SWIZZLED)},
 	{P_PLAIN, PORT_OWN_LEVELS, 0, {OWN_RGB, B_OVER}},
 	{P_DECAL, PORT_OWN_LEVELS, 1, {OWN_RGB, B_LAID, Z_BEFORE}, S_LINEAR(OWN_BITMAP), 1},
-	{P_DECAL_BRIGHTER, PORT_OWN_LEVELS, 1, {OWN_RGB, D3DBLEND_ONE, D3DBLEND_ONE, PORT_BLEND_OP_MAX, Z_BEFORE},
+	{P_DECAL_BRIGHTER, PORT_OWN_LEVELS, 0, {OWN_RGB, D3DBLEND_ONE, D3DBLEND_ONE, PORT_BLEND_OP_MAX, Z_BEFORE},
 		S_LINEAR(OWN_BITMAP), 1},
-	{P_DECAL_TIMES, PORT_OWN_LEVELS, 1, {OWN_RGB, B_MULTIPLY, Z_BEFORE}, S_LINEAR(OWN_BITMAP), 1},
-	{P_DECAL_DOUBLED, PORT_OWN_LEVELS, 1, {OWN_RGB, B_DOUBLE_MULTIPLY, Z_BEFORE}, S_LINEAR(OWN_BITMAP), 1},
-	{P_DECAL_INVERSE, PORT_OWN_LEVELS, 1, {OWN_RGB, B_LAID, Z_BEFORE}, S_LINEAR(OWN_BITMAP), 1},
+	{P_DECAL_TIMES, PORT_OWN_LEVELS, 0, {OWN_RGB, B_MULTIPLY, Z_BEFORE}, S_LINEAR(OWN_BITMAP), 1},
+	{P_DECAL_DOUBLED, PORT_OWN_LEVELS, 0, {OWN_RGB, B_DOUBLE_MULTIPLY, Z_BEFORE}, S_LINEAR(OWN_BITMAP), 1},
+	{P_DECAL_INVERSE, PORT_OWN_LEVELS, 0, {OWN_RGB, B_LAID, Z_BEFORE}, S_LINEAR(OWN_BITMAP), 1},
 	{P_WATER_SEEN, PORT_OWN_LEVELS, 1, {0, B_NONE, Z_BEFORE, 1}},
 	/* (weather_particles_render sets neither the channels it writes nor what its bitmap does past its edges: both are
 	   what the draw before it left, so each of the six ways is listed, and both of the weather drawn as lines) */
@@ -384,7 +409,7 @@ static struct port_own_row const port_own_rows[] = {
 
 #define OWN_ROWS (sizeof(port_own_rows) / sizeof(port_own_rows[0]))
 
-/* ---- the fog by a ramp ---- */
+/* ---- the depth ramps ---- */
 
 /* depth_ramp_set_pixel_shader turns the depth into a ramp between two
    distances, by doubling it as often as the ramp is steep: a program for each
@@ -408,7 +433,8 @@ struct port_own_ramp
 };
 
 /* The ramps the function can come to, each with the depth test and without. A ramp as long as the view is deep needs
-   no doubling. The near form's ramp is at most a 256th of that and is stretched as much, so it needs one at least. */
+   no doubling. The near form stretches the range by 256. Its table starts at one doubling, though a range
+   that spans zero to one after scaling and rounding needs none. */
 static struct port_own_ramps
 {
 	unsigned char use, near_form, saved;
@@ -417,7 +443,7 @@ static struct port_own_ramps
 } const port_own_ramps[] = {
 	{RAMP_AIR, 0, 0, 0, 6, 5},
 	{RAMP_PATCHES, 0, 0, 0, 7}, {RAMP_PATCHES, 1, 0, 1, 7},
-	/* (a sprite does not reach over a sixteenth of the view's depth) */
+	/* The table assumes that a sprite's unscaled fade range spans less than a sixteenth of the far distance. */
 	{RAMP_SPRITES, 0, 0, 5, 9}, {RAMP_SPRITES, 1, 0, 1, 9},
 	{RAMP_WEATHER, 0, 0, 0, 7},
 	{RAMP_PATCHES, 0, 1, 0, 7}, {RAMP_PATCHES, 1, 1, 1, 7}
@@ -425,20 +451,24 @@ static struct port_own_ramps
 
 #define OWN_RAMP_ROWS (sizeof(port_own_ramps) / sizeof(port_own_ramps[0]))
 
-/* a step's output word: it doubles twice or once where more than FROM doublings are asked for
-   (the game's filter_output_shift) */
+/* Returns the output word that doubles the ramp zero, one or two times at this stage.
+   FROM counts the doublings already accounted for elsewhere, including the one reserved
+   for the final stage. The output doubles once for FROM + 1 doublings and twice for
+   more (the game's filter_output_shift). */
 static DWORD port_own_shift(int doublings, int from)
 {
 	return (doublings > from + 1 ? 0x20000u : doublings > from ? 0x10000u : 0) | 0xd00u;
 }
 
-/* Add the ramp alpha to itself when the first shift alone cannot double it enough. */
+/* Returns the input word of stage 4, the first stage that doubles the ramp. Above three doublings
+   the word adds the ramp's alpha to itself, because the output shift alone cannot double it enough. */
 static DWORD port_own_first_input(int doublings)
 {
 	return 0x1d201d00 | (doublings > 3 ? 0x20 : 0);
 }
 
-/* Reserve one doubling for the final step of any ramp that needs one. */
+/* Returns the output word of the stage that ends the ramp. One doubling is reserved for that stage
+   in any ramp that needs one. */
 static DWORD port_own_final_output(int doublings)
 {
 	return doublings > 0 ? 0x10d00 : 0xd00;
@@ -470,7 +500,7 @@ static void port_own_start_ramp(struct port_own_ramp const *r, struct port_own_p
 	p->alpha_out[3] = 0xd00;
 }
 
-/* Apply the ramp's doublings and mix in the air's fog colour. */
+/* Apply the ramp's doublings and mix in the air's fog color. */
 static void port_own_finish_air_ramp(struct port_own_ramp const *r, struct port_own_program *p)
 {
 	p->alpha_in[0] = 0x8200000;
@@ -583,10 +613,12 @@ static void port_own_ramp_program(struct port_own_ramp const *r, struct port_own
 
 /* ---- the states ---- */
 
-/* a stage's picture as a header, its size a few texels: a shape holds of it
-   whether it is linear, whether its sides are powers of two and the whole
-   numbers its channels are out of (port_level_format in
-   graphics_level_tables.c), so a bitmap in any format is one of OWN_FORMATS */
+/* The bitmap formats that shapes tell apart. A stage gets the header of a
+   small stand-in for the game's picture. A shape depends on whether the
+   picture is linear, whether its sides are powers of two and the divisor of
+   each channel, such as 255 for eight bits or 15 for four (port_level_format
+   in graphics_level_tables.c). So a bitmap in any format counts as one of
+   OWN_FORMATS. */
 #define OWN_FORMATS 4
 /* (8-8-8-8, which the compressed blocks count as too, 5-6-5, 4-4-4-4, 1-5-5-5) */
 static unsigned char const port_own_formats[OWN_FORMATS] = {0x06, 0x05, 0x04, 0x02};
@@ -660,7 +692,7 @@ static void port_own_set(struct port_own_program const *p, struct port_own_state
 		s[D3DTSS_MIPFILTER] = D3DTEXF_NONE;
 		s[D3DTSS_MIPMAPLODBIAS] = 0;
 		s[D3DTSS_MAXMIPLEVEL] = 0;
-		s[D3DTSS_BORDERCOLOR] = 0;
+		s[D3DTSS_BORDERCOLOR] = stages[i].how & OWN_PULSE_BORDER ? OWN_PULSE_BORDER_COLOR : 0;
 	}
 }
 
@@ -793,11 +825,11 @@ static void port_own_ramp_set(struct port_own_ramp const *ramp, struct D3DBaseTe
 int port_own_passes(int when, int most_rank, int (*pass)(struct port_level_pass const *, void *), void *context)
 {
 	static struct D3DBaseTexture headers[PORT_TEXTURE_STAGES];
-	static struct port_level_saved saved;
+	static struct port_device_saved saved;
 	struct port_own_pass one;
 	int count = 0, rank, go_on = 1;
 	size_t i;
-	port_level_save(&saved);
+	port_device_save(&saved);
 	for (rank = 0; rank <= most_rank && go_on; rank++)
 		for (i = 0; go_on && port_own_pass_at(i, &one); i++)
 		{
@@ -815,6 +847,6 @@ int port_own_passes(int when, int most_rank, int (*pass)(struct port_level_pass 
 			count++;
 			go_on = pass(&told, context);
 		}
-	port_level_restore(&saved);
+	port_device_restore(&saved);
 	return count;
 }

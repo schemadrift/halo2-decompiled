@@ -1,6 +1,7 @@
 """A path's table to read (NAME.txt): what the run was, what the runner read beside the presses, and each press."""
 from measures.words import measurement_lines
 from runner.facts import builtins_words, facts_words, finish_lines
+from runner.pictures_drawn import FRAME_RATE_START
 from runner.press_times import frame_lines
 from runner.presses import answer_lines, own_pictures, read_words
 from runner.ready import ready_words
@@ -8,6 +9,7 @@ from runner.run_report import level_mark_words
 from runner.screens import row_words
 from runner.session import slots_words
 
+# Each level start gets a label here. In run_report.level_mark_words the same reasons complete a sentence.
 HOW_COUNTED = {"tick back": "its tick count gone back: the last level's end not seen",
                "restored": "its tick count gone back: the state saved at its start restored",
                "seen": "the time globals seen set up"}
@@ -32,7 +34,7 @@ def table_text(data, names, after_mark=0):
     lines += ["", "presses (line, run second, step, expected screen, as expected (the screen the game read it on, "
               "or on top when it came), on top when it came; the game's read; on top before the next press; "
               "the row with the focus, counted from 1, and its list's rows; "
-              "the newest kept frame then: number, second, pixels not black, colours, checksum):"]
+              "the newest kept frame then: number, second, pixels not black, colors, checksum):"]
     for row in rows:
         lines += press_lines(row, names, bool(data.get("reads")))
     lines += ["", "screens in order (second: windows from the top down):"]
@@ -46,8 +48,9 @@ def run_lines(data, after_mark):
     lines = ["reached: %s frames presented (the last at %.1f s of the run), run read until %.1f s" % (
         reached.get("frames", "?"), reached.get("frames_last_changed") or 0, reached.get("seconds") or 0)]
     if speed:
-        lines.append("speed from 100 s on: %.1f frames a second (%d in %.0f s), and %.1f s at the longest without a new "
-                     "one" % (speed["frames"] / speed["seconds"], speed["frames"], speed["seconds"], speed["longest"]))
+        lines.append("speed from %g s on: %.1f frames a second (%d in %.0f s), and %.1f s at the longest without a new "
+                     "one" % (FRAME_RATE_START, speed["frames"] / speed["seconds"], speed["frames"],
+                              speed["seconds"], speed["longest"]))
     if data.get("no films"):
         lines.append("films: the program showed none: %s" % data["no films"])
     if settings.get("level mark"):
@@ -98,21 +101,25 @@ def reading_lines(data):
 
 
 def press_lines(row, names, reads):
-    """One press. READS: whether the runner read what the game took."""
+    """Return the table's lines for one press, whose data is ROW. NAMES are the screens' names.
+    READS tells whether the runner saw the game read any button. Without it the line on the game's read is left out."""
     expected, frame = row["expected"], row["frame"]
     lines = ["  line %-3s %7s  %-24s expected %-5s %-3s | before: %s" % (
         row["line"], "%.1f s" % row["run second"] if row["run second"] is not None else "?", row["step"],
         expected if expected in (None, "any") else "0x%x" % expected, row["as expected"], row["screen before"])]
     more = []
-    if row.get("row") or row.get("expected row"):
-        more.append("focus: %s%s" % (row_words(*row["row"]) if row.get("row") else "no row read", "" if not row.get(
-            "expected row") else ", expected %s: %s" % (row_words(*row["expected row"]), row["row as expected"])))
+    focus, wanted = row.get("row"), row.get("expected row")
+    if focus or wanted:
+        words = row_words(*focus) if focus else "no row read"
+        if wanted:
+            words += ", expected %s: %s" % (row_words(*wanted), row["row as expected"])
+        more.append("focus: " + words)
     if reads:
         more.append("game: %s" % read_words(row.get("read"), names))
     more.append("after: %s%s" % (row["screen after"], "" if row.get("saves after") is None else
                                  "; save folders %d" % row["saves after"]))
     if frame:
-        more.append("frame %d at %.1f s, %d of %d lit, %d colours, %s" % (
-            frame["number"], frame["second"], frame["lit"], frame["pixels"], frame["colours"], frame["crc"]))
+        more.append("frame %d at %.1f s, %d of %d lit, %d colors, %s" % (
+            frame["number"], frame["second"], frame["lit"], frame["pixels"], frame["colors"], frame["crc"]))
     more.append("(%s)" % row["note"])
     return lines + ["  %-47s %s" % ("", words) for words in more]

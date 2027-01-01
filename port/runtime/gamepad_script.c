@@ -35,7 +35,7 @@
 #include "gamepad_script_screens.h"
 #include "gamepad_script_levels.h"
 
-#define PORT_SCRIPT_POLL 0.002      /* how often the thread looks again while
+#define PORT_SCRIPT_POLL 0.002      /* in seconds, as all of these: how often the thread looks again while
                                        a tap waits on the game */
 #define PORT_SCRIPT_READS_POLL 0.01 /* and while a step waits on the reads */
 #define PORT_SCRIPT_GAME_POLL 0.01  /* or on the game's ticks or levels */
@@ -45,9 +45,7 @@
 #define PORT_SCRIPT_LONGEST_SLEEP 3600.0 /* a step's time may be more than a
                                             sleep can last (inf is a number) */
 #define PORT_SCRIPT_WAIT_TOLD 30.0  /* how often the log says what a step
-                                       that waits for a screen waits for */
-
-/* ---- running it ---- */
+                                       that waits for a screen or players waits for */
 
 /* the script and its gamepads, shared by the script's thread and the
    game's reads (port_script_before_read), under port_script_lock; the
@@ -81,17 +79,23 @@ struct port_script_state
 };
 
 static struct port_script_state port_script_pads[PORT_SCRIPT_PADS];
-/* the taps, for each pad: the lines of the buttons still down until the
-   game's read (by button, 0 for none; a line, not a step, since a followed
-   file's steps move when they grow), and the buttons, by bit, of the last
-   ones whose release waits for a read too (a next tap waits for it, and so
-   does a press of the same button) */
+/* The taps of each pad. A tap holds its button down until the game has read
+   it. Then the button goes up, and that release waits for a read too.
+   First, for each button, the script line of the tap that holds it down, 0
+   for none. (A line, not a step, since a followed file's steps move when
+   they grow) */
 static int port_script_tapped[PORT_SCRIPT_PADS][PORT_SCRIPT_BUTTONS];
+/* how many buttons of each pad a tap holds down */
 static int port_script_taps_down[PORT_SCRIPT_PADS];
+/* the buttons, by bit, that a tap has let go and whose release the game has
+   not read yet. The pad's next tap waits for that read, and so does a press
+   of the same button */
 static unsigned port_script_release_unread[PORT_SCRIPT_PADS];
 
-/* a focus step's order: this pad's direction pad brings the focus of this
-   screen's list to this row; its line, 0 for no order */
+/* the order that a focus step leaves for port_script_move_focus: the
+   direction pad of "pad" brings the focus of the list on "screen" to "row".
+   "line" is the step's line, 0 for no order. "screen" is -1 until a screen
+   that is ready has been seen */
 static struct
 {
 	int line, pad, screen, row;
@@ -446,9 +450,10 @@ static void port_script_say_waits(struct port_script_step *step, const struct po
 	char text[128], wanted[64];
 	if (step->waits_since <= 0)
 		step->waits_since = now;
-	if (now - step->waits_since < PORT_SCRIPT_WAIT_TOLD * (step->told + 1))
+	if (now - step->waits_since < PORT_SCRIPT_WAIT_TOLD * (step->intervals_told + 1))
 		return;
-	step->told++;
+	/* (nobody looks during a film: what it hid is told once, not for each half minute) */
+	step->intervals_told = (int)((now - step->waits_since) / PORT_SCRIPT_WAIT_TOLD);
 	port_script_say_front(front, text, sizeof(text));
 	if (step->wait == PORT_SCRIPT_WAIT_PLAYERS)
 	{
@@ -464,8 +469,8 @@ static void port_script_say_waits(struct port_script_step *step, const struct po
 		wanted, text);
 }
 
-/* whether the screen in front is already the one the script waits for after the
-   maybe at AT: then the maybe's own did not come */
+/* whether the screen in front is ready and has the ID of the next required
+   screen after the maybe at AT. This check ignores the focused row. */
 static int port_script_next_is_there(const struct port_script *script, int at, const struct port_script_front *front)
 {
 	int i;
@@ -477,13 +482,14 @@ static int port_script_next_is_there(const struct port_script *script, int at, c
 
 /* Check screen and player waits just before the game reads the first pad.
    A wait can start once the first step of the preceding script line
-   is complete, if there is one. A press on that line can still be down.
+   in the same batch is complete, if there is one. A press on that line
+   can still be down.
    When the condition holds, use this read as the step's time.
    The caller holds the script lock. */
 static void port_script_look_waiting(struct port_script *script)
 {
 	struct port_script_front front;
-	int i, looked = 0, players = 0;
+	int i, looked = 0, players = 0, resolved = 0;
 	const double now = port_script_now();
 	for (i = port_script_first; i < script->count; i++)
 	{
@@ -501,7 +507,7 @@ static void port_script_look_waiting(struct port_script *script)
 		if (port_script_wait_satisfied(step, &front, players))
 		{
 			step->at = (double)port_script_reads;
-			step->resolved = 1;
+			resolved = step->resolved = 1;
 		}
 		else if (step->maybe && port_script_next_is_there(script, i, &front))
 		{
@@ -511,10 +517,14 @@ static void port_script_look_waiting(struct port_script *script)
 		else
 			port_script_say_waits(step, &front, players, now);
 	}
+	/* A +0r after a wait belongs to the same read, even in a chain. */
+	if (resolved)
+		port_script_resolve(script);
 }
 
 /* whether a pad's last tap waits for a read of the game's: of its press, or of
-   its release. One that is out is not read, and nothing waits for it */
+   its release. A pad that is unplugged is not read, so nothing waits for its
+   taps */
 static int port_script_tap_waits(int pad)
 {
 	return port_script_pads[pad].plugged && (port_script_taps_down[pad] || port_script_release_unread[pad]);
@@ -538,17 +548,23 @@ static inline int port_script_due_at(const struct port_script_step *step, int cl
 	return !step->made && step->resolved && step->clock == clock && step->at == at;
 }
 
-/* whether one of the steps of CLOCK's time AT has to wait for a tap */
+/* If any step waits for a tap, the whole group waits. Mark every member
+   so port_script_make counts each press's hold from its actual start. */
 static int port_script_taps_wait(struct port_script *script, int clock, double at)
 {
-	int i, waits = 0;
+	int i;
 	for (i = port_script_first; i < script->count; i++)
 	{
-		struct port_script_step *step = &script->steps[i];
+		const struct port_script_step *step = &script->steps[i];
 		if (port_script_due_at(step, clock, at) && port_script_step_waits(step))
-			waits = step->waited = 1;
+			break;
 	}
-	return waits;
+	if (i == script->count)
+		return 0;
+	for (i = port_script_first; i < script->count; i++)
+		if (port_script_due_at(&script->steps[i], clock, at))
+			script->steps[i].waited = 1;
+	return 1;
 }
 
 /* the log's line for a step just made: when, by the clock or the wait it was
@@ -590,7 +606,10 @@ static void port_script_count_taps(const struct port_script_step *step)
 		}
 }
 
-/* the step at AT is made. The answer: whether to try to send its pad's state */
+/* Makes the step with the index AT: changes its pad's state, the focus order
+   and the taps, writes the log's line and records the time. Returns 1 when
+   the caller should send the pad's state, and 0 for a drop, which leaves the
+   pad alone. */
 static int port_script_make(struct port_script *script, int at, double now)
 {
 	struct port_script_step *step = &script->steps[at];
@@ -673,37 +692,46 @@ static void port_script_make_all_due(struct port_script *script, int first_pad_r
 	port_script_make_due(script, PORT_SCRIPT_TICKS, first_pad_read);
 }
 
-/* the taps' part of each look: a tap's button goes up once the game has
-   read its pad's state with it down, and its release is what the game must
-   read next. The lock is held. */
+/* Lets go of PAD's tapped buttons, which the game has read as down. The lock
+   is held. */
+static void port_script_end_taps(int pad)
+{
+	char prefix[16];
+	int button;
+	port_script_pad_prefix(prefix, sizeof(prefix), pad);
+	for (button = 0; button < PORT_SCRIPT_BUTTONS; button++)
+	{
+		struct port_script_step up;
+		if (!port_script_tapped[pad][button])
+			continue;
+		memset(&up, 0, sizeof(up));
+		up.action = PORT_SCRIPT_UP;
+		up.pad = pad;
+		up.button = button;
+		port_script_apply(&port_script_pads[pad], &up);
+		fprintf(stderr, "port runtime: gamepad script: %.2f s (line %d): %s%s up (read by the game)\n", port_script_now(),
+			port_script_tapped[pad][button], prefix, port_script_buttons[button].name);
+		port_script_tapped[pad][button] = 0;
+		port_script_release_unread[pad] |= 1u << button;
+	}
+	port_script_taps_down[pad] = 0;
+	port_script_send(pad);
+}
+
+/* Moves each pad's taps on by what the game has read. Once it has read the
+   pad's state with a tap's button down, the button goes up. Once it has read
+   that release too, the tap is over. The lock is held. */
 static void port_script_taps(void)
 {
-	int pad, b;
+	int pad;
 	for (pad = 0; pad < PORT_SCRIPT_PADS; pad++)
 	{
-		if (port_script_taps_down[pad] && port_gamepad_state_read(pad))
-		{
-			char prefix[16];
-			port_script_pad_prefix(prefix, sizeof(prefix), pad);
-			for (b = 0; b < PORT_SCRIPT_BUTTONS; b++)
-			{
-				struct port_script_step up;
-				if (!port_script_tapped[pad][b])
-					continue;
-				memset(&up, 0, sizeof(up));
-				up.action = PORT_SCRIPT_UP;
-				up.pad = pad;
-				up.button = b;
-				port_script_apply(&port_script_pads[pad], &up);
-				fprintf(stderr, "port runtime: gamepad script: %.2f s (line %d): %s%s up (read by the game)\n",
-					port_script_now(), port_script_tapped[pad][b], prefix, port_script_buttons[b].name);
-				port_script_tapped[pad][b] = 0;
-				port_script_release_unread[pad] |= 1u << b;
-			}
-			port_script_taps_down[pad] = 0;
-			port_script_send(pad);
-		}
-		else if (port_script_release_unread[pad] && port_gamepad_state_read(pad))
+		const int waits = port_script_taps_down[pad] || port_script_release_unread[pad];
+		if (!waits || !port_gamepad_state_read(pad))
+			continue;
+		if (port_script_taps_down[pad])
+			port_script_end_taps(pad);
+		else
 			port_script_release_unread[pad] = 0;
 	}
 }
@@ -726,10 +754,12 @@ static int port_script_any_tap_down(void)
 	return 0;
 }
 
-/* a focus step's order, just before a read of the first pad: one tap of the
-   direction pad towards its row, when the last tap is over and the screen
-   takes buttons. A row that is not there yet is waited for. The lock is
-   held. */
+/* Carries out a focus step's order just before a read of the first pad: taps
+   the direction pad once toward the row, when the pad's last tap is over and
+   the screen takes buttons. A row that is not there yet is waited for. The
+   order stays after the row is reached. It ends when another screen is
+   ready in front, the pad takes a step other than mark, or any pad gives
+   a new focus order. The lock is held. */
 static void port_script_move_focus(void)
 {
 	struct port_script_front front;
@@ -834,7 +864,7 @@ static void *port_script_thread(void *unused)
 	struct port_script *script = &port_script_running;
 	double next_follow = 0;
 	(void)unused;
-	port_host_fault_stack(); /* a stack overflow here is reported too */
+	port_host_fault_stack(); /* request stack space for fault reports where supported */
 	for (;;)
 	{
 		const int follow_now = port_script_follow && port_script_now() >= next_follow;
@@ -958,9 +988,10 @@ unsigned port_gamepad_script_ports(void)
 	int started = __atomic_load_n(&port_script_started_port, __ATOMIC_ACQUIRE);
 	if (started != PORT_SCRIPT_NOT_STARTED)
 		return started < 0 ? 0 : __atomic_load_n(&port_script_owned, __ATOMIC_ACQUIRE);
-	/* before the start: the first port while the file can be opened (as
-	   port_gamepad_script_port), and each pad its lines name, read
-	   quietly (the start reports the lines it cannot read) */
+	/* before the start: the first port while the file can be read, and each
+	   pad its lines name, read quietly (the start reports the lines it
+	   cannot read). port_gamepad_script_port asks only whether the file
+	   opens, as a folder does on Linux */
 	path = port_setting("HALO2_PORT_GAMEPAD_SCRIPT");
 	if (!path || port_script_read(path, &script, 0, &used, &line, 1) < 0)
 		return 0;

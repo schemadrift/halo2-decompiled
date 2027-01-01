@@ -1,7 +1,10 @@
 # Values at odd addresses
 
-With `alignment` and `shift-base` in `--undefined`'s list the checker reports a value read through an address its
-type does not allow (a 4-byte value at an address that is no multiple of 4) and a negative number shifted left.
+An odd address here is one that the value's type does not allow, such as an address that is no multiple of 4 for a
+4-byte value. The compiler calls it misaligned. As a number it can be even.
+
+With `alignment` and `shift-base` in `--undefined`'s list the checker reports a value read through such an address and a
+negative number shifted left.
 Every x86 does both as the console did, so in the game's files they are not sorted against the list:
 `alignment.tsv` has them by function, with what each place does at the odd address:
 
@@ -19,7 +22,7 @@ refuses such a read would stop while the title screen's map loads, at the first 
 
 Nearly all are 4-byte values 2 past a multiple of 4, and they have few roots:
 
-- the blocks an object carries behind its record. The game's function that adds such a block (`object_memory_append`)
+- the blocks an object carries after its record. The game's function that adds such a block (`object_memory_append`)
   places it by the alignment its caller asks for; the callers ask for none, but for the two blocks of node
   orientations, and a block of 10 bytes a region comes before the animation's and the unit's;
 - a script's stack, where a frame's values follow its header of 14 bytes;
@@ -27,9 +30,10 @@ Nearly all are 4-byte values 2 past a multiple of 4, and they have few roots:
 - some blocks of the drawing code in the console's memory.
 
 A 32-bit ARM processor (ARMv7) allows such a read or write for one word or one half at a time. It stops at a
-floating-point load or store, at a pair of words and at several registers at once. The game's files compiled for
-one with clang, at three levels of optimisation, stop in 42 of the 208 functions in which the runs above and those
-below read or write such a value:
+floating-point load or store, at a pair of words and at several registers at once. The builds for ARM have
+`-fmax-type-align=1` against that ([the flags](../../compat/docs/arm.md#compiler-targets)). Without it the game's files compiled for
+one with clang, at three levels of optimization, stop in 42 of the 208 functions in which the run above and others
+read or write such a value:
 
 | What stops | Functions |
 | --- | --- |

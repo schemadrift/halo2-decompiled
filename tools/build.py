@@ -1,10 +1,16 @@
 """Build the checker image with python tools/build.py and print its map path.
 
-tools/check.py calls build() to compile the sources with generated stand-in
-callers and link build/halo2.exe and build/halo2.map. Its --fast mode and
-the permuter can pass selected source paths in units to build a reduced
-image with unresolved references allowed.
+Start with build() and BuildPlan. tools/check.py builds the sources with
+generated stand-in callers and links build/halo2.exe and build/halo2.map.
+Its --fast mode and the permuter pass selected paths in units to build a
+reduced image that allows unresolved references.
+
+object_file_ok validates compiled objects and d3d_objects extracts D3D8
+members from the SDK. For source and marker scans see source_objects,
+marked_sources, stub_sources and file_flags. load_parse_cache and
+save_parse_cache let successive builds reuse the parsed source metadata.
 """
+import argparse
 import contextlib
 import json
 import os
@@ -17,12 +23,14 @@ import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 import build_lock
+import linkmap
+import source_tree
 import standins
 from inventory import read_rows
 from sdk_tools import TOOL_TIMEOUT, run_tool, tool_arg
+from source_tree import ROOT, xdk_dir
 from standins import (outside_callees, scan, standard_constructors, standard_object,
                       standard_source, tu_source, vtable_classes)
-from xbe import ROOT, xdk_dir
 
 FLAGS = re.compile(r'^\s*//\s*@flags\s+(.+?)\s*$')
 FLAGS_LINES = 30
@@ -221,8 +229,12 @@ def stale(target, sources, newest_header):
 
 
 def _needs_compile(obj, sources, newest_header):
-    """Recompile a stale or incomplete object, or one whose .building
-    marker shows that the build did not confirm a successful compile."""
+    """Return True if obj needs compilation.
+
+    Rebuild a missing object, one older than a source or newest_header,
+    or one that fails object_file_ok. A .building marker also forces a
+    rebuild because the previous build never confirmed success.
+    """
     return os.path.exists(obj + '.building') or stale(obj, sources, newest_header) or not object_file_ok(obj)
 
 
@@ -233,8 +245,11 @@ def source_flags(flags):
 
 
 def file_flags(text, name, config):
-    """A source's own flags: its "// @flags ..." line among the first 30 lines,
-    else its entry in config/files.json, else the default."""
+    """Return the compiler flags for one source file.
+
+    Use the first // @flags line in the first 30 lines, then fall back
+    to the file's entry in config/files.json or the default flags.
+    """
     for line in text.splitlines()[:FLAGS_LINES]:
         m = FLAGS.match(line)
         if m:
@@ -242,18 +257,25 @@ def file_flags(text, name, config):
     return config.get('files', {}).get(name, config['default'])
 
 
-def source_names(root):
-    """Return the .cpp names directly under src/ in link order.
-    Follow config/source_order.txt, then append unlisted files alphabetically."""
-    src = os.path.join(root, 'src')
-    if not os.path.isdir(src):
-        return []
+def source_paths(root):
+    """Return the paths of the game's sources, such as 'src/ai/ai.cpp', in link order.
+    Follow the names in config/source_order.txt, then append unlisted files by name."""
     listed = os.path.join(root, 'config', 'source_order.txt')
     place = {}
     if os.path.exists(listed):
         lines = _read(listed, 'source order', lambda text: [n.strip() for n in text.splitlines()])
         place = {n: i for i, n in enumerate(n for n in lines if n and not n.startswith('#'))}
-    return sorted((n for n in os.listdir(src) if n.endswith('.cpp')), key=lambda n: (place.get(n, len(place)), n))
+    return sorted(source_tree.sources(root), key=lambda path: place.get(os.path.basename(path), len(place)))
+
+
+def in_tree(root, path):
+    """Join root to a repository path such as 'src/ai/ai.cpp'."""
+    return os.path.join(root, *path.split('/'))
+
+
+def stem_of(path):
+    """Return the file name without its extension, e.g. 'ai' for 'src/ai/ai.cpp'."""
+    return os.path.splitext(os.path.basename(path))[0]
 
 
 # path -> ((modification time, size), text or None, {what: parsed result})
@@ -265,7 +287,7 @@ _derived = False  # whether this process derived anything (save_parse_cache)
 
 
 def _read(path, what=None, derive=None):
-    """The file's text, or derive(text) cached under what."""
+    """Return the file's text or, if what is set, the cached result of derive(text)."""
     stat = os.stat(path)
     key = (stat.st_mtime_ns, stat.st_size)
     entry = _FILES.get(path)
@@ -285,16 +307,22 @@ def _read(path, what=None, derive=None):
 
 
 def _parse_version():
-    """Return the modification times and sizes of build.py and standins.py
-    so load_parse_cache can reject results from a different version."""
+    """Return the timestamps and sizes of the modules that parse source metadata.
+
+    standins uses linkmap to name compiler-generated thunks. A change in
+    either module can invalidate cached marker names.
+    """
     return tuple((stat.st_mtime_ns, stat.st_size)
-                 for stat in map(os.stat, (__file__, standins.__file__)))
+                 for stat in map(os.stat, (__file__, standins.__file__, linkmap.__file__)))
 
 
 def load_parse_cache(path):
-    """Takes in what an earlier process derived from the sources and headers
-    (save_parse_cache), for each file unchanged since. tools/check.py --fast
-    runs a process per check, and parsing every source costs it a second."""
+    """Load parsed results saved by an earlier process with the same parser version.
+
+    _read checks each file's size and modification time before reuse.
+    Each tools/check.py --fast run starts a new process, so reusing these
+    results saves about a second of parsing per check.
+    """
     try:
         with open(path, 'rb') as f:
             version, files = pickle.load(f)
@@ -306,8 +334,11 @@ def load_parse_cache(path):
 
 
 def save_parse_cache(path):
-    """Saves what this process derived from the files it read (see
-    load_parse_cache), unless it derived nothing new."""
+    """Save parsed results for load_parse_cache.
+
+    Skip the write if the cache file exists and this process has computed
+    no new results.
+    """
     if not _derived and os.path.exists(path):
         return
     files = {name: (key, derived) for name, (key, _, derived) in _FILES.items() if derived}
@@ -318,11 +349,13 @@ def save_parse_cache(path):
 
 
 def marked_sources(root=ROOT):
-    """Every function marked "// @retail 0x..." in src/*.cpp, in file order.
-    Stubs ("// @stub 0x...") are not among them: they are not checked and get no stand-in."""
+    """Return the game's // @retail markers in link order.
+
+    Skip // @stub markers because stubs need neither a check nor a stand-in.
+    """
     marked = []
-    for name in source_names(root):
-        found = _read(os.path.join(root, 'src', name), 'scan', lambda text: scan(text, f'src/{name}'))
+    for path in source_paths(root):
+        found = _read(in_tree(root, path), 'scan', lambda text: scan(text, path))
         marked += [m for m in found if not m.stub]
     return marked
 
@@ -335,11 +368,11 @@ def stub_paths(root):
 
 
 def stub_object(name):
-    return f'stubs_{os.path.splitext(name)[0]}.obj'
+    return f'stubs_{stem_of(name)}.obj'
 
 
 def stub_sources(root=ROOT):
-    """Every @stub marker in src/stubs/*.cpp, in file order."""
+    """Return all @stub markers in src/stubs/*.cpp in file order."""
     marked = []
     for name, path in stub_paths(root):
         found = _read(path, 'scan', lambda text: scan(text, f'src/stubs/{name}'))
@@ -349,15 +382,15 @@ def stub_sources(root=ROOT):
 
 def source_objects(root=ROOT):
     """Map linker object names to their source paths."""
-    sources = source_names(root)
-    out = {f'{os.path.splitext(n)[0]}.obj': f'src/{n}' for n in sources}
-    out.update({standard_object(os.path.splitext(n)[0]): f'src/{n}' for n in sources})
+    sources = source_paths(root)
+    out = {f'{stem_of(path)}.obj': path for path in sources}
+    out.update({standard_object(stem_of(path)): path for path in sources})
     out.update({stub_object(name): f'src/stubs/{name}' for name, _ in stub_paths(root)})
     return out
 
 
 def library_outside(functions=LIBRARY_OUTSIDE):
-    """The globals that hold the addresses of the library functions in LIBRARY_OUTSIDE."""
+    """Generate C++ declarations and globals that hold library function addresses."""
     out = []
     for k, (name, params) in enumerate(functions):
         out += [f'extern "C" void __stdcall {name}({params});',
@@ -374,8 +407,11 @@ def entry_source(decls, calls):
 
 
 def ballast_source(functions=BALLAST_FUNCTIONS):
-    """Unreferenced functions that only add to the program size the inliner sees
-    (see INLINE_THRESHOLD). Nothing calls them, so the image never holds them."""
+    """Generate unused functions to increase the program size the inliner sees.
+
+    This affects the inlining limit (see INLINE_THRESHOLD). The linker
+    discards these functions because nothing calls them.
+    """
     out = ['/* generated by tools/build.py: LTCG ballast, discarded by the linker */',
            'static volatile long ltcg_ballast_v[64];',
            '#define B1(k) ltcg_ballast_v[(k) & 63] = ltcg_ballast_v[((k) * 7) & 63] * ((k) + 3) + a;',
@@ -387,14 +423,18 @@ def ballast_source(functions=BALLAST_FUNCTIONS):
 
 
 def tu_inputs(root, headers=None):
-    """What tu_source needs besides a source's own markers, read from the
-    whole tree at root: the class names its sources and headers declare, the
-    classes with a vtable, and the functions retail calls from outside LTCG
-    (outside_callees). headers, if given, lists the headers to read."""
-    src = os.path.join(root, 'src')
+    """Collect the class and call information that tu_source needs across files.
+
+    Scan the sources under root and either the supplied headers or all game
+    headers. Return the declared class names, the classes with virtual
+    members that declare no pure virtual members themselves, and the
+    likely targets of calls from outside LTCG. outside_callees estimates
+    these targets from each caller's owner and source path, so the set
+    can include calls from LTCG libraries.
+    """
     if headers is None:
         headers = header_paths(root)
-    parsed = [os.path.join(src, name) for name in source_names(root)] + headers
+    parsed = [in_tree(root, path) for path in source_paths(root)] + headers
     classes = set().union(*(_read(path, 'declared', standins.class_names) for path in parsed))
     bodies = (_read(path, 'class bodies', standins.class_bodies) for path in parsed)
     polymorphic = standins.polymorphic_classes(bodies)
@@ -417,7 +457,7 @@ def build(root=ROOT, xdk=None, units=None, image=None, include=(), jobs=1, reuse
 
     root is the source tree and xdk is the SDK's xbox directory.
     With units=None, build the full image. Otherwise units selects sources
-    by paths such as 'src/foo.cpp' and 'src/stubs/bar.cpp' for a reduced link.
+    by paths such as 'src/ai/foo.cpp' and 'src/stubs/bar.cpp' for a reduced link.
     image overrides build/halo2.exe or build/reduced.img. The map goes beside it.
 
     include names symbols to pull in with /INCLUDE, along with the library
@@ -445,9 +485,9 @@ def build(root=ROOT, xdk=None, units=None, image=None, include=(), jobs=1, reuse
 
 def _build(root, xdk, units, exe, include, jobs, reuse, timings, lease):
     # the map names an object by its file name alone, so a source must not share one with a D3D member
-    clash = sorted(n for n in source_names(root) if os.path.splitext(n)[0].lower() in D3D_OBJECTS)
+    clash = [path for path in source_paths(root) if stem_of(path).lower() in D3D_OBJECTS]
     if clash:
-        raise SystemExit(f'src/{clash[0]} builds an object with the name of a {D3D_LIBRARY} member that the build '
+        raise SystemExit(f'{clash[0]} builds an object with the name of a {D3D_LIBRARY} member that the build '
                          'links as an object (D3D_OBJECTS in tools/build.py); rename the source.')
     d3d = d3d_objects(root, xdk, lease=lease)
     plan = BuildPlan(root, xdk, jobs, timings, lease)
@@ -463,9 +503,12 @@ def _build(root, xdk, units, exe, include, jobs, reuse, timings, lease):
 
 
 def header_paths(root):
-    return [os.path.join(folder, name) for base in ('include', 'src')
-            for folder, _, files in os.walk(os.path.join(root, base))
-            for name in files if name.endswith('.h')]
+    return [in_tree(root, path) for path in source_tree.headers(root)]
+
+
+def include_flags(root):
+    """Return a compiler /I option for each game header and source folder."""
+    return [word for folder in source_tree.include_folders(root) for word in ('/I', in_tree(root, folder))]
 
 
 def newest_header(headers):
@@ -473,7 +516,11 @@ def newest_header(headers):
 
 
 def write_response(path, objects, include=()):
-    """Keep the link order even when the paths exceed the command line limit."""
+    """Write quoted object paths and /INCLUDE: options to path.
+
+    A response file preserves link order even when the paths exceed the
+    command line limit.
+    """
     with open(path, 'w', encoding='utf-8') as f:
         f.writelines(f'"{tool_arg(obj)}"\n' for obj in objects)
         f.writelines(f'/INCLUDE:{symbol}\n' for symbol in include)
@@ -505,7 +552,7 @@ class BuildPlan:
             self.config = json.load(f)
         headers = header_paths(root)
         self.newest = newest_header(headers)
-        self.includes = ['/I', os.path.join(root, 'include'), '/I', os.path.join(root, 'src')]
+        self.includes = include_flags(root)
         self.timings = {} if timings is None else timings
         self.timings.update(compile=0.0, compiled=0, link=None)
         self.pending = []
@@ -524,39 +571,38 @@ class BuildPlan:
         started = time.perf_counter()
         if self.jobs > 1:
             parallel_compile(self.pending, self.jobs, self.compile_one)
-        else:
-            for obj, args in self.pending:
+        # Only the parent confirms each success, after joining any workers.
+        for obj, args in self.pending:
+            if self.jobs <= 1:
                 self.compile_one(obj, args)
-        # Only the live parent acknowledges success after joining the workers.
-        for obj, _ in self.pending:
             remove_if_present(obj + '.building')
         self.timings['compile'] += time.perf_counter() - started
         self.timings['compiled'] += len(self.pending)
         self.pending.clear()
 
     def add(self, name, depends, args, *, headers=True):
-        """Add an object to the link and compile it if any dependency is newer
-        or the object is incomplete. With headers=True, a change to any header
-        under include/ or src/ also triggers compilation."""
+        """Add an object to the link and queue it if _needs_compile says to rebuild.
+
+        With headers=True, a newer .h file under include/ or src/ also
+        triggers compilation. The header scan skips src/stubs/.
+        """
         obj = os.path.join(self.obj_dir, name)
         if _needs_compile(obj, depends, self.newest if headers else 0):
             self.pending.append((obj, args))
-            if self.jobs == 1:
-                self.compile_pending()
         self.objects.append(obj)
 
     def sources(self, units):
-        """Add the selected src/*.cpp files. For a marked source, compile a
+        """Add the selected sources of the game. For a marked source, compile a
         generated translation unit that includes it and its stand-in callers.
         Keep both files as dependencies of the object."""
-        for name in source_names(self.root):
-            if units is not None and f'src/{name}' not in units:
+        for source_path in source_paths(self.root):
+            if units is not None and source_path not in units:
                 continue
-            path = os.path.join(self.root, 'src', name)
-            stem = os.path.splitext(name)[0]
+            path = in_tree(self.root, source_path)
+            stem = stem_of(path)
             text = _read(path)
-            flags = file_flags(text, name, self.config)
-            marked = self.markers.get(f'src/{name}')
+            flags = file_flags(text, os.path.basename(path), self.config)
+            marked = self.markers.get(source_path)
             compiled, depends = path, [path, self.config_path]
             if marked:
                 compiled = os.path.join(self.gen, f'{stem}_tu.cpp')
@@ -647,4 +693,6 @@ def current_image(exe, stamp, inputs):
 
 
 if __name__ == '__main__':
+    ap = argparse.ArgumentParser(description='Build the checker image with Xbox SDK 5849 and print the linker map path.')
+    ap.parse_args()
     print(build())

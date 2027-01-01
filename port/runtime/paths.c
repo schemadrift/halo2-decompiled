@@ -13,12 +13,13 @@
      is in for a user with no home at all. On Windows
      %HALO2_PORT_ROOT%, else %LOCALAPPDATA%\halo2-port, with the folder
      Windows itself names where the variable is missing, and the one the
-     program is in where Windows names none;
+     program is in where Windows names none. On either system, if the
+     program's folder cannot be found, the current folder takes its place;
    - drive X: is <root>/x (the letter in lower case), or the folder
      $HALO2_PORT_DRIVE_X names (upper-case letter), so the game's disc
-     (d:) can stay where it is. d: can also be the image of the disc: then
-     the path goes on behind the image's name, "/games/disc.iso/maps/x.map",
-     and disc_files.c finds the place in it;
+     (d:) can stay where it is. If d: is a disc image, the path within it
+     follows the image name, as in "/games/disc.iso/maps/x.map".
+     disc_files.c locates the file in the image;
    - a path without a drive is on d:, the title's own drive; an empty
      path names nothing, and fails as a path not found;
    - backslashes become slashes; "." is dropped and ".." goes up, never
@@ -35,7 +36,8 @@
      The path can still be mapped if the folder cannot be created;
    - a map pack's files on t: are where the player has put them (map_packs.c).
 
-   port_host_path is also the port's C call for this mapping
+   Start at port_host_path, near the end, which maps one path with the
+   functions above it. It is also the port's C call for this mapping
    (host_paths.h): the compiler layer's fopen maps the game's C-library
    file names with it ("d:\launch.txt" in game_loop.cpp). */
 
@@ -88,8 +90,9 @@ int port_host_program_folder(char *folder, size_t size)
 
 /* the player's home: $HOME, else what the system's list of users says (a
    program started by the system itself has no HOME), else the folder the
-   program is in, which stays the same wherever it is started from. Asked
-   for once. (linux/play.sh has the same rule) */
+   program is in (linux/play.sh has the same rule). This keeps the saves
+   in the same place regardless of where the program starts. If that folder
+   cannot be found, use the current folder. Ask for the fallback once. */
 static char port_home[512];
 static pthread_once_t port_home_once = PTHREAD_ONCE_INIT;
 
@@ -122,11 +125,23 @@ int port_home_path(char *folder, size_t size)
 	const int length = snprintf(folder, size, "%s", port_home_folder());
 	return length < 0 || (size_t)length >= size ? -1 : 0;
 }
+
+static int port_default_root(char *folder, size_t size)
+{
+	const char *data = getenv("XDG_DATA_HOME");
+	if (data && *data == '/')
+		return snprintf(folder, size, "%s/halo2-port", data);
+	return snprintf(folder, size, "%s/.local/share/halo2-port", port_home_folder());
+}
+
+static void port_folder_slashes(char *folder) { (void)folder; }
+static int port_root_slash(const char *folder, const char *slash) { return slash == folder; }
 #else
 /* the folder for the user's own files of a program, where the environment
    does not name it (a service, a task, a start with an environment of its
-   own): Windows's own answer, else the folder the program is in, which stays
-   the same wherever it is started from. Asked for once */
+   own): Windows's own answer, else the folder the program is in. This keeps
+   the saves in the same place regardless of where the program starts.
+   If that folder cannot be found, use the current folder. Ask for the fallback once */
 static char port_local[1024];
 static pthread_once_t port_local_once = PTHREAD_ONCE_INIT;
 
@@ -148,47 +163,33 @@ static const char *port_local_folder(void)
 	pthread_once(&port_local_once, port_local_ask);
 	return port_local;
 }
-#endif
 
-int port_root_folder(char *folder, size_t size)
+static int port_default_root(char *folder, size_t size)
 {
-	const char *value = port_setting("HALO2_PORT_ROOT");
-	int length;
-	if (value)
-		length = snprintf(folder, size, "%s", value);
-#ifdef _WIN32
-	/* the user's local application data, as Windows programs keep theirs */
-	else
-		length = snprintf(folder, size, "%s/halo2-port", port_local_folder());
-#else
-	else if ((value = getenv("XDG_DATA_HOME")) != NULL && *value == '/')
-		length = snprintf(folder, size, "%s/halo2-port", value);
-	else
-		length = snprintf(folder, size, "%s/.local/share/halo2-port", port_home_folder());
-#endif
-	return length < 0 || (size_t)length >= size ? -1 : 0;
+	return snprintf(folder, size, "%s/halo2-port", port_local_folder());
 }
 
 /* The drive and the settings file can both be given with backslashes. */
 static void port_folder_slashes(char *folder)
 {
-#ifdef _WIN32
-	for (; *folder; folder++)
+	for (; *folder; folder += port_host_letter_size(folder))
 		if (*folder == '\\')
 			*folder = '/';
-#endif
 }
 
-/* Returns 1 if SLASH is the first character of FOLDER or the slash
-   after a Windows drive letter and colon. Keep that slash because
-   E: alone means the current folder on that drive. */
+/* Keep the slash after a drive letter and colon. E: alone means the
+   current folder on that drive. */
 static int port_root_slash(const char *folder, const char *slash)
 {
-#ifdef _WIN32
-	if (slash - folder == 2 && folder[1] == ':')
-		return 1;
+	return slash == folder || (slash - folder == 2 && folder[1] == ':');
+}
 #endif
-	return slash == folder;
+
+int port_root_folder(char *folder, size_t size)
+{
+	const char *value = port_setting("HALO2_PORT_ROOT");
+	int length = value ? snprintf(folder, size, "%s", value) : port_default_root(folder, size);
+	return length < 0 || (size_t)length >= size ? -1 : 0;
 }
 
 /* the host folder for a drive letter (lower case) */
@@ -238,9 +239,13 @@ void port_make_folders(const char *folder)
 
 /* ---- names in another case ---- */
 
-/* PATH ends in a name that begins at NAME. Where that is missing, one in its
-   folder that differs in case alone takes its place. 0, or -1 (errno set) when
-   the host could not tell */
+/* Looks for another spelling of the last name in PATH when the exact
+   name is missing. NAME points to the start of that name in PATH,
+   right after a slash. Windows handles case itself. Elsewhere a match
+   in the cached folder list supplies the spelling. The list also keeps
+   names from unsuccessful lookups because the caller may create them.
+   Returns 0 even when no name matches. Returns -1 with errno set when
+   the host cannot tell. */
 #ifdef _WIN32
 static int port_match_case(char *path, char *name)
 {
@@ -390,9 +395,10 @@ static size_t port_length_above(const char *host_path, size_t length, size_t dri
 	return length > drive_length ? length - 1 : length;
 }
 
-/* puts COMPONENT behind the LENGTH letters of a host path: as the folder there
-   spells it, or as the game does where there is no such name yet. 0, or -1
-   with both errors set */
+/* Append COMPONENT to a host path of LENGTH bytes. On Linux, if the
+   exact name is missing, use the spelling of a matching name in the folder
+   listing. The list can also hold names from earlier unsuccessful lookups.
+   With no match, keep the game's spelling. 0, or -1 with both errors set */
 static int port_add_component(char *host_path, size_t length, size_t size, const char *component)
 {
 	if (length + 1 + strlen(component) + 1 > size)
@@ -413,23 +419,24 @@ int PORT_HOST_CALL port_host_path(const char *console_path, char *host_path, siz
 {
 	char letter, component[256];
 	const char *rest = console_path;
-	size_t length, drive_length, pack;
+	size_t length, drive_length, pack_length;
 	int n;
 	if (!console_path || !host_path || size == 0)
 		return port_path_fails(PORT_ERROR_INVALID_PARAMETER, EINVAL);
 	if (!*console_path)
 		return port_path_fails(ERROR_PATH_NOT_FOUND, ENOENT);
 	letter = port_path_drive(rest);
-	pack = port_map_pack_path ? port_map_pack_path(rest, host_path, size) : 0;
-	if (pack)
-		rest += pack;
+	pack_length = port_map_pack_path ? port_map_pack_path(rest, host_path, size) : 0;
+	if (pack_length)
+		rest += pack_length;
 	else
 	{
 		if ((rest[0] | 0x20) == letter && rest[1] == ':')
 			rest += 2;
 		if (port_drive_folder(letter, host_path, size) != 0)
 			return port_path_fails(ERROR_INVALID_NAME, ENAMETOOLONG);
-		port_drive_make(letter, host_path); /* until the folder is found (drives.c) */
+		port_drive_make(letter, host_path); /* Skip creation for the last folder found on this drive (drives.c).
+		                                      Map the path even if creation fails. */
 	}
 	drive_length = length = strlen(host_path);
 	while ((n = port_next_component(&rest, component, sizeof(component))) != 0)

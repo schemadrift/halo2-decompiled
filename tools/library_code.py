@@ -7,13 +7,16 @@ instead.
 Start with LibraryCode.learn. It follows the calls of the selected functions
 into the libraries and finds where the libraries keep their variables on the
 disc. check_targets.py uses those addresses and asks LibraryCode.verdict about
-every library function and import that no marker settles.
+unmarked library functions and imports. It skips calls whose names already disagree.
 
-config/library_versions.csv lists functions whose code differs on the disc,
-because the game was linked with another version of the library. A row with a
+config/library_versions.csv lists known differences in library code and call
+targets, including differences between library versions. A row with a
 name stands for a function that the game calls. A row without one stands for a
 function inside a library. It counts only where a library function calls it,
 or where the optimizer built the library together with the game.
+
+A row can also name a variable of the game that stands in for one of a
+library, because not every version of the library has it.
 """
 import csv
 import os
@@ -26,20 +29,25 @@ from check_targets import (COMPILER_HELPERS, compare, dword, field_starts, liter
                            relative_targets, straddling_offsets)
 from inventory import SECTION_OWNERS
 from linkmap import plain_name
-from reduced import LIBRARY_MEMBERS, fields_within, library_object
-from xbe import ROOT
+from reduced import LIBRARY_MEMBERS, fields_within, library_object, overlapping_fields
+from source_tree import ROOT
 
 VERSIONS_CSV = os.path.join(ROOT, 'config', 'library_versions.csv')
 LIBRARY_OWNER = re.compile(r'xdk:|third:bink')  # owners in config/functions.csv whose code comes from a library
 # what src/ and config/ call the functions that only a decorated name stands for
 SPECIAL_NAMES = {**COMPILER_HELPERS, '??2@': 'operator new', '??3@': 'operator delete'}
 KERNEL = 'xboxkrnl:'  # begins the map's object of what the console's kernel supplies
-MIN_FIXED_BYTES = 6  # with fewer bytes to compare in all, two functions cannot be told apart
+MIN_FIXED_BYTES = 6  # minimum evidence for verifying a function when the comparison finds no difference
 
 
 def read_versions(path=VERSIONS_CSV):
-    """{address on the disc: plain name} of the library functions whose code differs there.
-    The name is empty for a function inside a library, which the game never calls by itself."""
+    """Map disc addresses to plain names from the library version table.
+
+    A row identifies a differing library function or a game variable
+    that stands in for a library variable. An empty name denotes an
+    internal function. The game can call it directly when the optimizer
+    builds the library with the game.
+    """
     with open(path, newline='', encoding='utf-8') as f:
         return {int(row['address'], 16): row['name'] for row in csv.DictReader(f)}
 
@@ -50,15 +58,19 @@ def library_name(symbol):
 
 
 def is_import(symbol):
-    """Whether a symbol is an entry of the import table, which holds the number of a kernel function or variable.
-    The map gives each entry two names."""
+    """Check whether the symbol names a kernel import table entry.
+
+    Each entry holds a function or variable number and has two names in the map.
+    """
     return symbol.object.startswith(KERNEL) and not symbol.function
 
 
 class LibraryCode:
-    """Compares library functions of our image (a reduced.Image) with the code
-    on the disc. identity (check_targets.Identity) knows the marked functions
-    that a library calls. versions is read_versions' table."""
+    """Compare library functions in the rebuilt image (reduced.Image) with the disc.
+
+    identity (check_targets.Identity) identifies marked functions called by
+    the library. versions supplies the table returned by read_versions.
+    """
 
     def __init__(self, ours, retail, identity, versions=None):
         self.ours, self.retail, self.identity = ours, retail, identity
@@ -72,8 +84,11 @@ class LibraryCode:
         self.reached = {}  # the same name -> the last offset into the variable that the library's code confirms
 
     def settles(self, symbol, va):
-        """Whether verdict can judge a target: a function or an import of a library, in our image or on the disc,
-        that no marker in src/ stands for."""
+        """Check whether verdict can judge this target as a library function or import.
+
+        Leave marked functions to Identity. For unmarked functions, either
+        image can supply the evidence that the target belongs to a library.
+        """
         if symbol.name in self.identity.address_of or va in self.identity.claimed:
             return False
         if library_object(symbol.object):
@@ -81,7 +96,10 @@ class LibraryCode:
         return symbol.function and self.library_address(va)
 
     def library_address(self, va):
-        """Whether the disc has library code at va, by the inventory or, without a row there, by the section."""
+        """Check whether va belongs to library code on the disc.
+
+        Use the section only if the inventory has no row for va.
+        """
         if va in self.identity.rows:
             return bool(LIBRARY_OWNER.match(self.identity.rows[va].get('owner', '')))
         return any(s.va <= va < s.va + s.vsize and s.name in SECTION_OWNERS for s in self.retail.sections)
@@ -89,20 +107,24 @@ class LibraryCode:
     # What a function of ours consists of, and the disc's code beside it
 
     def body(self, symbol):
-        """(start, code without the fill behind it, its absolute fields, its relative fields)."""
+        """Return the function's start, code, absolute fields and relative fields.
+
+        Strip trailing padding from the code. A four-byte address field can
+        start up to three bytes before the function and still overlap its
+        first instruction, so include those fields too.
+        """
         if symbol.va not in self.bodies:
             start, limit = self.ours.linkmap.extent(symbol)
             end = self.end_of_code(start, limit, symbol.object)
             code = self.ours.image.read(start, end - start).rstrip(b'\xcc')
-            self.bodies[symbol.va] = (start, code, fields_within(self.ours.absolute, start - 3, end),
-                                      fields_within(self.ours.relative, start - 3, end))
+            self.bodies[symbol.va] = (start, code, *overlapping_fields(self.ours, start, end))
         return self.bodies[symbol.va]
 
     def end_of_code(self, start, limit, source):
-        """Where the function that starts at start ends: behind a return or a jump that nothing before it jumps past.
-        With a jump table, whose targets this does not read, only fill behind it is the end.
+        """Look for the end of the function at start, just after a return or jump that no earlier branch jumps past.
+        Since we do not read jump table targets, also require padding after that instruction if we saw a jump table.
 
-        limit is the next name of the map, which can come too late, as a static function has none. It can also come
+        limit is the next name in the map. It can come too late if the map omits a static function. It can also come
         too early: a function in assembly holds labels that the map names like functions of their own. It falls
         through to them, or it jumps to them or calls them without an address field, because the assembler knew
         the distance."""
@@ -113,7 +135,8 @@ class LibraryCode:
                     self.ours.image.read(start, limit - start), start):
                 if last in ('ret', 'jmp') and at > furthest and (mnemonic == 'int3' or not has_table):
                     return at
-                if mnemonic[0] in 'jc' and operand.startswith('0x') and at + size - 4 not in fields:
+                if ((mnemonic == 'call' or mnemonic.startswith('j')) and operand.startswith('0x')
+                        and at + size - 4 not in fields):
                     furthest = max(furthest, int(operand, 16))
                 has_table |= mnemonic == 'jmp' and '*4' in operand
                 falls_through = at + size == limit and mnemonic not in ('ret', 'jmp', 'call', 'nop', 'int3')
@@ -126,14 +149,14 @@ class LibraryCode:
             limit = self.ours.linkmap.extent(label)[1]
 
     def theirs(self, va, size):
-        """size bytes of the disc's image at va, or none where it holds no section."""
+        """Read size bytes at va from the disc image, returning b'' on ValueError."""
         try:
             return self.retail.read(va, size)
         except ValueError:
             return b''
 
     def fixed_bytes(self, symbol):
-        """How many bytes of the function the linker leaves alone: what a comparison rests on."""
+        """Count the code bytes left after masking complete address fields."""
         start, code, absolute, relative = self.body(symbol)
         return len(code) - len(masked_offsets(start, len(code), absolute + relative))
 
@@ -161,8 +184,12 @@ class LibraryCode:
         return compare(code, theirs, masked) is not None
 
     def references(self, symbol, va):
-        """What the function calls and reads: (symbol of ours, offset into it, address on the disc) for each
-        address field that leaves it. Its own code must agree with the disc's."""
+        """Yield the function's references to external symbols.
+
+        Each tuple gives the linked symbol, the offset into it and the
+        corresponding target address on the disc. The caller must first
+        check that the function's own code matches.
+        """
         start, code, _, _, pairs = self.beside(symbol, va)
         for mine, target in sorted(pairs):
             reached = self.ours.linkmap.symbol_at(mine)
@@ -172,15 +199,15 @@ class LibraryCode:
     # Is it the same function?
 
     def difference(self, symbol, va):
-        """Return the chain of names from symbol down to the first difference
-        from the disc at va, or None if no difference is found.
+        """Return the chain of names from symbol to the first difference at va, or None.
 
-        Compare the function's own code, then follow what it calls and reads.
-        Many library functions differ only in what they call or which variable
-        they set. A listed version counts as the same function. None does not
-        prove that the functions are the same: a variable whose place is
-        unknown gives no difference, and the code can be very short. verdict
-        asks whether there is enough to compare."""
+        Compare the function's code, then follow its calls and data references.
+        Library functions can differ only in which function they call or which
+        variable they set. Accept a version listed at va under the same name.
+
+        None means no difference was found. The code may be short or a variable's
+        address unknown, so verdict checks whether there is enough evidence.
+        """
         key = symbol.va, va
         name = library_name(symbol)
         if key in self.found or self.versions.get(va) == name:
@@ -200,21 +227,28 @@ class LibraryCode:
         return self.found[key]
 
     def function_difference(self, symbol, target):
-        """difference's answer for a function that a library function calls, which can be one of the game's."""
+        """Return the chain of names leading to a difference in the callee, or None.
+
+        A library can call game code. Use Identity for marked functions and
+        functions outside libraries. For other callees, accept a recognized
+        internal version or compare the code and its references recursively.
+        """
         if symbol.name in self.identity.address_of or not library_object(symbol.object):
             return None if self.identity.ok(symbol.va, target) else f'{library_name(symbol)} at {target:#x}'
         return None if self.is_inside_version(symbol, target) else self.difference(symbol, target)
 
     def is_inside_version(self, symbol, va):
-        """Whether symbol can be the function that a row without a name stands for at va.
+        """Check whether symbol matches the unnamed library version at va.
 
-        The row does not say which function it means, so a wrong one has to show in another way. learn must have
-        seen the two together more often than each with anything else, and the disc must not hold symbol's own
-        code at another address."""
+        Consider only calls that learn() recorded for unnamed versions.
+        The pair must account for more than half the calls to our function
+        and more than half the calls to va. Reject it if the disc has the
+        function's own code at another address.
+        """
         return (symbol.va, va) in self.inside and not self.stands_elsewhere(symbol, va)
 
     def stands_elsewhere(self, symbol, va):
-        """Whether the disc holds the function's own code at another address than va."""
+        """Check whether the disc has the function's own code anywhere besides va."""
         start, code, absolute, relative = self.body(symbol)
         masked = masked_offsets(start, len(code), absolute + relative)
         fixed = bytes(k not in masked for k in range(len(code)))
@@ -231,8 +265,7 @@ class LibraryCode:
         return False
 
     def constant_size(self, symbol):
-        """The size of a constant whose bytes tell it apart: a literal or an import, which holds the kernel
-        function's number. None for a variable."""
+        """Return the byte size of a literal or kernel import, or None for a variable."""
         return 4 if is_import(symbol) else literal_size(symbol.name)
 
     def constant_difference(self, symbol, offset, target):
@@ -243,18 +276,24 @@ class LibraryCode:
         return symbol.name
 
     def variable_difference(self, symbol, offset, target):
-        """The name of a library variable if the disc has another one there, or another part of it, else None.
-        Beyond the last offset that is known to lie in the variable there can be data that the map leaves out."""
+        """Return the variable's name if the disc reference points elsewhere, else None.
+
+        Ignore offsets beyond the last one confirmed by library code. The map
+        may omit data that follows the variable.
+        """
         if offset > self.reached.get(symbol.name, -1) or self.variables[symbol.name] + offset == target:
             return None
         return library_name(symbol)
 
-    # What the calls of the whole game tell
+    # What the calls of the selected functions tell
 
     def learn(self, calls):
-        """Go through the functions that calls reach, given as (target in our image, target on the disc), and all
-        that they call in turn. Note which of our functions meets which row without a name, and find the library
-        variables."""
+        """Follow calls to identify library variables and unnamed versions on the disc.
+
+        Each input pair gives a target in our image and its counterpart on
+        the disc. Follow further references only where the functions' own
+        code agrees.
+        """
         fields, inside, seen = {}, [], set()  # fields: a variable's name -> (its place, offset) of each field for it
         waiting = [(self.ours.linkmap.symbol_at(mine), target) for mine, target in calls]
         waiting = [(s, target) for s, target in waiting if s is not None and s.function]
@@ -274,9 +313,11 @@ class LibraryCode:
         self.pair_inside(inside)
 
     def place_variables(self, fields):
-        """Decide where each library variable is. Only a field that leads to the start of a variable says so,
-        because one further in can mean data behind it that the map leaves out. Where such fields disagree, as
-        after a wrong call, more than half of them decide."""
+        """Choose each library variable's address from fields with zero offset.
+
+        A nonzero offset may point past the variable to data omitted from the
+        map. If the zero-offset fields disagree, require a strict majority.
+        """
         for name, found in fields.items():
             starts = Counter(place for place, offset in found if not offset)
             place = max(starts, key=starts.get, default=None)
@@ -285,22 +326,29 @@ class LibraryCode:
                 self.reached[name] = max(offset for p, offset in found if p == place)
 
     def pair_inside(self, met):
-        """Decide which of our functions each row without a name stands for. met lists (our address, the disc's
-        address) for every call to such a row. More than half of the calls to either of the two must agree."""
+        """Pair functions with unnamed versions using a strict majority on both sides.
+
+        met lists (our address, disc address) for each call to an unnamed
+        version. Count repeated calls to the same pair separately.
+        """
         ours, theirs = Counter(mine for mine, _ in met), Counter(va for _, va in met)
         self.inside = {(mine, va) for (mine, va), count in Counter(met).items()
                        if count * 2 > max(ours[mine], theirs[va])}
 
     def other_variable(self, symbol, va):
-        """The library variable at va on the disc, where our image has symbol, a variable of the game."""
-        if library_object(symbol.object):
+        """Return the name of the library variable at va if it conflicts with symbol.
+
+        Return None if no library variable is known there, if symbol belongs
+        to a library or if the table lists symbol as the stand-in at va.
+        """
+        if library_object(symbol.object) or self.versions.get(va) == plain_name(symbol.name):
             return None
         return next((plain_name(name) for name, address in self.variables.items() if address == va), None)
 
     def evidence(self, symbol, va):
-        """How many bytes difference compares when it finds nothing: the fixed code of the function and of all that
-        it calls, and the constants that they read. A row without a name adds nothing. The count stops once it
-        reaches MIN_FIXED_BYTES."""
+        """Count the fixed code bytes of the function and its callees and the bytes of the constants they read.
+        A named version counts even when difference skips its code. A row without a name adds nothing.
+        The count stops once it reaches MIN_FIXED_BYTES."""
         count, waiting, seen = 0, [(symbol, va)], set()
         while waiting and count < MIN_FIXED_BYTES:
             s, at = waiting.pop()
@@ -315,15 +363,21 @@ class LibraryCode:
         return count
 
     def is_listed(self, symbol, va):
-        """Whether the table lists the library function symbol for a call of the game to va. The optimizer can put
-        the code of a library that it builds together with the game into the game's functions, which then call the
-        inside of that library themselves. No other call of the game leads to a row without a name."""
+        """Check whether the version table covers a game call to symbol at va.
+
+        A named row must match the function name. Accept an unnamed version
+        only for a library member built with the game, since inlining can
+        expose calls to internal library functions.
+        """
         return self.versions.get(va) == library_name(symbol) or (
             symbol.object in LIBRARY_MEMBERS and self.is_inside_version(symbol, va))
 
     def verdict(self, symbol, va):
-        """(verdict, category, where the code differs) for a target that is symbol in our image and va on the disc.
-        Only an unverified target has a category."""
+        """Compare the linked symbol with the target at va on the disc.
+
+        Return (verdict, category, where the code differs). Only an unverified
+        target has a category.
+        """
         if is_import(symbol):
             other = self.constant_difference(symbol, 0, va)
             return ('differs', None, other) if other else ('verified', None, None)

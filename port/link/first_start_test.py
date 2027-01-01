@@ -5,13 +5,14 @@ Start at main to see which checks run. They lie in first_start_tests/, a file fo
 share. Place runs one Linux case in its own folder. WindowsStarts collects cases and runs them together under Wine.
 
 This script makes disc images and game folders from small files with the headers the program reads.
-It uses no game data. A small program links first_start.c, ask_player.c, disc_copy.c, map_file.c and data_folder.c with
-the runtime's disc_image.c and disc_files.c. It prints what drive d: is, a folder or an image, and on request every file
-that it has with a sum of its bytes.
+It uses no game data. A small program links first_start.c, ask_player.c, disc_copy.c, map_file.c and the data_*.c files with
+the runtime's disc_image.c and disc_files.c. It prints what drive d: is, a folder or an image. On request it lists
+each file it opens with the CRC-32 checksum of the bytes it reads.
 
 The checks cover:
 
-- playing from a disc image where it lies, and remembering it for the next start; one that is gone or another one then;
+- playing from a disc image where it lies, remembering it for the next start, and telling the player then when it is gone or
+  is another one;
 - copying just the game files from a disc image and remembering the folder for the next start;
 - refusing incomplete, damaged or unsuitable images and telling the player what to do;
 - changing random bytes in directory tables with the compiler's address checks enabled;
@@ -27,8 +28,9 @@ Five further starts use the system dialogs on a hidden Wine desktop, with player
     python3 port/link/first_start_test.py --no-wine        # Linux alone
     python3 port/link/first_start_test.py --port FOLDER    # the files from another copy of port/
 
-Products go under build/port/first-start-test/. Exit status 0 when every check passes, 1 when one fails, 2 when a
-program does not build.
+Products go under build/port/first-start-test/. Exit status is 0 when every check passes and 1 when a check fails.
+Compiler and linker errors normally give status 2. Failure to compile a Windows startup file or to build
+the Windows msvcrt import library gives status 1.
 """
 import argparse
 import concurrent.futures
@@ -49,6 +51,7 @@ def main():
     ap.add_argument("--no-wine", action="store_true", help="leave the Windows program out")
     ap.add_argument("--keep", action="store_true", help="leave the made-up files there")
     args = ap.parse_args()
+    # Some starts of first.exe have no HALO2_PORT_ROOT: their saves lie in a LOCALAPPDATA of the test's own (windows.py).
     test_settings.own(common.OUT.parent / "first-start-root", rootless=("first.exe",))
     shutil.rmtree(common.OUT, ignore_errors=True)
     (common.OUT / "cases").mkdir(parents=True)
@@ -58,7 +61,8 @@ def main():
         jobs = [pool.submit(in_place.check_in_place, check, plain),
                 pool.submit(images.check_images, check, plain), pool.submit(images.check_wrong, check, plain),
                 pool.submit(images.check_stopped, check, plain), pool.submit(asking.check_asking, check, plain),
-                pool.submit(asking.check_terminal, check, plain), pool.submit(damaged.check_damaged, check, plain)]
+                pool.submit(asking.check_terminal, check, plain), pool.submit(damaged.check_font_table, check, plain),
+                pool.submit(damaged.check_damaged, check, plain)]
         reads, rounds = images.check_random(check, checked)
         starts = "left out" if args.no_wine else windows.check_windows(check, port)
         for job in jobs:

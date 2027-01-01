@@ -2,6 +2,11 @@
    driver and the sound server's client. When the caller supplies no thread
    attributes, request a 2 MB stack.
 
+   Start at port_link_thread_create. __wrap_pthread_create gives it the port's
+   calls and pthread_create gives it the libraries' calls.
+   port_link_threads_signal sends a signal to the program's own threads, for
+   standstill.c.
+
    Each thread that runs port_link_thread_begin unblocks its fault signals.
    The runtime tries to give it a separate signal stack so it can report a
    stack overflow. We count these threads and record the first ones in a
@@ -30,6 +35,11 @@
    get no stack for signals */
 #pragma weak port_host_fault_stack
 
+/* weak too: the small programs draw nothing */
+#include "../graphics/graphics_cores.h"
+#pragma weak port_cores_before_create
+#pragma weak port_cores_after_create
+
 /* What a thread gets with no attributes supplied. The C library would give it the limit of
    the terminal the game was started from, 8 MB on most systems, out of the 4 GB of
    addresses a 32-bit program has; and the software graphics driver starts a thread
@@ -55,17 +65,19 @@ volatile unsigned long port_link_library_threads_started, port_link_library_thre
 /* The threads' table: a row for each of the first PORT_LINK_THREAD_ROWS threads,
    written once as the thread begins, its kernel id last, so that a row with an id is
    whole. port/link.py reads it while the program runs (port/linker/run_threads.py,
-   THREAD_TABLE). A thread without a row may also have started inside the C library,
-   for a timer for example, by a name that nothing here can take the place of.
+   THREAD_TABLE). The main thread gets its row from port_link_thread_main.
+   A thread has no row if the table was full. Other threads also have no row
+   if they start without port_link_thread_begin, or if the C library starts them inside itself, for a
+   timer for example, by a name that nothing here can take the place of.
    The C library's timer and asynchronous I/O helpers block every signal, so
-   a signal handler cannot install an alternate stack on them either. */
+   sending them one, for its handler to install an alternate stack, fails too. */
 #define PORT_LINK_THREAD_ROWS 4096
 enum
 {
 	PORT_LINK_THREAD_PORT = 1,    /* started by the program's own code */
 	PORT_LINK_THREAD_LIBRARY = 2, /* started by a library inside itself */
 	PORT_LINK_THREAD_MAIN = 4,    /* the main thread (start.cpp's main) */
-	PORT_LINK_THREAD_GIVEN = 8,   /* has the runtime's stack for signals */
+	PORT_LINK_THREAD_GIVEN = 8,   /* has an alternate signal stack */
 	PORT_LINK_THREAD_OPENED = 16, /* a fault signal was blocked, and let in */
 	PORT_LINK_THREAD_BLOCKED = 32 /* and 32 << i: started with fault signal i of
 	                                 port_link_thread_faults blocked */
@@ -127,8 +139,9 @@ void port_link_thread_main(void)
 	port_link_thread_write(PORT_LINK_THREAD_MAIN | (given ? PORT_LINK_THREAD_GIVEN : 0));
 }
 
-/* Sends a signal to the main thread and to every thread that the program's own code started, except the caller.
-   A library's threads are left alone, since one may take the interrupted system call for a failure. */
+/* Sends a signal to the main thread and the program's own threads recorded in the table.
+   Skips the caller and any thread without a row.
+   Leaves library threads alone because they may take an interrupted system call for a failure. */
 void port_link_threads_signal(int signal_number);
 void port_link_threads_signal(int signal_number)
 {
@@ -217,13 +230,20 @@ static int port_link_thread_create(int library, pthread_t *thread, const pthread
 		return result;
 	}
 	start = malloc(sizeof(*start));
-	/* no memory for that: the thread starts as it was asked for */
-	if (!start)
-		return real(thread, attributes, routine, argument);
-	start->routine = routine;
-	start->argument = argument;
-	start->library = library;
-	result = real(thread, attributes, port_link_thread_begin, start);
+	/* (without memory for a record the thread starts as it was asked for) */
+	if (start)
+	{
+		start->routine = routine;
+		start->argument = argument;
+		start->library = library;
+		routine = port_link_thread_begin;
+		argument = start;
+	}
+	/* A new thread gets the cores of the one that starts it, and only two threads of the game may be held to the fast ones. */
+	int const restore = port_cores_before_create && port_cores_before_create();
+	result = real(thread, attributes, routine, argument);
+	if (restore)
+		port_cores_after_create(restore);
 	if (result != 0)
 		free(start);
 	return result;

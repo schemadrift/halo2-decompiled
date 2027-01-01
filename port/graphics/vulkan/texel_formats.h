@@ -1,4 +1,5 @@
 /* port/graphics/vulkan/texel_formats.h: a texture's texels as an image holds them: bytes, fours or four floats.
+   Start at port_vk_texel_encoding to see which representation a sampler uses.
    Part of graphics_vulkan.c. */
 
 /* Textures as images of bytes. The software path reads each channel of most formats as a
@@ -6,14 +7,15 @@
    fragment shaders divide the k they read by d (port_shader_texel_of_bytes), so the value is
    the software path's, bit for bit. HALO2_PORT_VULKAN_TEXTURE_BYTES: 1, images of bytes; 0,
    of fours, or four floats where those are off too; unset, 1 on a card and 0 where the
-   processor draws (port_vk_texture_bytes_mode, above). The lighter way has them always: a
-   card filters no fours. ../docs/vulkan.md, "The texels of an image", has which format
-   becomes what, and why each driver has its own default */
+   processor draws (port_vk_texture_bytes_mode in draw_rings.h). The lighter path ignores this setting and
+   prefers bytes because the card cannot filter fours. Raw shadow depths and some other formats still use floats.
+   ../docs/vulkan.md, "The texels of an image", has which format becomes what, and why each driver has its own default */
 static unsigned char port_vk_bytes_refused[256];     /* formats whose byte encoding failed */
 /* the counts (port_vulkan_texture_byte_counts): images made of bytes, of
-   four floats (not a render target's own), fillings of bytes, failed
-   attempts to stage texels as bytes */
-static unsigned long long port_vk_byte_counts[4];
+   four floats (not a render target's own), fillings of bytes, retries
+   with four floats after byte encoding fails */
+enum { PORT_VK_BYTES_MADE, PORT_VK_FLOATS_MADE, PORT_VK_BYTES_FILLED, PORT_VK_BYTES_FAILED, PORT_VK_BYTE_COUNTS };
+static unsigned long long port_vk_byte_counts[PORT_VK_BYTE_COUNTS];
 static float *port_vk_decoded;                       /* a level's decoded texels, before their bytes */
 static size_t port_vk_decoded_room;
 
@@ -29,10 +31,13 @@ static int port_vk_texture_bytes_on(void)
 
 /* Textures as images of fours. Each texel holds the bytes of the four texels that a
    filtered read there weighs: its own, the one after it, the one below and the one below and
-   after, so such a read is one fetch in the place of four (../docs/vulkan.md, "The texels of
-   an image"). The shaders must know of it, so it goes with the constants in the shader's key
-   (HALO2_PORT_VULKAN_FIXED_STATE). HALO2_PORT_VULKAN_TEXTURE_BYTES=1 comes before it */
-static unsigned long long port_vk_four_counts[2];    /* images made, fillings */
+   after. One fetch takes the place of four when port_shader_quick_address handles both axes.
+   Otherwise the shader still makes four fetches (../docs/vulkan.md, "The texels of an image").
+   The shaders must know of it, so it goes with the constants in the shader's key
+   (HALO2_PORT_VULKAN_FIXED_STATE). HALO2_PORT_VULKAN_TEXTURE_FOURS: 0 turns fours off, unset or 1
+   allows them. HALO2_PORT_VULKAN_TEXTURE_BYTES=1 comes before it */
+enum { PORT_VK_FOURS_MADE, PORT_VK_FOURS_FILLED, PORT_VK_FOUR_COUNTS };
+static unsigned long long port_vk_four_counts[PORT_VK_FOUR_COUNTS];
 
 static int port_vk_texture_fours_on(void)
 {
@@ -44,36 +49,28 @@ static int port_vk_texture_fours_on(void)
 	return port_vk_texture_fours_mode && port_vk_fixed_state;
 }
 
-/* Returns 1 for a volume, a signed channel marked in s->signs, a format
-   outside the byte format table or a format that failed exact byte encoding.
-   A pair stores its signs in s->kind, so they do not count here.
-   The caller decides whether to use rounded bytes. The lighter path
-   makes an exception for raw shadow depths. */
-static int port_vk_rounds(struct port_sampler const *s)
+/* Return 1 if the volume, signed channels or format rule out exact byte encoding. */
+PORT_VK_INLINE int port_vk_lacks_exact_bytes(struct port_sampler const *s, unsigned signs)
 {
-	return s->volume || (s->signs & 15) || s->format >= 256 || port_vk_bytes_refused[s->format];
+	return s->volume || signs || s->format >= sizeof(port_vk_bytes_refused) || port_vk_bytes_refused[s->format];
 }
 
-/* Chooses how the image stores each texel. Returns 4 for four bytes,
-   PORT_VK_FOURS for four neighboring texels packed together, or 16 for
-   four floats. For either byte encoding, fills divisors in red, green,
-   blue, alpha order. For floats, leaves divisors untouched.
-   The format numbers follow port_texel_kind in graphics_samplers.c. */
-static DWORD port_vk_texture_divisors(struct port_sampler const *s, float divisors[4])
+/* Returns 1 if the lighter path should consider rounding this texture's texels to bytes.
+   That is a volume, a signed channel marked in s->signs, a format outside the byte format table or a
+   format that failed exact byte encoding.
+   A pair (PORT_TEXEL_PAIR, two bytes a texel) stores its signs in s->kind, so they do not count here.
+   The caller decides whether to use rounded bytes. The lighter path
+   makes an exception for raw shadow depths. */
+PORT_VK_INLINE int port_vk_rounds(struct port_sampler const *s)
 {
-	float d[4] = {255.0f, 255.0f, 255.0f, 255.0f};
-	/* the lighter way favors bytes, as a small chip filters no
-	   four floats: port_vk_texels_rounded where they are not exact */
-	if (port_vk_light && s->format != PORT_SHADOW_FORMAT && port_vk_rounds(s))
-	{
-		memcpy(divisors, d, sizeof(d));
-		return 4;
-	}
-	/* (signed parts are no whole number over a divisor) */
-	if (!(port_vk_texture_bytes_on() || port_vk_texture_fours_on()) || s->volume || s->signs || s->format >= 256 ||
-		port_vk_bytes_refused[s->format])
-		return 16;
-	switch (s->format)
+	return port_vk_lacks_exact_bytes(s, s->signs & 15);
+}
+
+/* Set the divisors for an exact byte image or return 0 for an unsupported format.
+   The caller starts all four at 255. The format numbers follow port_texel_kind in graphics_samplers.c. */
+PORT_VK_INLINE int port_vk_texture_divisors(DWORD format, float d[4])
+{
+	switch (format)
 	{
 	case 0x04: case 0x1d:                         /* 4-4-4-4: port_over_15 */
 		d[0] = d[1] = d[2] = d[3] = 15.0f;
@@ -85,20 +82,45 @@ static DWORD port_vk_texture_divisors(struct port_sampler const *s, float diviso
 		d[0] = d[2] = 31.0f;
 		d[1] = 63.0f;
 		break;
-	case 0x06: case 0x12: case 0x07: case 0x1e:   /* 8-8-8-8 words, the greys, alpha alone, the palette and */
-	case 0x00: case 0x13: case 0x01: case 0x1b:   /* the blocks: port_over_255 */
+	case 0x06: case PORT_VK_LINEAR_ARGB8888:      /* 8-8-8-8 words, the grays, alpha alone, the palette and */
+	case 0x07: case PORT_VK_LINEAR_XRGB8888:      /* the blocks: port_over_255 */
+	case 0x00: case 0x13: case 0x01: case 0x1b:
 	case 0x19: case 0x1f: case 0x1a: case 0x20:
 	case 0x0b: case 0x0c: case 0x0e: case 0x0f:
 		break;
-	default:                                      /* the shadow compare's raw depths, a format not read */
-		return 16;
+	default:                                      /* Raw shadow depths, two-byte pairs and unrecognized formats have no byte divisors here. */
+		return 0;
 	}
+	return 1;
+}
+
+/* Like PORT_VK_FOURS, these encodings give the texel size in their low byte. */
+enum { PORT_VK_BYTE_TEXEL = 4, PORT_VK_FLOAT_TEXEL = 16 };
+
+/* Chooses how the image stores each texel. Returns 4 for four bytes,
+   PORT_VK_FOURS for four neighboring texels packed together, or 16 for
+   four floats. For either byte encoding, fills divisors in red, green,
+   blue, alpha order. For floats, leaves divisors untouched. */
+static DWORD port_vk_texel_encoding(struct port_sampler const *s, float divisors[4])
+{
+	float d[4] = {255.0f, 255.0f, 255.0f, 255.0f};
+	/* the lighter way favors bytes, as a small chip filters no
+	   four floats: port_vk_texels_rounded where they are not exact */
+	if (port_vk_light && s->format != PORT_SHADOW_FORMAT && port_vk_rounds(s))
+	{
+		memcpy(divisors, d, sizeof(d));
+		return PORT_VK_BYTE_TEXEL;
+	}
+	/* Rounding looks only at the four channel bits. Exact encoding requires the whole sign field to be zero. */
+	if (!(port_vk_texture_bytes_on() || port_vk_texture_fours_on()) || port_vk_lacks_exact_bytes(s, s->signs) ||
+		!port_vk_texture_divisors(s->format, d))
+		return PORT_VK_FLOAT_TEXEL;
 	memcpy(divisors, d, sizeof(d));
-	return port_vk_texture_bytes_on() ? 4 : PORT_VK_FOURS;
+	return port_vk_texture_bytes_on() ? PORT_VK_BYTE_TEXEL : PORT_VK_FOURS;
 }
 
 /* Decode one face or volume slice into the shared float buffer. Return 0 if it cannot grow. */
-static inline __attribute__((always_inline)) int port_vk_decode_face(struct port_sampler const *s, DWORD level,
+PORT_VK_INLINE int port_vk_decode_face(struct port_sampler const *s, DWORD level,
 	DWORD face, size_t values)
 {
 	if (values > port_vk_decoded_room)
@@ -165,19 +187,36 @@ static int port_vk_texels_to_bytes(struct port_sampler const *s, DWORD level, DW
 	return 1;
 }
 
-/* The lighter way: one level's face (a volume's slice) as the bytes nearest to
-   its values, k over 255. A signed part, twice a signed byte over 255, is held
-   as that byte and 128 more, so that the card's filter meets no jump from 127
-   to -128 (vulkan/light_reads.h takes it back). 0 with no memory */
+/* Return the size of one face or slice. Level zero uses the sampler's own dimensions. */
+PORT_VK_INLINE VkExtent2D port_vk_level_extent(struct port_sampler const *s, DWORD level)
+{
+	if (!level)
+		return (VkExtent2D){ s->width, s->height };
+	return (VkExtent2D){ s->mips[level].width, s->mips[level].height };
+}
+
+/* Map an RGBA channel index to its sign bit. The sampler stores the bits in ARGB order, alpha lowest. */
+PORT_VK_INLINE unsigned port_vk_channel_sign_bit(unsigned channel)
+{
+	return channel == 3 ? 1u : 2u << channel;
+}
+
+/* Writes one face of a mip level or one volume slice as rounded bytes for the lighter path.
+   Returns 1 on success and 0 if the decode buffer cannot grow.
+   Each unsigned channel gets the nearest byte k whose value is k divided by 255.
+   A signed channel represents twice a signed byte divided by 255. Adding 128 to that byte
+   keeps the card's filter from crossing a jump from 127 to -128. vulkan/light_reads.h
+   removes the offset. */
 static int port_vk_texels_rounded(struct port_sampler const *s, DWORD level, DWORD face, unsigned char *out)
 {
-	size_t const values = 4 * (size_t)(level ? s->mips[level].width : s->width) * (level ? s->mips[level].height : s->height);
+	VkExtent2D const extent = port_vk_level_extent(s, level);
+	size_t const values = 4 * (size_t)extent.width * extent.height;
 	size_t i;
 	if (!port_vk_decode_face(s, level, face, values))
 		return 0;
 	for (i = 0; i < values; i++)
 	{
-		int const biased = s->signs & ((i & 3) == 3 ? 1u : 2u << (i & 3));
+		int const biased = s->signs & port_vk_channel_sign_bit(i & 3);
 		float const k = biased ? port_vk_decoded[i] * 127.5f + 128.0f : port_vk_decoded[i] * 255.0f;
 		out[i] = (unsigned char)(k > 0.0f ? k < 255.0f ? k + 0.5f : 255.0f : 0.0f);
 	}
@@ -194,8 +233,8 @@ int port_vulkan_texture_level(struct port_sampler const *s, DWORD level, DWORD f
 {
 	static uint32_t *bytes;
 	static size_t room;
-	DWORD width = level ? s->mips[level].width : s->width, height = level ? s->mips[level].height : s->height;
-	size_t texels = (size_t)width * height;
+	VkExtent2D const extent = port_vk_level_extent(s, level);
+	size_t const texels = (size_t)extent.width * extent.height;
 	BYTE *to = out;
 	if (fours)
 	{
@@ -213,6 +252,6 @@ int port_vulkan_texture_level(struct port_sampler const *s, DWORD level, DWORD f
 		!port_vk_texels_to_bytes(s, level, face, texels, divisors, to))
 		return 0;
 	if (fours)
-		port_texels_fours(bytes, width, height, out);
+		port_texels_fours(bytes, extent.width, extent.height, out);
 	return 1;
 }

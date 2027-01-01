@@ -3,7 +3,7 @@ import argparse
 import os
 import re
 
-from runner import GAME_SOURCE, MENUS_OUT, PLAY_RUN, PORT_OUT, WINPLAY_OUT, WINPLAY_RUN
+from runner import MENUS_OUT, PLAY_RUN, PORT_OUT, WINPLAY_OUT, WINPLAY_RUN
 from runner.pictures_drawn import DRAW_FRAMES_MOST, draw_frames_env
 from runner.ready import READY_LEAST, READY_MOST
 from runner.script_copies import PACE_LEAST
@@ -18,7 +18,8 @@ def parser(summary):
     ap.add_argument("--seconds", type=float, help="each run's time limit when its script gives none (300)")
     ap.add_argument("--tag", help="link.py's tag when the script gives none (menus)")
     ap.add_argument("--every", type=float, help="keep the newest frame every SECONDS (3)")
-    ap.add_argument("--data", help="the data folder (default: port/play/run.py's, $HALO2_PORT_DRIVE_D)")
+    ap.add_argument("--data", help="the disc's image or the folder that has maps (default: port/play/run.py's, "
+                                   "$HALO2_PORT_DRIVE_D)")
     ap.add_argument("--look", action="store_true", help="keep each run's frames with PNG copies to look at")
     ap.add_argument("--play-arg", action="append", default=[], help="any other port/play/run.py option")
     ap.add_argument("--no-guard", action="store_true", help="no guard (it stops a run when a campaign screen opens)")
@@ -45,13 +46,16 @@ def parser(summary):
                     "build/menus/windows)")
     ap.add_argument("--relink", action="store_true", help="with --windows: link the image again, from the files as "
                     "they are now, and end (a Linux run always does; a Windows run takes the image that is there)")
+    ap.add_argument("--film-decoder", metavar="FOLDER", help="with --windows: copy the films' decoder "
+                    "from FOLDER (port/library/film_decoder_build.sh makes one) to the program if it is not there; the "
+                    "program shows no films unless it finds one beside itself or in the Windows system folder")
     ap.add_argument("--tags", metavar="TAG[,TAG...]", help="the link tag of each script in the order given, in place "
                     "of its own (port/menus/suite.py's places)")
     ap.add_argument("--caches", metavar="NAME[,NAME...]", help="the kept cache of each script in the order given, in "
                     "place of its own; a script that keeps none has none")
-    ap.add_argument("--pictures", metavar="FOLDER", help="keep one picture of each screen a path's presses found, in "
-                    "FOLDER, as PATH-LINE-SCREEN.bmp (delete them by hand; port/menus/pictures.py compares two "
-                    "folders)")
+    ap.add_argument("--pictures", metavar="FOLDER", help="keep one picture for each press, of the screen it found or of the "
+                    "level (0x0), in FOLDER, as PATH-LINE-SCREEN.bmp (delete them by hand; port/menus/pictures.py "
+                    "compares two folders)")
     ap.add_argument("--check", action="store_true", help="check the scripts' format only")
     ap.add_argument("--dry-run", action="store_true", help="print each run's command; no run")
     ap.add_argument("--table-only", action="store_true", help="write the tables again from the last runs")
@@ -63,14 +67,13 @@ def parser(summary):
     ap.add_argument("--menus-out", help=argparse.SUPPRESS)
     ap.add_argument("--winplay-out", default=WINPLAY_OUT, help=argparse.SUPPRESS)
     ap.add_argument("--port-out", default=PORT_OUT, help=argparse.SUPPRESS)
-    ap.add_argument("--src", default=GAME_SOURCE, help=argparse.SUPPRESS)
     return ap
 
 
 def parse(summary, argv):
     args = parser(summary).parse_args(argv)
     args.menus_out = args.menus_out or (os.path.join(MENUS_OUT, "windows") if args.windows else MENUS_OUT)
-    args.plays = not (args.dry_run or args.table_only)          # whether paths are to be played if the runner gets that far
+    args.plays = not (args.dry_run or args.table_only)          # --check, --clean and a Windows relink end early
     return args
 
 
@@ -84,6 +87,8 @@ def problem(args):
         return "--times needs --ready SECONDS and every frame drawn (no --draw-frames)"
     if args.windows and args.play_arg:
         return "--windows takes no --play-arg (it is port/play's)"
+    if args.film_decoder and not args.windows:
+        return "--film-decoder goes with --windows: on Linux the program finds the films' decoder by itself"
     if args.draw_frames is not None and draw_frames_env(args.draw_frames) is None:
         return ("--draw-frames takes one frame in N (1 to 1000) or a number of seconds with an s after it "
                 "(up to %gs)" % DRAW_FRAMES_MOST)

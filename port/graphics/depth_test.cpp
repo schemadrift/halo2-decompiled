@@ -11,19 +11,22 @@
    first frame shows how many pixels the second pass must cover.
    Each scene checks its own result.
    - Draw slanted rectangles in white, writing depth. Redraw them in red
-     with an alpha test and equal depth. Every white pixel must turn red.
-     Repeat for z and w.
+     with a final combiner, an alpha test and equal depth. Every white pixel
+     must turn red. Repeat with less or equal, for z and w. Pass "layers"
+     to run just these checks, which also apply to the lighter shaders.
    - Clear each cell to a different depth. A red rectangle at that depth
      must appear. A blue rectangle two steps away must disappear.
-   - Repeat with the same depths written through a lock.
+   - Repeat with the same depths written through a lock. Pass "equal" to
+     stop here. The lighter path interpolates offset w at the corners
+     and does not promise the exact per-pixel offset checked below.
    - Apply the game's decal offset of -200 to each pixel's w, with zero
      slope scale (decal_layer_set_render_state). Check the change in depth
      steps, allowing for rounding at 2^23. Run with and without a pixel
      program to exercise both software loops.
 
-   picture_tests.py compares the colour counts and depth checksums with
+   picture_tests.py compares the color counts and depth checksums with
    the software run. It tests both Vulkan depth formats and simulates
-   division by reciprocal in all shaders or only those with an alpha test.
+   a rounding error in all exact fragment shaders or only those with an alpha test.
    It also checks the software loops four and eight pixels at a time. */
 
 #include "test_scenes.h"
@@ -46,8 +49,7 @@ enum { ON_Z = 1, ON_W = D3DZB_USEW };
    division by w. ON_W uses w itself. */
 static void vertex(float x, float y, float z, float w, DWORD color)
 {
-	D3DDevice_SetVertexDataColor(9, color);
-	window_vertex(x, y, z * w, w);
+	set_colored_window_vertex(x, y, z * w, w, color);
 }
 
 struct corner
@@ -96,13 +98,13 @@ static void white_pass(DWORD depth_mode)
 	D3DDevice_SetRenderState(D3DRS_ALPHATESTENABLE, 0);
 }
 
-/* the pass where the depth is equal: nothing written to the depth, and a
-   pixel program of another shape (an alpha test that every pixel passes) */
-static void equal_pass(DWORD depth_mode)
+/* Test depth without writing it. The alpha test changes the pixel program
+   but lets every pixel through. */
+static void equal_pass(DWORD depth_mode, DWORD comparison = D3DCMP_EQUAL)
 {
 	D3DDevice_SetRenderState(D3DRS_ZENABLE, depth_mode);
 	D3DDevice_SetRenderState(D3DRS_ZWRITEENABLE, 0);
-	D3DDevice_SetRenderState(D3DRS_ZFUNC, D3DCMP_EQUAL);
+	D3DDevice_SetRenderState(D3DRS_ZFUNC, comparison);
 	D3DDevice_SetRenderState(D3DRS_ALPHATESTENABLE, 1);
 	D3DDevice_SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_GREATER);
 	D3DDevice_SetRenderState(D3DRS_ALPHAREF, 16);
@@ -157,18 +159,20 @@ static void offset_on(float steps)
 	D3DDevice_SetRenderState(D3DRS_POLYGONOFFSETZSLOPESCALE, 0);
 }
 
-/* Compare the depth words with and without the offset. Count drawn pixels
-   that move by the requested steps, stay put or move by another amount.
-   At 2^23 the float spacing reaches one step. Rounding with d + 0.5f
-   favours even words there, so crossing below 2^23 can change the result
-   by one step. An untouched background pixel counts only if it changes. */
+/* How many drawn pixels moved by the requested steps, stayed put or moved by another amount. */
 struct moves
 {
 	unsigned long moved, still, other;
 };
 
+enum { DECAL_OFFSET = -200 };
 static DWORD plain[HEIGHT][WIDTH];
 
+/* Compares the depth words drawn without the offset (plain) and with it (words)
+   and counts the drawn pixels by how far they moved.
+   At 2^23 the float spacing reaches one step. Rounding with d + 0.5f
+   favors even words there, so crossing below 2^23 can change the result
+   by one step. An untouched background pixel counts only if it changes. */
 static moves count_moves(long steps)
 {
 	moves m = { 0, 0, 0 };
@@ -191,12 +195,12 @@ static moves count_moves(long steps)
 
 /* Depths shared by the clear and lock tests. Above 2^23 use even words
    plus the maximum, 0xffffff. Lower values include pairs on either side
-   of 0x600000 and 0x300000, and depths as small as one step. */
+   of 0x600000 and 0x300000, and the first three words. */
 static DWORD const cell_words[CELLS] = {
 	0x800000, 0x900002, 0xa5a5a4, 0xbffffe, 0xc00000, 0xc00002, 0xd12346, 0xe00000,
 	0xf0f0f0, 0xfffffe, 0xffffff, 0x400000, 0x48d159, 0x5fffff, 0x600001, 0x6abcde,
 	0x7fffff, 0x200000, 0x2fffff, 0x300001, 0x3abcdf, 0x180000, 0x1c0001, 0x0c0001,
-	0x0e1234, 0x012345, 0x01c000, 0x0000c0, 0x000007, 0x000003, 0x000002, 0x000001
+	0x0e1234, 0x012345, 0x01c000, 0x0000c0, 0x000007, 0x000002, 0x000001, 0x000000
 };
 
 /* Draw red at each cell's depth and blue two steps away. Neither draw writes depth. */
@@ -231,7 +235,7 @@ static D3DSurface *begin_frame(D3DSurface *depth)
 	return back;
 }
 
-/* Count the colours, swap and release the back buffer. */
+/* Count the colors, swap and release the back buffer. */
 static counts end_frame(D3DSurface *back)
 {
 	counts c;
@@ -253,25 +257,37 @@ static D3DSurface *begin_white_frame(DWORD mode)
 	return back;
 }
 
-/* surfaces drawn, then drawn again where the depth is equal (ON_Z or ON_W); and the words read back */
+/* Draw the white base and red overlay, then return the white, red and blue
+   pixel counts. The caller forces zero offset to test the comparison itself.
+   As in play, there is no readback between layers to synchronize the draws. */
+static counts redraw(DWORD mode, DWORD comparison)
+{
+	static D3DPIXELSHADERDEF program;
+	D3DSurface *back = begin_white_frame(mode);
+	equal_pass(mode, comparison);
+	show_register(&program, 0, VERTEX_COLOR_REGISTER);
+	slanted(mode, RED);
+	D3DDevice_SetPixelShaderProgram(NULL);
+	return end_frame(back);
+}
+
 static void drawn_then_equal(DWORD mode)
 {
-	D3DSurface *back;
 	char const *const name = mode == ON_Z ? "z" : "w";
-	counts alone, both;
-	DWORD sum;
-	back = begin_white_frame(mode);
-	sum = checksum(g_depth, WIDTH, HEIGHT);
-	alone = end_frame(back);
-	back = begin_white_frame(mode);
-	equal_pass(mode);
-	slanted(mode, RED);
-	both = end_frame(back);
+	D3DSurface *back = begin_white_frame(mode);
+	DWORD const sum = checksum(g_depth, WIDTH, HEIGHT);
+	counts const alone = end_frame(back);
+	float const before = port_pixel_layers_nearer_choose(0.0f);
+	counts const equal = redraw(mode, D3DCMP_EQUAL);
+	counts const less_equal = redraw(mode, D3DCMP_LESSEQUAL);
+	port_pixel_layers_nearer_choose(before);
 	printf("depth drawn on %s: %lu pixels white alone; with the equal pass %lu white left, %lu red; words %08lx\n", name,
-		alone.white, both.white, both.red, (unsigned long)sum);
-	TEST_CHECK("depth", mode == ON_Z ? "drawn on z, then equal: every pixel drawn again" :
-		"drawn on w, then equal: every pixel drawn again",
-		alone.white > MIN_SLANTED_PIXELS && both.white == 0 && both.red == alone.white);
+		alone.white, equal.white, equal.red, (unsigned long)sum);
+	printf("depth less or equal on %s: %lu white left, %lu red\n", name, less_equal.white, less_equal.red);
+	TEST_CHECK("depth", mode == ON_Z ? "drawn on z, then equal and less or equal: every pixel drawn again" :
+		"drawn on w, then equal and less or equal: every pixel drawn again",
+		alone.white > MIN_SLANTED_PIXELS && equal.white == 0 && equal.red == alone.white &&
+		less_equal.white == 0 && less_equal.red == alone.white);
 }
 
 /* Read back the cells and check that every red rectangle and no blue one passed. */
@@ -282,7 +298,8 @@ static void check_cell_colors(D3DSurface *back, char const *source, char const *
 	TEST_CHECK("depth", check, c.red == RED_PIXELS && c.blue == 0);
 }
 
-/* cleared, then equal */
+/* Clears each cell to a depth of its own. Red drawn at that depth must appear
+   in every cell, and blue drawn two steps away in none. */
 static void cleared_then_equal(void)
 {
 	D3DSurface *back = begin_frame(g_depth);
@@ -297,7 +314,8 @@ static void cleared_then_equal(void)
 	check_cell_colors(back, "cleared", "cleared, then equal: every cell's own word drawn, none two steps away");
 }
 
-/* from the memory, then equal */
+/* Writes each cell's depth through a lock, then makes the same check as
+   cleared_then_equal. The low byte of each word, 0x5a, is the stencil. */
 static void written_then_equal(void)
 {
 	D3DSurface *back = begin_frame(g_depth);
@@ -312,7 +330,7 @@ static void written_then_equal(void)
 	check_cell_colors(back, "from the memory", "from the memory, then equal: every cell's own word drawn, none two steps away");
 }
 
-/* moved by the offset on w, with no pixel program or with one that shows the corners' colour, as the game's draws have
+/* moved by the offset on w, with no pixel program or with one that shows the corners' color, as the game's draws have
    (it stays set, so the scenes without one come first) */
 static void moved_by_the_offset(bool with_program)
 {
@@ -328,13 +346,13 @@ static void moved_by_the_offset(bool with_program)
 	end_frame(back);
 	back = begin_frame(g_depth);
 	white_pass(ON_W);
-	offset_on(-200.0f);
+	offset_on(DECAL_OFFSET);
 	slanted(ON_W, WHITE);
 	offset_on(0.0f);
 	keep(g_depth, words[0], WIDTH, HEIGHT);
 	sum = checksum(g_depth, WIDTH, HEIGHT);
 	drawn = end_frame(back).white;
-	m = count_moves(-200);
+	m = count_moves(DECAL_OFFSET);
 	printf("depth offset -200 on w%s: %lu pixels, %lu words moved by it, %lu left as they were, %lu anything else; words %08lx\n",
 		with_program ? ", with a pixel program" : "", drawn, m.moved, m.still, m.other, (unsigned long)sum);
 	TEST_CHECK("depth", with_program ? "the offset on w, with a pixel program: every word 200 of its own steps lower" :
@@ -342,11 +360,11 @@ static void moved_by_the_offset(bool with_program)
 		drawn > MIN_SLANTED_PIXELS && m.moved == drawn && m.still == 0 && m.other == 0);
 }
 
-int main()
+int main(int argc, char **argv)
 {
 	D3DPRESENT_PARAMETERS parameters = present_parameters(WIDTH, HEIGHT);
 	void *device = NULL;
-	unsigned long counted[8];
+	unsigned long counted[PORT_BACKEND_COUNTS];
 	Direct3D_CreateDevice(0, D3DDEVTYPE_HAL, NULL, D3DCREATE_HARDWARE_VERTEXPROCESSING, &parameters,
 		(D3DDevice **)&device);
 	if (!device)
@@ -362,12 +380,21 @@ int main()
 
 	drawn_then_equal(ON_Z);
 	drawn_then_equal(ON_W);
-	cleared_then_equal();
-	written_then_equal();
-	moved_by_the_offset(false);
-	moved_by_the_offset(true);
+	if (argc != 2 || strcmp(argv[1], "layers"))
+	{
+		/* Partial clears keep the preceding w draw's reciprocal encoding on the
+		   lighter path. The lock lets the next z draw use fractions instead. */
+		cleared_then_equal();
+		written_then_equal();
+		if (argc != 2 || strcmp(argv[1], "equal"))
+		{
+			moved_by_the_offset(false);
+			moved_by_the_offset(true);
+		}
+	}
 	port_backend_counts(counted);
-	printf("frames checked %lu, different %lu\n", counted[6], counted[7]);
+	printf("frames checked %lu, different %lu\n",
+		counted[PORT_BACKEND_FRAMES_CHECKED], counted[PORT_BACKEND_FRAMES_DIFFERENT]);
 	D3DResource_Release(g_depth);
 	printf("done %d failures\n", test_failures);
 	return test_end();

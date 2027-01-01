@@ -1,4 +1,6 @@
 /* port/graphics/vulkan/submissions.h: commands given to the card, with a wait and without; an image's change of layout.
+   Start at port_vk_give to submit without waiting or port_vk_flush to wait for all outstanding work.
+   port_vk_layout records a barrier when a target changes layout or stays in the transfer destination layout.
    Part of graphics_vulkan.c. */
 
 /* the last command of every submission: what its copies wrote is there for
@@ -35,6 +37,30 @@ static uint32_t port_vk_commands_end(VkCommandBuffer buffers[2])
 	return count;
 }
 
+/* A flush can fail before it waits, for example when ending a command buffer runs out
+   of memory. Wait directly on the fences of work already submitted. If the card cannot
+   confirm completion, forget its handles without freeing resources it may still use. */
+static void port_vk_wait_pending(void)
+{
+	VkFence fences[PORT_VULKAN_SUBMITS + 1];
+	uint32_t count;
+	VkResult waited;
+	if (port_vk_hung)
+		return;
+	count = port_vk_append_pending_fences(fences, 0);
+	if (port_vk_idle_out)
+		fences[count++] = port_vk_idle_fence;
+	if (!count)
+		return;
+	waited = port_vk_wait_fences(count, fences);
+	if (waited == VK_ERROR_DEVICE_LOST)
+		waited = vkDeviceWaitIdle(port_vk_device);   /* as in port_vk_release */
+	if (waited != VK_SUCCESS && waited != VK_ERROR_DEVICE_LOST)
+		port_vk_leave_hung();
+	else
+		port_vk_idle_out = 0;
+}
+
 /* Submits the recorded commands and waits for all outstanding work, including
    commands submitted without a wait at present or when a ring filled up.
    Returns 1 when every ring is free to reuse, even if there was nothing to
@@ -48,7 +74,8 @@ static int port_vk_flush(int why)
 	uint32_t given = 0;
 	uint64_t from;
 	int i;
-	if (port_vk_hung)
+	/* A failed wait can leave the flush fence in use until cleanup. */
+	if (port_vk_hung || port_vk_idle_out)
 		return 0;
 	if (!port_vk_recording && !port_vk_given_since_flush)
 	{
@@ -108,7 +135,7 @@ static int port_vk_ring_turn(void)
    Returns 1 on success, including when there are no commands to submit.
    After a submission the next commands go into the other buffer.
    If present is set, the submission counts as a frame presented without a wait. */
-static int port_vk_give(int present)
+static int port_vk_submit(int present, uint64_t acquired, uint64_t ready)
 {
 	VkCommandBuffer buffers[2];
 	VkSubmitInfo submit;
@@ -118,14 +145,30 @@ static int port_vk_give(int present)
 		return 1;
 	if (!(submit.commandBufferCount = port_vk_commands_end(buffers)))
 		return 0;
+#ifdef PORT_ANDROID_APP
+	/* The previous use finished before recording began. A reset fence
+	   might never signal if the queue refuses the new work. */
+	port_vk_window_fences[port_vk_current] = 0;
+#endif
 	result = vkResetFences(port_vk_device, 1, &port_vk_fences[port_vk_current]);
 	if (result != VK_SUCCESS)
 		return port_vk_broke(result, "a fence could not be reset");
 	submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
 	submit.pCommandBuffers = buffers;
+	VkFlags stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+	if (acquired)
+	{
+		submit.waitSemaphoreCount = submit.signalSemaphoreCount = 1;
+		submit.pWaitSemaphores = &acquired;
+		submit.pWaitDstStageMask = &stage;
+		submit.pSignalSemaphores = &ready;
+	}
 	result = vkQueueSubmit(port_vk_queue, 1, &submit, port_vk_fences[port_vk_current]);
 	if (result != VK_SUCCESS)
 		return port_vk_broke(result, "the host device did not take the commands");
+#ifdef PORT_ANDROID_APP
+	port_vk_window_fences[port_vk_current] = port_vk_fences[port_vk_current];
+#endif
 	port_vk_pending[port_vk_current] = 1;
 	port_vk_numbers[port_vk_current] = ++port_vk_submitted;
 	port_vk_draws_given[port_vk_current] = port_vk_draws_given_last = port_vk_draw_now;
@@ -145,14 +188,70 @@ static int port_vk_give(int present)
 	return 1;
 }
 
+static int port_vk_give(int present)
+{
+	return port_vk_submit(present, 0, 0);
+}
+
+#ifdef PORT_ANDROID_APP
+static int port_vk_window_submit(uint64_t acquired, uint64_t ready)
+{
+	return port_vk_submit(1, acquired, ready);
+}
+#endif
+
+/* Returns the stages of the card that work with an image in this layout, and gives in *ACCESS the ways they read or write it. A
+   new image, whose layout is still undefined, has nothing to wait for: the top of the pipeline and no access. */
+PORT_VK_INLINE VkFlags port_vk_layout_stage(uint32_t layout, VkFlags *access)
+{
+	switch (layout)
+	{
+	case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
+		*access = VK_ACCESS_TRANSFER_WRITE_BIT;
+		return VK_PIPELINE_STAGE_TRANSFER_BIT;
+	case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
+		*access = VK_ACCESS_TRANSFER_READ_BIT;
+		return VK_PIPELINE_STAGE_TRANSFER_BIT;
+	case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
+		*access = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+		return VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+	case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
+		*access = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+		return VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+	case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
+		/* a texture, or a render target that the pixel stage reads as one */
+		*access = VK_ACCESS_SHADER_READ_BIT;
+		return VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+	default:
+		*access = 0;
+		return VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+	}
+}
+
+/* Describes the barrier that moves IMAGE from one layout to another, and gives the stages of the card that it stands between.
+   The caller fills in which part of the image it is about (subresourceRange). */
+PORT_VK_INLINE VkImageMemoryBarrier port_vk_layout_barrier(VkImage image, uint32_t from, uint32_t to, VkFlags *source_stage,
+	VkFlags *target_stage)
+{
+	VkImageMemoryBarrier barrier;
+	memset(&barrier, 0, sizeof(barrier));
+	barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+	*source_stage = port_vk_layout_stage(from, &barrier.srcAccessMask);
+	*target_stage = port_vk_layout_stage(to, &barrier.dstAccessMask);
+	barrier.oldLayout = from;
+	barrier.newLayout = to;
+	barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barrier.image = image;
+	return barrier;
+}
+
 /* moves the image to the layout the next command needs, keeping its
    pixels (a new image has none to keep) */
 static void port_vk_layout(struct port_vulkan_image *image, uint32_t layout)
 {
 	VkImageMemoryBarrier barrier;
-	VkFlags stages[2], access[2];
-	uint32_t which[2];
-	int i;
+	VkFlags source_stage, target_stage;
 	/* (two copies into an image one after another need their order too) */
 	if (image->layout == layout && layout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
 		return;
@@ -163,54 +262,13 @@ static void port_vk_layout(struct port_vulkan_image *image, uint32_t layout)
 	/* every layout but these two may be written in */
 	if (layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL && layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
 		image->changes = ++port_vk_change_clock;
-	which[0] = image->layout;
-	which[1] = layout;
-	for (i = 0; i < 2; i++)
-	{
-		switch (which[i])
-		{
-		case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
-			access[i] = VK_ACCESS_TRANSFER_WRITE_BIT;
-			stages[i] = VK_PIPELINE_STAGE_TRANSFER_BIT;
-			break;
-		case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
-			access[i] = VK_ACCESS_TRANSFER_READ_BIT;
-			stages[i] = VK_PIPELINE_STAGE_TRANSFER_BIT;
-			break;
-		case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
-			access[i] = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-			stages[i] = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-			break;
-		case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
-			access[i] = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-			stages[i] = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-			break;
-		case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
-			/* a render target the pixel stage reads as a texture */
-			access[i] = VK_ACCESS_SHADER_READ_BIT;
-			stages[i] = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-			break;
-		default:
-			access[i] = 0;
-			stages[i] = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
-			break;
-		}
-	}
-	memset(&barrier, 0, sizeof(barrier));
-	barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-	barrier.srcAccessMask = access[0];
-	barrier.dstAccessMask = access[1];
-	barrier.oldLayout = image->layout;
-	barrier.newLayout = layout;
-	barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	barrier.image = image->image;
+	barrier = port_vk_layout_barrier(image->image, image->layout, layout, &source_stage, &target_stage);
 	barrier.subresourceRange.aspectMask = image->depth ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT :
 		VK_IMAGE_ASPECT_COLOR_BIT;
 	barrier.subresourceRange.levelCount = 1;
 	barrier.subresourceRange.layerCount = 1;
 	port_vk_close_pass();
 	port_time_count(PORT_COUNT_BARRIERS);
-	vkCmdPipelineBarrier(port_vk_commands, stages[0], stages[1], 0, 0, NULL, 0, NULL, 1, &barrier);
+	vkCmdPipelineBarrier(port_vk_commands, source_stage, target_stage, 0, 0, NULL, 0, NULL, 1, &barrier);
 	image->layout = layout;
 }

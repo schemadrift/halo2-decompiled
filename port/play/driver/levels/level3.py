@@ -10,13 +10,14 @@ import math
 import re
 
 from driver import watches
-from driver.geometry import box, box_at, centre, flat, inside
+from driver.geometry import box, box_at, center, flat, inside
 from driver.look import floats
 
 NAME = "third"
-THOUSAND = 0                                # (its goals' numbers are its volumes')
+THOUSAND = 0                                # added to a volume to make its goal: here the two are the same
 VOLUMES = 52
-# The scripts determine the order of the goals.
+# The level's scripts determine the order of the goals. A number that begins a sentence below is a script's.
+# A structure is a part of the level that the game loads together.
 # 337 waits for volumes 27 and 28, the device, then 12, 13, 7 and 8. Entering 0 loads structure 2.
 # 338 waits for 9 and 10 before powering device 417.
 # 341 starts its waves in 15, a box 0.2 to 0.4 inside volume 0, then waits for 45.
@@ -33,7 +34,9 @@ VOLUMES = 52
 # 380 places the last group at volume 22 at the bottom of the lift. Defeating it ends the level.
 GOALS = (27, 28, "device", 12, 13, 7, 8, 9, 10, 0, 15, 45, 16, 46, 2, 43, 42, 17, 41, 40, 39, 18, 24, 19, 20,
          32, 34, 35, 4, 29, 21, 31, 26, 22, "last", "end")
-# ticks to stand in each once it is reached
+# Default number of ticks to stand in each volume.
+# Level3.wait_is_over adds script conditions for volumes 13, 21 and 26.
+# For volume 15 it replaces this timer with a script test and a 300-tick limit.
 DWELL = {27: 120, 28: 30, 12: 90, 13: 12, 7: 30, 8: 30, 9: 5, 10: 5, 0: 300, 15: 5, 45: 5, 16: 5, 46: 5, 2: 5,
          43: 5, 42: 5, 17: 5, 41: 5, 40: 5, 39: 5, 18: 5, 24: 5, 19: 5, 20: 5, 32: 5, 34: 5, 35: 5, 4: 5, 29: 5,
          21: 60, 31: 5, 26: 300, 22: 5}
@@ -156,12 +159,12 @@ WEST_17 = ((18.05, -43.75, -4.0), (16.7, -41.45, -4.0), (15.6, -41.15, -4.0))
 NORTH_ROW = RACK_17 + ((18.5, -41.5, -4.0), (18.3, -40.6, -4.0))
 SOUTH_ROW = ((18.7, -46.4, -4.0), (19.2, -48.0, -4.0), (19.4, -48.65, -4.0), (19.5, -49.65, -4.0),
              (19.6, -50.6, -4.0))
-ROWS_17 = (RACK_17, NORTH_ROW[:-1], NORTH_ROW, WEST_17)
-ROWS_17S = (SOUTH_ROW[:2] + ((19.7, -48.6, -4.0),), SOUTH_ROW[:-1], SOUTH_ROW)
+NORTH_WEST_ROWS_17 = (RACK_17, NORTH_ROW[:-1], NORTH_ROW, WEST_17)
+SOUTH_ROWS_17 = (SOUTH_ROW[:2] + ((19.7, -48.6, -4.0),), SOUTH_ROW[:-1], SOUTH_ROW)
 OUT_17 = [*reversed(DOOR_17), *PAST_41]
 # Each alternative gives (approach waypoints, index where they join the main route).
-# The driver first chooses the route with the nearest waypoint. While following it, the driver
-# keeps that route unless the unit falls to the height of another one.
+# The driver first chooses the route with the nearest waypoint. It can change routes if the unit
+# falls to the height of another route or the walk stalls or meets an obstacle.
 LEADS = {2: [([(42.3, -28.5), (41.4, -28.9), (39.9, -29.3), (41.95, -32.9), (43.6, -35.8)], 7),
              ([(45.4, -47.2), (43.4, -44.7), (43.3, -42.3)], 4)],
          # (from the south end of volume 17's floor, a dead end, back north)
@@ -176,9 +179,11 @@ LEADS = {2: [([(42.3, -28.5), (41.4, -28.9), (39.9, -29.3), (41.95, -32.9), (43.
                 (10.7, -78.7, -4.0)], 3)]}
 LEADS[40] += [([*reversed(row), *OUT_17], 0) for row in (SOUTH_ROW, NORTH_ROW, WEST_17)]
 # (from the floor under volume 39's platform back to the jump onto it, for the goals up there)
-UP_39 = WAYS[39][:8]
-LEADS.update({18: [(UP_39, 0)], 24: [(UP_39 + WAYS[18], 0)], 19: [(UP_39 + WAYS[18] + WAYS[24], 0)],
-              20: [(UP_39 + WAYS[18] + WAYS[24] + WAYS[19], 0)]})
+UP_39 = WAYS[39][:-len(PAST_RAIL)]  # WAYS[18] starts at the rail
+LEAD_TO_24 = UP_39 + WAYS[18]
+LEAD_TO_19 = LEAD_TO_24 + WAYS[24]
+LEAD_TO_20 = LEAD_TO_19 + WAYS[19]
+LEADS.update({18: [(UP_39, 0)], 24: [(LEAD_TO_24, 0)], 19: [(LEAD_TO_19, 0)], 20: [(LEAD_TO_20, 0)]})
 # Ways to places out of the enemies' sight, preferred to the unit's own trail: each with the box (x0, x1, y0, y1
 # and, for a slope, its heights) from which the walk to its first place is straight. Chosen by the level's mesh from
 # where the enemies were seen to stand. (volume 17's floor: the corners behind the doorway and beside the south wall;
@@ -224,7 +229,7 @@ ARMS_17 = tuple((lead + row, box) for lead, box in (
     (((22.3, -50.4, -4.0), (22.3, -47.9, -4.0)) + DOOR_17, (20.8, 23.0, -53.0, -47.2)),
     (SOUTH_TO_17, (23.0, 26.4, -54.8, -47.2)),
     (((27.0, -57.1, -4.0), (25.7, -54.2, -4.0)) + SOUTH_TO_17, (26.4, 30.4, -59.4, -54.0)),
-) for row in ROWS_17 + ROWS_17S)
+) for row in NORTH_WEST_ROWS_17 + SOUTH_ROWS_17)
 # (beside the known ways)
 ARMS_4 = ((((20.22, -79.03, -4.0),), (19.0, 21.6, -81.4, -78.4)), (((18.89, -81.5, -4.0),), (17.3, 20.5, -82.6, -80.6)),
           (((16.74, -84.88, -4.0),), (14.8, 19.5, -83.2, -81.4)))
@@ -261,19 +266,23 @@ RIDES, RIDE_SIZE = {}, {}   # no vehicle is driven here
 FRIENDS = (2,)              # friendly team in levels 3, 4 and 5
 # Goals that wait for the defeat of successive waves of enemies.
 WAVES = (45, 46)
-# how near an enemy begins a fight with no hit, where one is placed in sight (elsewhere the option fight_near)
+# Where an enemy is placed in sight, these distances can raise the fight_near threshold for starting a fight without a
+# hit.
 NEAR = {43: 7.0, 42: 5.5, 17: 5.5, 45: 6.0, 46: 6.0}
-# Each goal gives (maximum enemy height above the unit, shield fraction below which to retreat).
+# Goals with limits of their own for fights and retreats. Each gives (additional height limit for enemies above
+# the unit, shield fraction below which to retreat). The lower height limit applies. The default shield
+# fraction is retreat.py's SHIELD_LOW.
 # The two enemies above the landing's edge are out of reach from below.
 DASH = {43: (9.0, 0.7), 42: (1.5, 0.12), 17: (1.0, 0.6)}
-# goals run for from this far off (to the box's middle, flat): no fight and no way back while the run lasts
+# Goals run for from this far off horizontally from the box's middle. The unit skips fights during the run
+# but can retreat to nearby cover when its shield is low.
 RUSH = {4: 10.0, 29: 10.0, 31: 29.5, 26: 23.0}
 # the platform before volume 21 goes down and up again with whoever is on it: the box it is in below, its highest, and
 # for how many ticks the unit may fight on it
 PLATFORM = {21: ((-4.5, 5.5, -76.0, -66.0), -12.8, 150)}
 # goals before which the floor has open edges: a fight's step ends only where the unit has walked
 EDGES = (34, 35, 31, 26)
-# edges with nothing under them, each with how far round it no fallen weapon is gone to
+# (x, y, radius) of edges with nothing under them. The unit fetches no fallen weapon within that radius.
 NO_FLOOR = ((50.4, -82.2, 2.0),)
 # goals before which an enemy this far over or under the unit is fought too (elsewhere 3.0): the
 # group before volume 21 flies
@@ -292,15 +301,16 @@ FRAME_BY = ((12, (24.060, 4.309, -2.100)), (4, (20.704, -80.274, -3.525)))
 
 
 def level5_ticks(text):
-    """Sum the script's tick delays after the last `level5` line, or return None without one.
+    """Return how many ticks the gamepad script's own steps take in the third level.
+    That is the sum of the delays after its last `level5` line, or None if it has no such line.
     The runtime counts the menus and opening scene separately, so campaign level 3's play is its fifth start."""
     total, on = 0, False
     for raw in text.split("\n"):
-        l = raw.split("#")[0].strip()
-        if l.startswith("level5"):
+        command = raw.partition("#")[0].strip()
+        if command.startswith("level5"):
             on, total = True, 0
             continue
-        m = re.match(r"^\+(\d+)t\s", l)
+        m = re.match(r"^\+(\d+)t\s", command)
         if on and m:
             total += int(m.group(1))
     return total if on else None
@@ -309,13 +319,13 @@ def level5_ticks(text):
 def start_frame(reads):
     """The start's frame (its place in the world, its facing) from the two boxes of FRAME_BY, or None while
     they are unread."""
-    centre_pairs = []
+    center_pairs = []
     for n, local in FRAME_BY:
         volume = box(reads, n)
         if volume is None:
             return None
-        centre_pairs.append((centre(volume), local))
-    (world1, local1), (world2, local2) = centre_pairs
+        center_pairs.append((center(volume), local))
+    (world1, local1), (world2, local2) = center_pairs
     facing = (math.atan2(world2[1] - world1[1], world2[0] - world1[0]) -
               math.atan2(local2[1] - local1[1], local2[0] - local1[0]))
     cos_facing, sin_facing = math.cos(facing), math.sin(facing)
@@ -327,6 +337,7 @@ def start_frame(reads):
 
 def door2(driver):
     """Check whether the unit can proceed through door 416 before volume 2.
+    Return (open, maximum wait in ticks, log format, tick rounding interval), as every check in DOORS does.
     The first result is True if global 36 is set or the door is at least halfway open.
     It is None if neither reading is available, so Goals.hold can check again.
     Script 344 sets global 36 and unlocks the door after the last wave's dialogue, about 1,100 ticks later."""
@@ -354,8 +365,15 @@ def door21(driver):
 
 # Goals.hold reads each result as (open or unknown, maximum wait in ticks, log format, tick rounding interval).
 DOORS = {2: door2, 17: door17, 21: door21}
+# The control after volume 28. The timeout applies even without a reading.
+DEVICE_LOW = 0.1
+DEVICE_MIN_TICKS, DEVICE_TIMEOUT = 300, 900
 # the stand on the ramp before volume 13, and its ticks at most after global 21
 STAND13, STAND13_MOST = (18.8, 9.9), 3000
+# Ticks at the head of the stair before volume 17, measured from the start of the stand.
+STAIR_STAND_LIMIT = 2500
+STAIR_STAND_AGAIN = 4000     # a later sample can start another stand
+STAIR_QUIET_TICKS = 300      # leave sooner after this long without a fight
 DOOR_SHUTS = (2, 32)        # goals past which a door shuts behind the player: no retreat back along the trail to it
 
 
@@ -402,13 +420,14 @@ class Level3:
         return None
 
     def wait_is_over(self, goal, tick, since):
-        """Whether a wait counts as over for a unit that has stood in its volume for so many ticks, for the volumes
-        where that is no matter of time alone; None for the others."""
+        """Return whether the wait at a volume is over, or None where DWELL alone decides.
+        since is how many ticks the unit has stood in the volume. At volumes 13, 15, 21 and 26 the state of the
+        scripts counts too."""
         dwelt = since >= DWELL.get(goal, 100)
         # (until script 341, which is woken some ticks after the structure's switch, is past it)
         if goal == 15:
             return self.thread(341) not in (None, "", "f33,f21,f0") or since >= 300
-        if goal in (21, 26):                # (until script 376 has left its wait for every player)
+        if goal in (21, 26):                # (wait up to 900 ticks while script 376 shows the wait for every player)
             return dwelt and ("f5" not in (self.thread(376) or "").split(",") or since >= 900)
         if goal == 13:                      # (a wait for global 21 as well, which script 335 sets)
             told, before = self.script_global(21), [at for g, at in self.s["passed"] if g == 12]
@@ -417,6 +436,8 @@ class Level3:
 
     def goal3(self, seconds, tick, reads, pos, fw, goal):
         """Handle the device, the last fight and the wait on the lift to volume 22.
+        Wait on the lift until the unit enters volume 22 or 1,500 ticks pass. Then the ordinary walk goes on.
+        Skip the lift check for any sample where the volume is unreadable.
         Return True when this method handles the current sample, even if the goal is still pending.
         Return False to let the driver continue with its ordinary walk."""
         s = self.s
@@ -446,7 +467,7 @@ class Level3:
         if value is not None and s.get("device_seen") != round(value, 2):
             s["device_seen"] = round(value, 2)
             self.log("t%d device value %.2f" % (tick, value))
-        if value is not None and value <= 0.1 and since >= 300 or since >= 900:
+        if (value is not None and value <= DEVICE_LOW and since >= DEVICE_MIN_TICKS) or since >= DEVICE_TIMEOUT:
             self.passed(seconds, tick, pos, "stood %d ticks, device value %s" % (
                 since, "%.2f" % value if value is not None else "unread"))
 
@@ -483,10 +504,8 @@ class Level3:
         if s.get("stand_said") != "stand":
             s["stand_said"] = "stand"
             self.log("%.1f s t%d: global 21 %s, global 37 %s: standing on the ramp" % (seconds, tick, g21, g37))
-        pend = s.get("pending")
-        if pend and tick < pend["t0"] + pend["n"] + 8:
+        if self.wait_for_push(tick):
             return True
-        s.pop("pending", None)
         spot = self.unframe(STAND13)
         away = flat(pos, spot)
         if away > 0.4 and s.get("stand_walks", 0) < 8:
@@ -498,20 +517,22 @@ class Level3:
 
     def head_of_stair(self, tick, pos, fw, goal):
         """Hold the stair before volume 17 and face the nearest enemy from the two undying squads.
-        Entering the volume brings eleven or twelve more enemies to the doorway. Stop waiting after 300 ticks without
-        a fight or 2,500 ticks in all. Return True while holding the stair."""
+        Return True while holding the stair. Entering the volume brings eleven or twelve more enemies
+        to the doorway. Stop when more than 300 ticks pass without a fight or the stand lasts more
+        than 2,500 ticks. A new stand can begin more than 4,000 ticks after the previous one starts."""
         s, at = self.s, self.frame(pos)
-        foes = [a for a in s.get("actors") or () if self.enemy(a.team) and a.squad in UNDYING_SQUADS and
-                math.dist(a.place, pos) <= 9.0 and abs(a.place[2] - pos[2]) <= 1.0]
-        if goal != 17 or not foes or not (15.0 <= at[0] <= 17.0 and -48.4 <= at[1] <= -46.4 and at[2] >= -4.4):
+        if goal != 17 or not (15.0 <= at[0] <= 17.0 and -48.4 <= at[1] <= -46.4 and at[2] >= -4.4):
+            return False
+        foes = [a for a in self.foes(pos, 9.0, 1.0) if a.squad in UNDYING_SQUADS]
+        if not foes:
             return False
         since, last = s.get("head17") or (None, None)
-        if since is None or not 0 <= tick - since <= 4000:
+        if since is None or not 0 <= tick - since <= STAIR_STAND_AGAIN:
             since, last = s["head17"] = (tick, tick)
             self.log("t%d %d of script 346's by the doorway: the stand at the stair's head from %s" % (
                 tick, len(foes), self.where(pos)))
         ended = (s.get("fight") or {}).get("ended", 0)
-        if tick - since > 2500 or tick - max(last, ended if ended <= tick else 0) > 300:
+        if tick - since > STAIR_STAND_LIMIT or tick - max(last, ended if ended <= tick else 0) > STAIR_QUIET_TICKS:
             return False
         s.pop("pending", None)
         if not self.look_at(min(foes, key=lambda a: math.dist(a.place, pos)).place, pos, fw, tick):

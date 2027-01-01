@@ -20,7 +20,7 @@ SPEED_JSON = "speed.json"
 
 # a window's columns, after its name
 WINDOW_HEAD = ["Run seconds", "Frames", "Frames a second", "Draw calls a frame", "Triangles a frame", "Main thread busy",
-               "Other sampled threads", "Host device threads (processors)", "Main thread's largest stage"]
+               "Other sampled threads (processors)", "Host device threads (processors)", "Main thread's largest stage"]
 
 
 def screens(presses, end):
@@ -60,7 +60,8 @@ class MainTable:
 
     def window(self, label, a, b):
         """Return frame counts, rates and processor use for the window from A to B seconds.
-        "main busy" and "others" come from samples. "device" measures device threads separately from host ticks."""
+        "main busy" and "others" come from samples. "device" comes from the host's
+        processor tick counts for device threads. Samples from those threads also count in "others"."""
         frames, draws, triangles = self.run.added(a, b)
         samples = self.run.between(a, b)
         main = [s for s in samples if s[1] == self.run.main_thread]
@@ -111,7 +112,7 @@ class MainTable:
 
     def host_counts(self, a, b):
         """Show the busiest threads by total CPU time for the whole run, then group their activity from A to B seconds.
-        The waiting column shows how much time runnable threads spend waiting for a processor."""
+        The waiting column shows the mean share of that time in which a thread at work waited for a processor."""
         threads, main = self.run.threads, self.run.main_thread
         if not threads:
             return []
@@ -141,7 +142,7 @@ class MainTable:
         """Report the run settings and sample totals. The interval counts CPU time separately for each sampled thread."""
         header = self.run.header
         return ["# port/speed: %s" % self.run.name, "",
-                "Settings: script %s, %s, %s s; samples every %d us of the process's processor time: %d taken "
+                "Settings: script %s, %s, %s s; samples every %d us of each sampled thread's processor time: %d taken "
                 "(%d dropped), %.1f processor-seconds." % (
                     settings.get("script"), settings.get("graphics"), settings.get("seconds"), header["interval_us"],
                     header["taken"], header["dropped"], len(self.run.samples) * self.sample_seconds), ""]
@@ -157,8 +158,9 @@ class MainTable:
     def make(self, top, span, every):
         """Build the report and return its Markdown lines and the data for speed.json.
         SPAN limits the sample tables, grouped thread activity and queue notes.
-        The queue measures SPAN from its own start. The screen and time windows,
-        individual thread totals, frame notes, drawing checks and census cover the whole run."""
+        The queue measures SPAN from its own start. SPAN does not limit the screen and time windows,
+        individual thread totals, frame notes, drawing checks or census.
+        The last saved counts can precede the end of the run."""
         run, report = self.run, self.run.report()
         settings = report.get("settings", {})
         lines = self.heading(settings)

@@ -2,10 +2,12 @@
    conversions on the processor for every depth word, and the inverse, square root and quotients that
    the shaders make in exact steps.
 
-   Start at main for the six groups of checks. The functions word_of_bits, inverse and
+   Start at main for the groups of checks. The functions word_of_bits, inverse and
    root reproduce the shader instructions in C. The checks compare their
    results with the processor's arithmetic.
 
+   A depth word here is the depth alone, a whole number from 0 to
+   PORT_DEPTH_MAX (24 bits), without the stencil byte.
    A depth buffer of the card holds a word as a fraction. The shaders, the
    clear and the copies from and to the game's memory must make the same
    fraction of the same word, bit for bit, on every card, or a pass that
@@ -37,7 +39,10 @@
    a texel's bytes, bits or halves are divided by (255, 63, 31, 15, 127,
    127.5, 65535, 32767) is made the depth buffer's way, of two products
    and their sum (graphics_shader.h's PORT_OVER_255 and its like); every
-   such number is held here against the plain division. */
+   such number is held here against the plain division.
+
+   The last check is of port_shader_store_reciprocals: where it puts the two parts
+   of a stage's reciprocals in the draw's uniform vectors. */
 
 #define _GNU_SOURCE
 #include <math.h>
@@ -72,16 +77,19 @@ static uint32_t word_of_bits(uint32_t bits)
 	uint32_t const exponent = bits >> 23 & 255;
 	uint32_t const significand = (bits & 0x7fffffu) | 0x800000u;
 	uint32_t const shift_count = 126 - exponent;
-	uint32_t const shift = shift_count <= 24 ? shift_count : 31;
-	uint32_t const depth = shift_count <= 24 ? (significand + ((1u << shift) >> 1)) >> shift : 0;
-	if (bits == 0 || bits > 0x7f800000u)
+	uint32_t const depth = shift_count <= 24 ? (significand + ((1u << shift_count) >> 1)) >> shift_count : 0;
+	if (bits > 0x7f800000u)
 		return 0;
 	return exponent >= 127 ? PORT_DEPTH_MAX : depth;
 }
 
-/* Rounds 1/b to the nearest float from a nearby estimate, following
+/* Round 1/b to the nearest float from a nearby estimate, following
    port_nearest_inverse in graphics_shader_spirv.c step for step.
-   Clamp the estimate's magnitude to the range for the reciprocal's exponent.
+   The bits of 2^127 are 0x7f000000. Subtract the bits of the magnitude
+   of b. If b has biased exponent e, the result has exponent 254 - e
+   for a power of two. Otherwise the fraction borrows one from the
+   exponent and leaves 253 - e. This is the reciprocal's biased exponent.
+   Clamp the estimate's magnitude to the range for that exponent.
    Search from four float steps below that value to three above it.
    Return near unchanged if the biased exponent of b is outside 1 through 252
    or the estimate lies more than eight steps outside the range. */
@@ -92,8 +100,12 @@ static inline float inverse(float b, float near)
 	int32_t const first = (int32_t)(bits_of(near) & 0x7fffffffu), start = (int32_t)((0x7f000000u - size) & 0x7f800000u);
 	int32_t const end = start | 0x7fffff, from = first < start ? start : first > end ? end : first;
 	uint32_t const steps = ((uint32_t)from & 0x7fffffu) | 0x800000u;
-	/* Start four steps low. In the doubled remainder, eight times the significand
-	   accounts for those four steps and one more rounds to the nearest step. */
+	/* The reciprocal's significand is 2^47 divided by b's significand,
+	   or 2^46 divided by it for a power of two. Both dividends have
+	   zeroes in their low 32 bits. The remainder fits in 32 bits, so
+	   subtracting the product from zero gives the same remainder.
+	   Double it. Add eight times the significand to start four steps
+	   low and one more significand to round to the nearest step. */
 	int32_t rest = (int32_t)(9 * significand - steps * (2 * significand)), made = from - 4, k;
 	uint32_t const exponent_span = 252u << 23, max_distance = 8;
 	/* Bias the unsigned difference so distances from -max_distance through +max_distance start at zero. */
@@ -140,8 +152,9 @@ static inline float root(float x, float near)
    of floats, including values between depth steps, negatives and NaN. */
 static void other_floats(void)
 {
-	/* A quiet NaN, the smallest negative subnormal in magnitude and -1. */
-	static uint32_t const extra[] = { 0x7fc00000u, 0x80000001u, 0xbf800000u };
+	/* Both zeros, the smallest subnormals, -1, both infinities and a NaN of each sign. */
+	static uint32_t const extra[] = { 0, 0x80000000u, 1, 0x80000001u, 0xbf800000u,
+		0x7f800000u, 0xff800000u, 0x7fc00000u, 0xffc00000u };
 	unsigned long tried = 0, wrong = 0;
 	uint32_t bits;
 	unsigned i;
@@ -169,7 +182,7 @@ static void inverses(void)
 	{
 		float const b = float_of(0x3f800000u | part), q = 1.0f / b;
 		/* First quotients from three steps below the true one to four above it. The last case, 5, is
-		   port_card_inverse's: one step up where the divisor's low bit is set. */
+		   port_card_inverse's simulated error: one step up where the divisor's low bit is set. */
 		for (k = -3; k <= 5; k++)
 		{
 			float const first = float_of(bits_of(q) + (k == 5 ? part & 1 : (uint32_t)k)), made = inverse(b, first);
@@ -196,7 +209,8 @@ static void inverses(void)
 	}
 	printf("fraction inverses %lu of numbers of all sizes, %lu wrong\n", tried, wrong);
 	test_check("and for numbers of all sizes and both signs", !wrong);
-	/* numbers the steps leave to the first quotient */
+	/* What the steps do not correct: zero, infinity, NaN, a subnormal number and 2.0e38, whose biased exponent is
+	   above 252. The first quotient comes back as it was given. */
 	test_check("one over nothing, infinity, no number or a number of no whole bits is left as it came",
 		isinf(inverse(0.0f, INFINITY)) && inverse(INFINITY, 0.0f) == 0.0f && isnan(inverse(NAN, NAN)) &&
 		inverse(1.0e-40f, INFINITY) == INFINITY && inverse(2.0e38f, 5.0e-39f) == 5.0e-39f);
@@ -269,13 +283,42 @@ static void test_packed_reciprocals(void)
 	float u[4 * PORT_U_VECTORS] = { 0 };
 	int stage = PORT_TEXTURE_STAGES - 1;
 	float *first = u + 4 * (PORT_U_OVER + stage), *rest = u + 4 * PORT_U_OVER_REST + 3 * stage;
-	port_shader_over_parts(stage, divisors, u);
+	port_shader_store_reciprocals(stage, divisors, u);
 	test_check("the last stage packs RGBA then the remaining parts of red, green and alpha",
 		first[0] == red[0] && first[1] == green[0] && first[2] == red[0] && first[3] == alpha[0] &&
 		rest[0] == red[1] && rest[1] == green[1] && rest[2] == alpha[1]);
-	port_shader_over_parts(stage, unknown, u);
+	port_shader_store_reciprocals(stage, unknown, u);
 	test_check("an unknown divisor uses both parts of the reciprocal of 15",
 		first[0] == fallback[0] && rest[0] == fallback[1] && first[1] == first[0] && rest[1] == rest[0]);
+}
+
+/* The exact shader and the lighter z corners use the same fraction. When
+   the last draw used w, a partial clear can leave the buffer in reciprocal
+   form. Follow port_light_depth in both directions for constant depths. */
+static void depth_ends(void)
+{
+	static DWORD const words[] = { 0, 1, 2, 0x800000, PORT_DEPTH_MAX - 1, PORT_DEPTH_MAX };
+	float const farthest = 1.0f - PORT_DEPTH_STEP;
+	int fractions = 1, reciprocals = 1, converted = 1;
+	unsigned i;
+	for (i = 0; i < sizeof(words) / sizeof(words[0]); i++)
+	{
+		DWORD const word = words[i];
+		float const z = (float)word * PORT_DEPTH_STEP;
+		float const over = port_vulkan_depth_over(word);
+		float const draw = z < farthest ? PORT_DEPTH_STEP * (1.0f / fmaxf(z, PORT_DEPTH_STEP)) : 0.0f;
+		/* A reciprocal cannot distinguish 0 from 1. A w draw starts at 1. */
+		DWORD const w = word ? word : 1;
+		float const back = over > 0.0f ? PORT_DEPTH_STEP * (1.0f / over) : farthest;
+		fractions &= z == port_vulkan_depth_fraction(word, 1) &&
+			z + z * PORT_DEPTH_REST == port_vulkan_depth_fraction(word, 0);
+		reciprocals &= draw == over;
+		converted &= back == port_vulkan_depth_fraction(w, 1) &&
+			back + back * PORT_DEPTH_REST == port_vulkan_depth_fraction(w, 0);
+	}
+	test_check("exact and light z fractions match clears at both ends and the middle in both formats", fractions);
+	test_check("light z drawn into a reciprocal buffer matches the clear, including words 0, 1 and the largest", reciprocals);
+	test_check("light w drawn into a fraction buffer matches the clear in both formats", converted);
 }
 
 /* every word of a depth buffer to its fraction and back, by the processor and in the shaders' steps */
@@ -324,6 +367,7 @@ static void every_word(void)
 
 int main(void)
 {
+	depth_ends();
 	every_word();
 	other_floats();
 	inverses();

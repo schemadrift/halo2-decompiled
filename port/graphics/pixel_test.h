@@ -14,10 +14,6 @@ enum
 {
 	/* Device formats shared by the font, palette, block and random texture tests. */
 	LINEAR_A4R4G4B4 = 0x1d, FORMAT_P8 = 0x0b, FORMAT_DXT1 = 0x0c,
-	/* PSCombinerCount adds these flags to the stage count. Select by the high alpha bit
-	   and give each stage its own C0 and C1 constants. */
-	MUX_ALPHA_MSB = 0x100, PER_STAGE_C0 = 0x1000, PER_STAGE_C1 = 0x10000,
-	COMBINER_FLAGS = MUX_ALPHA_MSB | PER_STAGE_C0 | PER_STAGE_C1,
 	/* D3DRS_COLORWRITEENABLE has one bit per byte. Blue shares the stencil byte when depth is read as color. */
 	WRITE_COLORS = 0x10101, WRITE_BLUE = 1,
 	/* port_backend_counts's place for the images copied back to the memory */
@@ -36,13 +32,14 @@ static DWORD const g_width = 640, g_height = 480;
 static DWORD *g_expected;             /* the test's own copy: what each pixel of the frame must be */
 static unsigned char *g_read;         /* the frame as it was last read back from the backend */
 static int g_frames;                  /* presented so far */
-static int g_frame_a_step_apart;      /* the last whose image was one step from the memory in more than a few pixels */
+static int g_last_frame_a_step_apart; /* last frame one step from memory in more than a few pixels, or 0 */
 static bool g_drawing;                /* the backend draws */
 static bool g_checking;               /* and each presented frame is compared with the software path's */
 /* what a card may lack, where the software path or the memory stands in: the exact count of a visibility test's
    pixels, and compute shaders */
 static bool g_counting, g_computing;
-/* the pixel program of the next draw, filled again for each as the game fills g_render_pixel_shader_definition */
+/* the pixel program the test prepares as the game fills g_render_pixel_shader_definition.
+   The device copies it when set. Several draws can use that copy. */
 static D3DPIXELSHADERDEF g_program;
 
 /* ---- the test's own copy ---- */
@@ -159,12 +156,18 @@ static DWORD read_pixel(long x, long y)
 	return ((DWORD const *)g_read)[y * g_width + x];
 }
 
-/* reads back what the backend drew, for a frame the test has no copy of, and prints its checksum for test.py */
+/* Read back what the backend drew, for a frame the test has no copy of, and print its checksum for frame_tests.py. */
 static void read_frame(void)
 {
 	unsigned bytes = g_width * g_height * 4;
 	port_backend_read_back_buffer(g_read, bytes);
 	printf("drawn %d %08lx\n", g_frames + 1, (unsigned long)checksum(g_read, bytes));
+}
+
+/* A row's words in a locked surface or texture. Padding may follow the last pixel. */
+static inline __attribute__((always_inline)) DWORD const *locked_row(D3DLOCKED_RECT const &locked, long y)
+{
+	return (DWORD const *)((BYTE const *)locked.pBits + y * locked.Pitch);
 }
 
 /* how many pixels of the frame read back (read_frame) differ from the memory, as a lock gives it, and by how much at
@@ -178,20 +181,20 @@ static unsigned long frame_apart(int *most)
 	for (DWORD y = 0; y < g_height; y++)
 		for (DWORD x = 0; x < g_width; x++)
 		{
-			DWORD a = ((DWORD *)((BYTE *)locked.pBits + y * locked.Pitch))[x], b = read_pixel(x, y);
-			if (a == b)
+			DWORD const kept = locked_row(locked, y)[x], drawn = read_pixel(x, y);
+			if (kept == drawn)
 				continue;
 			if (apart < 8)
 				printf("differs at %lu %lu: the memory %08lx, the backend %08lx\n", (unsigned long)x, (unsigned long)y,
-					(unsigned long)a, (unsigned long)b);
+					(unsigned long)kept, (unsigned long)drawn);
 			apart++;
 			for (int shift = 0; shift < 32; shift += 8)
 			{
-				int d = (int)((a >> shift) & 0xff) - (int)((b >> shift) & 0xff);
-				if (d < 0)
-					d = -d;
-				if (d > *most)
-					*most = d;
+				int difference = (int)((kept >> shift) & 0xff) - (int)((drawn >> shift) & 0xff);
+				if (difference < 0)
+					difference = -difference;
+				if (difference > *most)
+					*most = difference;
 			}
 		}
 	D3DSurface_UnlockRect(g_back);
@@ -199,20 +202,46 @@ static unsigned long frame_apart(int *most)
 	return apart;
 }
 
-/* presents the frame */
+/* The 64-bit corner test compares every byte, including frames without
+   a reference picture and pixels the lighter path may round differently. */
+#ifdef PORT_TEST_CORNERS
+extern "C" unsigned long fwrite(const void *, unsigned long, unsigned long, void *);
+static void save_picture(void)
+{
+	unsigned const bytes = g_width * g_height * 4;
+	char const *path = getenv("PIXEL_TEST_PICTURES");
+	if (!path || !*path)
+	{
+		if (!g_frames)
+			TEST_CHECK("pixel", "PIXEL_TEST_PICTURES must name the file for the pictures", false);
+		return;
+	}
+	void *file = fopen(path, g_frames ? "ab" : "wb");
+	TEST_CHECK("pixel", "save the complete back buffer", file &&
+		port_backend_read_back_buffer(g_read, bytes) == bytes && fwrite(g_read, 1, bytes, file) == bytes);
+	if (file)
+		fclose(file);
+}
+#endif
+
+/* Present the frame and count it. If the check found it one step from the memory in more than a few pixels, keep its
+   number in g_last_frame_a_step_apart. */
 static void end_frame(void)
 {
 	static unsigned long before;
 	unsigned long counts[PORT_VULKAN_PIXEL_COUNTS];
+#ifdef PORT_TEST_CORNERS
+	save_picture();
+#endif
 	D3DDevice_Swap(0);
 	g_frames++;
 	port_vulkan_pixel_counts(counts);
 	if (counts[PORT_VKP_FRAMES_ONE_STEP] != before)
-		g_frame_a_step_apart = g_frames;
+		g_last_frame_a_step_apart = g_frames;
 	before = counts[PORT_VKP_FRAMES_ONE_STEP];
 }
 
-/* presents the frame and prints the checksum of the test's copy, which test.py compares with the frame file */
+/* Present the frame and print the checksum of the test's copy, which frame_tests.py compares with the frame file. */
 static void present(void)
 {
 	end_frame();
@@ -229,9 +258,10 @@ static void clear(DWORD color)
 	expect_rectangle(0, 0, g_width, g_height, 0xffffffffu, color);
 }
 
-/* The vertex constants of the loading text, for a 640 x 480 window. render_view_set_constants sets the window's scale
-   and its centre (-86 and -85). interface_quad_set_material sets five from 81: four rows that take pixels to -1 .. 1,
-   less the half pixel that the window's centre adds again, and the scale of the texture coordinates (1 for a linear
+/* Set the vertex constants that the game has for its loading text, for a 640 x 480 window. scale_u and scale_v scale
+   the texture coordinates. In the game two functions set them. render_view_set_constants sets the window's scale
+   and its center (-86 and -85). interface_quad_set_material sets five from 81: four rows that take pixels to -1 .. 1,
+   less the half pixel that the window's center adds again, and the scale of the texture coordinates (1 for a linear
    texture, one over the size for a swizzled one); and six from 86: a pair of weights for each of three stages, and the
    shader's own scale, with every offset 0 */
 static void set_text_registers(float scale_u, float scale_v)
@@ -262,6 +292,7 @@ static void set_text_registers(float scale_u, float scale_v)
    follows text_draw_glyph_quad's clockwise order unless the caller reverses it. */
 static void glyph(float x, float y, float width, float height, float u, float v, DWORD color, bool clockwise = true)
 {
+	enum { GLYPH_UV_INPUT = 3 };
 	float xs[4] = { x, x + width, x + width, x };
 	float ys[4] = { y, y, y + height, y + height };
 	float us[4] = { u, u + width, u + width, u };
@@ -270,14 +301,14 @@ static void glyph(float x, float y, float width, float height, float u, float v,
 	for (int k = 0; k < 4; k++)
 	{
 		int i = clockwise ? k : 3 - k;
-		D3DDevice_SetVertexDataColor(9, color);
-		D3DDevice_SetVertexData2f(3, us[i], vs[i]);
-		D3DDevice_SetVertexData2f(0, xs[i], ys[i]);
+		D3DDevice_SetVertexDataColor(TEST_COLOR_INPUT, color);
+		D3DDevice_SetVertexData2f(GLYPH_UV_INPUT, us[i], vs[i]);
+		D3DDevice_SetVertexData2f(D3DVSDE_POSITION, xs[i], ys[i]);
 	}
 	D3DDevice::End();
 }
 
-/* a solid quad in one colour (the texture coordinates unused) */
+/* a solid quad in one color (the texture coordinates unused) */
 static void solid(float x0, float y0, float x1, float y1, DWORD color, bool clockwise = true)
 {
 	glyph(x0, y0, x1 - x0, y1 - y0, 0.0f, 0.0f, color, clockwise);
@@ -296,46 +327,12 @@ static void text_states(void)
 	D3DDevice_SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
 }
 
-/* interface_quad_set_material's sampler states on a stage, with one filter (a D3DTEXF_) and one address mode (a
-   D3DTADDRESS_) for all of them */
+/* Set the sampler states for one stage as interface_quad_set_material does.
+   Use the same filter (D3DTEXF_) for magnification, minification and mip levels.
+   Use the same address mode (D3DTADDRESS_) for U and V. Leave W unchanged. */
 static void sampler_states(DWORD stage, DWORD filter, DWORD address = D3DTADDRESS_CLAMP)
 {
 	set_sampler_states(stage, filter, 0, filter, address, address);
-}
-
-/* PSTextureModes selects how each stage reads its texture. Mode 2 also reads shadow maps.
-   Mode 4 returns the coordinates themselves as color. */
-enum
-{
-	MODE_FLAT = 1, MODE_VOLUME = 2, MODE_CUBE = 3, MODE_COORDINATES = 4,
-	MODE_DOT_FLAT = 9, MODE_DOT_CUBE = 11, MODE_REFLECTION = 12, MODE_DOT = 17
-};
-
-/* Pack the four five-bit modes in stage order, starting at the low end. */
-static inline __attribute__((always_inline)) constexpr DWORD pack_texture_modes(DWORD first, DWORD second,
-	DWORD third = 0, DWORD fourth = 0)
-{
-	return first | (second << 5) | (third << 10) | (fourth << 15);
-}
-
-/* C0 and C1 hold constants, V0 the vertex color, T0 through T3 the texture samples and R0 a temporary result.
-   Each input byte selects a register, its channel and a mapping. In the general stages below,
-   the output word names the destinations of C*D, A*B and their sum in successive four-bit fields
-   starting at the low end. The final stage uses A*B + (1-A)*C + D for color and G for alpha.
-   See graphics_pixel_colour.c. */
-enum
-{
-	C0 = 1, C1 = 2, FOG_REGISTER = 3, V0 = VERTEX_COLOR_REGISTER,
-	T0 = FIRST_TEXTURE_REGISTER, T1, T2, T3, R0 = 12,
-	INVERT_INPUT = 1 << 5, SIGNED_INPUT = 6 << 5, INPUT_ONE = INVERT_INPUT,  /* inverted zero */
-	AB_TO_R0 = R0 << 4, SUM_TO_R0 = R0 << 8, DOUBLE_OUTPUT = 2 << 15, HALF_OUTPUT = 6 << 15,
-	R0_ALPHA = ALPHA_INPUT | R0, FINAL_ALPHA_FROM_R0 = R0_ALPHA << 8
-};
-
-/* Pack the four input bytes in the order the pixel program reads them. */
-static inline __attribute__((always_inline)) constexpr DWORD combiner_inputs(DWORD a, DWORD b, DWORD c = 0, DWORD d = 0)
-{
-	return (a << 24) | (b << 16) | (c << 8) | d;
 }
 
 /* Select R0 for both the final color (D) and alpha (G). */
@@ -345,9 +342,9 @@ static inline __attribute__((always_inline)) void set_final_r0(void)
 	g_program.PSFinalCombinerInputsEFG = FINAL_ALPHA_FROM_R0;
 }
 
-/* interface_quad_set_material's pixel program for a bitmap on stage 0 alone, in the colour COLOR0 (pack_color4f's
-   word). The first general stage multiplies texel 0 by COLOR0, the second that by the vertex colour; the final
-   combiner gives the product. The other two bitmaps' colours stay white, as the game leaves them */
+/* interface_quad_set_material's pixel program for a bitmap on stage 0 alone, in the color COLOR0 (pack_color4f's
+   word). The first general stage multiplies texel 0 by COLOR0, the second that by the vertex color; the final
+   combiner gives the product. The other two bitmaps' colors stay white, as the game leaves them */
 static void text_program(DWORD color0)
 {
 	memset(&g_program, 0, sizeof(g_program));
@@ -369,7 +366,7 @@ static void text_program(DWORD color0)
 	D3DDevice_SetPixelShaderProgram(&g_program);
 }
 
-/* a program that shows one register as it is, colour and alpha: T0 or V0. It has no general
+/* a program that shows one register as it is, color and alpha: T0 or V0. It has no general
    stage, only the final combiner's D and G */
 static void plain_program(DWORD texture_modes, DWORD reg)
 {
@@ -406,7 +403,7 @@ static DWORD clamp_byte(long value)
 	return value < 0 ? 0 : value > 255 ? 255 : (DWORD)value;
 }
 
-/* a corner as it is before the division by w: it lands on x, y in the window */
+/* Send one corner with its color. It is given before the division by w, and lands on x, y in the window after it. */
 static void corner(float x, float y, float w, DWORD color)
 {
 	set_colored_window_vertex(x, y, 0.0f, w, color);
@@ -423,18 +420,18 @@ static void quad(float x0, float y0, float x1, float y1, float w_left, float w_r
 	D3DDevice_End();
 }
 
-/* the quads of the stages' frame (pixel_test_stages.h): a colour and stage 0's first texture coordinate at the left
+/* the quads of the stages' frame (pixel_test_stages.h): a color and stage 0's first texture coordinate at the left
    and at the right edge, each edge at its own w */
 static void slanted_quad(float x0, float y0, float x1, float y1, float w_left, float w_right, DWORD color_left,
 	DWORD color_right, float u_left, float u_right)
 {
 	D3DDevice_Begin(D3DPT_QUADLIST);
-	D3DDevice_SetVertexData4f(8, u_left, 0.5f, 0.0f, 1.0f);
+	D3DDevice_SetVertexData4f(textures_program[0].from, u_left, 0.5f, 0.0f, 1.0f);
 	corner(x0, y0, w_left, color_left);
-	D3DDevice_SetVertexData4f(8, u_right, 0.5f, 0.0f, 1.0f);
+	D3DDevice_SetVertexData4f(textures_program[0].from, u_right, 0.5f, 0.0f, 1.0f);
 	corner(x1, y0, w_right, color_right);
 	corner(x1, y1, w_right, color_right);
-	D3DDevice_SetVertexData4f(8, u_left, 0.5f, 0.0f, 1.0f);
+	D3DDevice_SetVertexData4f(textures_program[0].from, u_left, 0.5f, 0.0f, 1.0f);
 	corner(x0, y1, w_left, color_left);
 	D3DDevice_End();
 }
@@ -464,16 +461,28 @@ static void stencil_mode(int mode)
 		D3DDevice_SetRenderState(D3DRS_STENCILENABLE, FALSE);
 		return;
 	}
+	struct stencil_settings { DWORD pass, function, reference, mask, write_mask; };
+	static stencil_settings const modes[] = {
+		/* mode   pass                  function          ref  mask  write */
+		/* 1 */ { D3DSTENCILOP_REPLACE, D3DCMP_ALWAYS,      0,  255,  255 },
+		/* 2 */ { D3DSTENCILOP_REPLACE, D3DCMP_ALWAYS,    255,  255,  255 },
+		/* 3 */ { D3DSTENCILOP_KEEP,    D3DCMP_EQUAL,       0,    1,    0 },
+		/* 4 */ { D3DSTENCILOP_KEEP,    D3DCMP_NOTEQUAL,    0,    1,    0 },
+		/* 5 */ { D3DSTENCILOP_REPLACE, D3DCMP_EQUAL,       2,    1,    2 },
+		/* 6 */ { D3DSTENCILOP_KEEP,    D3DCMP_EQUAL,       0,    3,    0 }
+	};
+	/* Unknown modes also test for bit 0 clear and leave the stencil alone. */
+	if (mode < 1 || mode > 6)
+		mode = 3;
+	stencil_settings const &state = modes[mode - 1];
 	D3DDevice_SetRenderState(D3DRS_STENCILENABLE, TRUE);
 	D3DDevice_SetRenderState(D3DRS_STENCILFAIL, D3DSTENCILOP_KEEP);
 	D3DDevice_SetRenderState(D3DRS_STENCILZFAIL, D3DSTENCILOP_KEEP);
-	D3DDevice_SetRenderState(D3DRS_STENCILPASS, mode == 1 || mode == 2 || mode == 5 ? D3DSTENCILOP_REPLACE :
-		D3DSTENCILOP_KEEP);
-	D3DDevice_SetRenderState(D3DRS_STENCILFUNC, mode == 1 || mode == 2 ? D3DCMP_ALWAYS : mode == 4 ? D3DCMP_NOTEQUAL :
-		D3DCMP_EQUAL);
-	D3DDevice_SetRenderState(D3DRS_STENCILREF, mode == 2 ? 255 : mode == 5 ? 2 : 0);
-	D3DDevice_SetRenderState(D3DRS_STENCILMASK, mode == 1 || mode == 2 ? 255 : mode == 6 ? 3 : 1);
-	D3DDevice_SetRenderState(D3DRS_STENCILWRITEMASK, mode == 1 || mode == 2 ? 255 : mode == 5 ? 2 : 0);
+	D3DDevice_SetRenderState(D3DRS_STENCILPASS, state.pass);
+	D3DDevice_SetRenderState(D3DRS_STENCILFUNC, state.function);
+	D3DDevice_SetRenderState(D3DRS_STENCILREF, state.reference);
+	D3DDevice_SetRenderState(D3DRS_STENCILMASK, state.mask);
+	D3DDevice_SetRenderState(D3DRS_STENCILWRITEMASK, state.write_mask);
 }
 
 /* a cube map's texel as the test fills it: the face in the red, the column in the green, the row in the blue */
@@ -483,7 +492,7 @@ static DWORD cube_texel(DWORD face, DWORD x, DWORD y)
 }
 
 /* a volume's texel as the test fills it: the column in the red, the row in the green, the slice in the blue, steps of
-   60 so two neighbours weighed by a half are a whole byte */
+   60 so two neighbors weighed by a half are a whole byte */
 static DWORD volume_texel(DWORD x, DWORD y, DWORD z)
 {
 	return 0xff000000u | ((x * 60 + 10) << 16) | ((y * 60 + 10) << 8) | (z * 60 + 10);
@@ -499,8 +508,8 @@ static DWORD place_below_nought(DWORD mode, int texel, int texels)
 	return (DWORD)(texel < texels ? texel : turn - 1 - texel);
 }
 
-/* the one colour of a level of a cube map's face as the test fills it: the face in the red, the level in the green
-   (falling) and in the blue (rising), so that two levels weighed give a colour between */
+/* the one color of a level of a cube map's face as the test fills it: the face in the red, the level in the green
+   (falling) and in the blue (rising), so that two levels weighed give a color between */
 static constexpr DWORD level_texel(DWORD face, DWORD level)
 {
 	return 0xff000000u | ((face * 40 + 20) << 16) | ((0xc0 - level * 0x20) << 8) | (0x20 + level * 0x20);
@@ -522,7 +531,7 @@ static void edge_quad(float x0, float y0, float x1, float y1, float w_left, floa
 	D3DDevice_End();
 }
 
-/* runs of levels along a row of pixels from x: each run's length and the colour expected in it */
+/* runs of levels along a row of pixels from x: each run's length and the color expected in it */
 struct level_run { long length; DWORD color; };
 static void expect_runs(long x, long y0, long y1, struct level_run const *runs, int count)
 {

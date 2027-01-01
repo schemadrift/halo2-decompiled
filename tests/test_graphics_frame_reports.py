@@ -1,4 +1,8 @@
-"""Check frame report wording, comparison order and totals without a graphics device."""
+"""Check frame reports and window setup in port/graphics/frame_tests.py without a graphics device.
+
+The tests cover report wording, comparison order, totals, note parsing,
+saved-frame matching and environment variables for window runs.
+"""
 
 from pathlib import Path
 
@@ -25,7 +29,7 @@ def test_window_mode_names_the_driver_only_in_the_single_run(reports):
     report = []
     test = reports.FrameTest("frame_test.cpp", report, False)
     run = reports.Run(test.stem, mode)
-    run.look({"output": "backend headless\n", "status": 0, "done": True, "calls": {}})
+    run.look({"output": "backend headless\n", "status": 0, "done": True, "checks": {}})
     test.frame(run)
     assert "the window on (the library's %s driver)" % reports.WINDOW_DRIVER in report[0]
 
@@ -35,7 +39,7 @@ def test_count_checks_follow_report_order_even_when_a_field_is_missing(reports):
     test = reports.FrameTest("draw_test.cpp", report, False)
     run = reports.Run(test.stem, "headless")
     run.look({"output": "stream rows 1 0 0\nvertices four at once 2 8\nscalar steps wide 3\n",
-              "status": 0, "done": True, "calls": {}})
+              "status": 0, "done": True, "checks": {}})
     test.frame(run)
     assert test.counts["vertices four at once"]["headless"] == [2, 8]
     assert test.counts["scalar steps wide"]["headless"] is None
@@ -47,10 +51,17 @@ def test_count_checks_follow_report_order_even_when_a_field_is_missing(reports):
     assert all("FAILS" in line for line in report[:5])
 
 
+# Each pair gives (presents without a wait, times a ring part filled up).
+# None omits a count from the totals. Zero is a measured count.
+# FrameTest.rings records -1 if the required count is missing from the notes.
+# A ring count of None means the check never ran.
+MISSING_RING_COUNT = -1
+
+
 @pytest.mark.parametrize("counts, status, endings", [
     ([(None, None)] * 3, 0, []),
     ([(None, 0), (0, None), (None, None)], 1, ["0 in all FAILS", "0 times in all FAILS"]),
-    ([(1, -1), (None, 3), (2, None)], 1, ["3 in all", "3 times in all FAILS"]),
+    ([(1, MISSING_RING_COUNT), (None, 3), (2, None)], 1, ["3 in all", "3 times in all FAILS"]),
     ([(0, None), (None, 2), (1, 0)], 0, ["1 in all", "2 times in all"]),
 ])
 def test_totals_omit_missing_counts_but_keep_zero_and_errors(reports, monkeypatch, counts, status, endings):
@@ -72,7 +83,7 @@ def test_frame_line_and_saved_picture(reports):
     pixels = b"\x01\x02\x03\x04"
     output = ("frame 4 1 1 00000000\nframe 4 1 1 %08x\nframe 4 1 1 abcd\n"
               "frame 4 1 1 00000000 extra\n" % reports.checksum(pixels))
-    run.look(dict(output=output, status=0, done=True, calls={"frame": [("PASS", "clear")]}))
+    run.look(dict(output=output, status=0, done=True, checks={"frame": [("PASS", "clear")]}))
     assert not run.holds(4)
     run.picture = (1, 2, pixels)
     assert not run.holds(4)
@@ -83,6 +94,26 @@ def test_frame_line_and_saved_picture(reports):
     report = []
     reports.FrameTest("frame_test.cpp", report, False).frame(run)
     assert "size and checksum" in report[0]
+
+
+def test_frame_and_refused_count_the_same_checks_in_report_order(reports):
+    run = reports.Run("draw_test", "headless-one-thread")
+    checks = {
+        "pixel": [("FAIL", "sample")],
+        "draw": [("PASS", "quad")],
+        "other": [("PASS", "ignored")],
+        "depth": [("FAIL", "clear")],
+        "frame": [("PASS", "flip")],
+    }
+    output = "backend headless\nstderr: graphics: Vulkan backend off\n"
+    run.look(dict(output=output, status=0, done=True, checks=checks))
+    report = []
+    test = reports.FrameTest("draw_test.cpp", report, False)
+    test.frame(run)
+    assert "2 checks pass" in report[0] and "2 fail" in report[0]
+    assert report[1:] == ["  FAIL frame (headless-one-thread): clear", "  FAIL frame (headless-one-thread): sample"]
+    test.refused(run)
+    assert "FAILS (backend headless, 2 of 4 checks, 1 notes)" in report[-1]
 
 
 def test_first_matching_note_controls_the_queue_counts(reports):
@@ -101,6 +132,8 @@ def test_first_matching_note_controls_the_queue_counts(reports):
 def test_window_reports_actual_lag(reports, shown, wording):
     run = reports.Run("frame_test", "vulkan-window")
     run.times_file.write_text("header\n" + "time\n" * 4)
+    # The window is open (1) at scale 1 with the library loaded (1).
+    # The draws made four window calls and left out none.
     output = ("backend vulkan\nwindow 1 %d 640 480 1 1\nwindow answers 4 0\n"
               "stderr: port window 640 x 480 video driver %s\n" % (shown, reports.WINDOW_DRIVER))
     run.look(dict(output=output, status=0, done=True))
@@ -117,6 +150,8 @@ def test_writer_reports_what_matched_when_notes_lag(reports):
     run = reports.Run(test.stem, reports.EVERY_CHECK_MODE)
     pixels = b"\x10\x20\x30\x40"
     output = "frame 1 1 1 00000000\nframe 2 1 1 %08x\nthread stacks 1\n" % reports.checksum(pixels)
+    # The queue counts swizzled copies, frames, copies compared, copies that differed,
+    # frames compared and frames that differed, in that order.
     run.notes_file.write_text("frame\t2\nsize\t1 x 1\nframe files written\t2\n"
                               "copies of a swizzled target into rows made in the software\t0, 2, 0, 0, 2, 0\n")
     run.look(dict(output=output, done=True, status=0))
@@ -131,7 +166,7 @@ def test_writer_reports_what_matched_when_notes_lag(reports):
 
 
 @pytest.mark.parametrize("mode", ["headless-window", "vulkan-window"])
-def test_window_replaces_stale_files_and_captures_the_requested_frame(reports, mode, tmp_path, monkeypatch):
+def test_window_run_clears_stale_files_and_asks_for_the_wanted_frame(reports, mode, tmp_path, monkeypatch):
     host_settings = ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "SDL_VIDEO_DRIVER")
     for setting in host_settings + ("SDL_VIDEODRIVER",):
         monkeypatch.setenv(setting, "host")

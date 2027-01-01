@@ -6,7 +6,8 @@
 #define PORT_LIBRARY_MOVIE_DECODER_H
 
 /* The first fields of AVCodec, AVCodecParameters, AVPacket and AVFrame, which are
-   the same in every version below. What lies behind them is set by option names. */
+   the same in every version below. The decoder sets options by name on
+   a separate object, the codec context (decoder->context). */
 struct library_codec { const char *name, *full_name; int type, id; };
 struct library_parameters { int type, id; uint32_t tag; uint8_t *settings; int settings_bytes; };
 struct library_packet { void *owner; int64_t shown, decoded; uint8_t *data; int size; };
@@ -43,28 +44,32 @@ static struct {
 	void (*messages)(int);
 } film_library;
 
-static const struct { void *call; const char *name; } film_calls[] = {
-	{&film_library.find, "avcodec_find_decoder_by_name"},
-	{&film_library.allocate_context, "avcodec_alloc_context3"},
-	{&film_library.free_context, "avcodec_free_context"},
-	{&film_library.allocate_parameters, "avcodec_parameters_alloc"},
-	{&film_library.free_parameters, "avcodec_parameters_free"},
-	{&film_library.apply_parameters, "avcodec_parameters_to_context"},
-	{&film_library.open, "avcodec_open2"},
-	{&film_library.allocate_packet, "av_packet_alloc"},
-	{&film_library.free_packet, "av_packet_free"},
-	{&film_library.new_packet, "av_new_packet"},
-	{&film_library.unref_packet, "av_packet_unref"},
-	{&film_library.send, "avcodec_send_packet"},
-	{&film_library.receive, "avcodec_receive_frame"},
-	{&film_library.flush, "avcodec_flush_buffers"},
-	{&film_library.allocate_frame, "av_frame_alloc"},
-	{&film_library.free_frame, "av_frame_free"},
-	{&film_library.memory, "av_mallocz"},
-	{&film_library.set_number, "av_opt_set_int"},
-	{&film_library.set_text, "av_opt_set"},
-	{&film_library.messages, "av_log_set_level"},
-};
+/* Each call's field of film_library and its name in FFmpeg. film_test_decoder.c makes its own table of them. */
+#define FILM_LIBRARY_CALLS(CALL) \
+	CALL(find, avcodec_find_decoder_by_name) \
+	CALL(allocate_context, avcodec_alloc_context3) \
+	CALL(free_context, avcodec_free_context) \
+	CALL(allocate_parameters, avcodec_parameters_alloc) \
+	CALL(free_parameters, avcodec_parameters_free) \
+	CALL(apply_parameters, avcodec_parameters_to_context) \
+	CALL(open, avcodec_open2) \
+	CALL(allocate_packet, av_packet_alloc) \
+	CALL(free_packet, av_packet_free) \
+	CALL(new_packet, av_new_packet) \
+	CALL(unref_packet, av_packet_unref) \
+	CALL(send, avcodec_send_packet) \
+	CALL(receive, avcodec_receive_frame) \
+	CALL(flush, avcodec_flush_buffers) \
+	CALL(allocate_frame, av_frame_alloc) \
+	CALL(free_frame, av_frame_free) \
+	CALL(memory, av_mallocz) \
+	CALL(set_number, av_opt_set_int) \
+	CALL(set_text, av_opt_set) \
+	CALL(messages, av_log_set_level)
+
+#define FILM_CALL(field, ffmpeg_name) {&film_library.field, #ffmpeg_name},
+static const struct { void *call; const char *name; } film_calls[] = {FILM_LIBRARY_CALLS(FILM_CALL)};
+#undef FILM_CALL
 
 /* The decoders' names; a film's track says which of the two for sound it needs. */
 static const char film_picture_name[] = "binkvideo";
@@ -104,6 +109,12 @@ static int film_library_usable(void *codec, void *utility)
 		film_library.find(film_sound_names[1]);
 }
 
+#ifdef _WIN32
+static const char film_separator[] = "\\";
+#else
+static const char film_separator[] = "/";
+#endif
+
 /* Loads and checks a pair of FFmpeg libraries, keeping them loaded if they work.
    Loads the utility library first so the codec library finds it.
    Returns 1 on success, 0 if either fails to load, or -1 if a required call or decoder is missing. */
@@ -111,14 +122,9 @@ static int film_load_pair(const char *folder, const struct film_pair *pair)
 {
 	char utility_path[1200], codec_path[1200];
 	void *utility, *codec;
-#ifdef _WIN32
-	const char *separator = "\\";
-#else
-	const char *separator = "/";
-#endif
-	if (snprintf(utility_path, sizeof(utility_path), "%s%s%s", folder, separator, pair->utility)
+	if (snprintf(utility_path, sizeof(utility_path), "%s%s%s", folder, film_separator, pair->utility)
 			>= (int)sizeof(utility_path) ||
-		snprintf(codec_path, sizeof(codec_path), "%s%s%s", folder, separator, pair->codec)
+		snprintf(codec_path, sizeof(codec_path), "%s%s%s", folder, film_separator, pair->codec)
 			>= (int)sizeof(codec_path))
 		return 0;
 	utility = dlopen(utility_path, RTLD_NOW | RTLD_LOCAL);
@@ -147,15 +153,21 @@ static int film_search_folder(const char *folder, int *found_unusable)
 }
 
 /* The folder the program lies in; 0 where that is not known or not looked at. */
+#ifdef _WIN32
 static int film_program_folder(char *folder, size_t size)
 {
-#ifdef _WIN32
 	return port_host_program_folder(folder, size) == 0;
+}
 #elif defined(__ANDROID__)
+static int film_program_folder(char *folder, size_t size)
+{
 	(void)folder;
 	(void)size;
 	return 0;
+}
 #else
+static int film_program_folder(char *folder, size_t size)
+{
 	ssize_t length = readlink("/proc/self/exe", folder, size - 1);
 	if (length <= 0 || (size_t)length >= size - 1)
 		return 0;
@@ -163,19 +175,15 @@ static int film_program_folder(char *folder, size_t size)
 		--length;
 	folder[length > 1 ? length - 1 : length] = 0;
 	return 1;
-#endif
 }
+#endif
 
-/* Finds and loads the film decoders. Returns NULL on success or a message for the player on failure.
-   Tries the program's folder if available, except on Android. Windows then checks only its system folder.
-   Other platforms ask the loader for libavcodec by name. */
-static const char *film_library_load(void)
+/* After trying the program folder, Windows permits only the system
+   folder. Other systems let the loader find the codec by name. */
+#ifdef _WIN32
+static const char *film_system_decoder(int found_unusable)
 {
 	char folder[1024];
-	int found_unusable = 0;
-	if (film_program_folder(folder, sizeof(folder)) && film_search_folder(folder, &found_unusable))
-		return NULL;
-#ifdef _WIN32
 	unsigned (__stdcall *system_folder)(char *, unsigned) = NULL;
 	void *kernel = dlopen("kernel32.dll", RTLD_NOW);
 	if (kernel)
@@ -187,7 +195,32 @@ static const char *film_library_load(void)
 		"with the port beside the program again"
 		: "the two files of the films' decoder (avcodec and avutil, which come with the port) are not "
 		"beside the program";
+}
 #else
+#ifdef __ANDROID__
+static const char *film_decoder_error(int found_unusable)
+{
+	return found_unusable ? "no film decoder in libavcodec" : "no libavcodec in the app";
+}
+#elif defined(__APPLE__)
+static const char *film_decoder_error(int found_unusable)
+{
+	return found_unusable ? "the libavcodec here has no decoder for the films. Install Homebrew's: brew install ffmpeg"
+		: "libavcodec is not here. Install it with Homebrew: brew install ffmpeg";
+}
+#else
+static const char *film_decoder_error(int found_unusable)
+{
+	return found_unusable ? "the 32-bit libavcodec here has no decoder for the films. On Fedora install "
+		"libavcodec-freeworld.i686 from RPM Fusion, elsewhere your system's full libavcodec, the 32-bit one"
+		: "the 32-bit libavcodec is not installed. Install libavcodec60:i386 on Ubuntu 24.04 and Mint 22 "
+		"(another number on other releases and on Debian), libavcodec-free.i686 on Fedora, "
+		"libavcodec62-32bit on openSUSE, lib32-ffmpeg from the AUR on Arch";
+}
+#endif
+
+static const char *film_system_decoder(int found_unusable)
+{
 	for (unsigned i = 0; i < sizeof(film_pairs) / sizeof(film_pairs[0]); ++i) {
 		void *codec = dlopen(film_pairs[i].codec, RTLD_NOW | RTLD_LOCAL);
 		if (codec && film_library_usable(codec, NULL))
@@ -196,19 +229,20 @@ static const char *film_library_load(void)
 			dlclose(codec);
 		found_unusable |= codec != NULL;
 	}
-#ifdef __ANDROID__
-	return found_unusable ? "no film decoder in libavcodec" : "no libavcodec in the app";
-#elif defined(__APPLE__)
-	return found_unusable ? "the libavcodec here has no decoder for the films. Install Homebrew's: brew install ffmpeg"
-		: "libavcodec is not here. Install it with Homebrew: brew install ffmpeg";
-#else
-	return found_unusable ? "the 32-bit libavcodec here has no decoder for the films. On Fedora install "
-		"libavcodec-freeworld.i686 from RPM Fusion, elsewhere your system's full libavcodec, the 32-bit one"
-		: "the 32-bit libavcodec is not installed. Install libavcodec60:i386 on Ubuntu 24.04 and Mint 22 "
-		"(another number on other releases and on Debian), libavcodec-free.i686 on Fedora, "
-		"libavcodec62-32bit on openSUSE, lib32-ffmpeg from the AUR on Arch";
+	return film_decoder_error(found_unusable);
+}
 #endif
-#endif
+
+/* Finds and loads the film decoders. Returns NULL on success or a message for the player on failure.
+   Tries the program's folder if available, except on Android. Windows then checks only its system folder.
+   Other platforms ask the loader for libavcodec by name. */
+static const char *film_library_load(void)
+{
+	char folder[1024];
+	int found_unusable = 0;
+	if (film_program_folder(folder, sizeof(folder)) && film_search_folder(folder, &found_unusable))
+		return NULL;
+	return film_system_decoder(found_unusable);
 }
 
 /* The search is made once, also when it fails: the menu tries its film again and again. */
@@ -275,6 +309,7 @@ static int film_decoder_init(struct film_decoder *decoder, const char *name, uin
 	return good;
 }
 
+/* Opens the picture decoder and returns 1 on success. On failure, closes it and returns 0. */
 static int film_picture_open(struct film_decoder *decoder, uint32_t tag, uint32_t flags,
 	unsigned width, unsigned height)
 {
@@ -290,13 +325,15 @@ static int film_picture_open(struct film_decoder *decoder, uint32_t tag, uint32_
 	return 0;
 }
 
-/* The library owns the three planes until the next decode. */
+/* One decoded picture: a plane of brightness and two planes of color differences, and for each plane the bytes from
+   one row to the next. The library owns the planes until the next decode. */
 struct film_picture {
 	const uint8_t *plane[3];
-	int row[3];
+	int stored_row_length[3];
 };
 
-/* An oversized packet or a failed allocation gives packet_unavailable
+/* What came of handing one packet to a decoder, as film_send_packet returns it.
+   An oversized packet or a failed allocation gives packet_unavailable
    and ends decoding for that stream. If the decoder rejects a packet,
    pictures stop, but the sound feeder substitutes silence and continues. */
 enum film_packet_result { packet_unavailable, packet_rejected, packet_sent };
@@ -332,7 +369,7 @@ static int film_picture_decode(struct film_decoder *decoder, const uint8_t *byte
 		if (!frame->data[i] || frame->line[i] < needed)
 			return 0;
 		picture->plane[i] = frame->data[i];
-		picture->row[i] = frame->line[i];
+		picture->stored_row_length[i] = frame->line[i];
 	}
 	return 1;
 }

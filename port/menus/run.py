@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """port/menus/run.py: plays the menu paths of the native port and says of each whether it went as its script is written.
 
-Every gamepad script of port/menus/scripts is one path. It is played by port/play/run.py on the user's own copy of the
-game's data, while the runner reads the game's memory from outside: the screen on top, the row in focus, and when the
-game read each button. The path's table (build/menus/NAME.txt, .tsv and .json) then has every press with the screen and
-the row it came on beside those its line names, and the latest picture's numbers before the next press, never a picture.
+Every gamepad script of port/menus/scripts is one path. It is played by port/play/run.py on Linux or port/winplay/run.py
+with --windows, on the user's own copy of the game's data. The runner reads the game's memory from outside: the screen
+on top, the row in focus, and when the game read each button. The path's table (NAME.txt, .tsv and .json) goes in
+build/menus, or build/menus/windows with --windows. It has every press with the screen and the row it came on beside
+those its line names, and the latest picture's numbers before the next press, never a picture.
 
     python3 port/menus/run.py                        # every script, one after another
     python3 port/menus/run.py settings online        # some of them
@@ -43,10 +44,11 @@ from runner.screen_names import screen_names  # noqa: E402
 from runner.script_copies import pace_copy  # noqa: E402
 from runner.scripts import DEFAULTS, check_script, script_paths, script_settings  # noqa: E402
 from runner.tables import kept_table, summary_text, write_whole  # noqa: E402
-from runner.windows_program import build_windows_image  # noqa: E402
-# names this file makes available for reading a lobby's game options
+from runner.windows_program import build_windows_image, lay_film_decoder  # noqa: E402
+# names that port/winplay/games.py takes from this file to read a lobby's game options (tests/readings.py checks that they
+# are the ones it uses)
 from runner.facts import SESSION_VARIANT, TAGS, read_option_rows  # noqa: E402, F401
-from runner.memory import read_word  # noqa: E402, F401
+from runner.memory import read_word, signed  # noqa: E402, F401
 from runner.screens import MANAGER, SCREEN_DETAILS, WINDOWS, read_focus  # noqa: E402, F401
 
 
@@ -75,7 +77,7 @@ class Pass:
             print(text, end="" if text.endswith("\n") else "\n", flush=True)
 
     def checked(self, path):
-        """The steps of a script that has nothing wrong with it."""
+        """Returns the steps of the script at PATH. Raises Refused with every problem found in it."""
         steps, problems = check_script(self.play, path)
         if problems:
             raise Refused("\n".join("%s: line %d: %s" % (os.path.relpath(path, ROOT), line, why)
@@ -101,8 +103,8 @@ class Pass:
         args, paths = self.args, [path for path, _ in self.scripts]
         own = {path: script_settings(path)[0] for path in paths}
         for option, values in (("--tag", listed(args.tags)), ("--cache", listed(args.caches))):
-            whole = len(values) == len(paths) and all(arguments.TAG_RE.match(v) and "." not in v for v in values)
-            if values and not whole:
+            one_each = len(values) == len(paths) and all(arguments.TAG_RE.match(v) and "." not in v for v in values)
+            if values and not one_each:
                 raise Refused("%ss takes a name for each script (letters, digits, '-', '_'): %d for %d" % (
                     option, len(values), len(paths)))
             for path, value in zip(paths, values):
@@ -111,8 +113,11 @@ class Pass:
         return own
 
     def build_windows(self):
-        """Links the Windows image if needed or asked to with --relink."""
+        """Links the Windows image if needed or asked to with --relink, and lays the decoder that --film-decoder names, if
+        any, beside it."""
         problem = build_windows_image(self.args.port_out, self.args.relink)
+        if not problem and self.args.film_decoder:
+            problem = lay_film_decoder(self.args.film_decoder, self.args.port_out)
         if problem:
             raise Refused(problem)
 
@@ -124,7 +129,7 @@ class Pass:
                 raise Refused("the ports of these copies' bases (%s) are in use, and so are the next ones that they "
                               "could move to" % ", ".join(map(str, bases)))
             self.own = {path: moved(own, shift) for path, own in self.own.items()}
-            names = screen_names(self.args.src)
+            names = screen_names()
             if self.args.parallel:
                 self.play_side_by_side(names)
             else:
@@ -135,7 +140,8 @@ class Pass:
                        self.say)
 
     def play_paths(self, scripts, names):
-        """Plays SCRIPTS one after another. One path's failure stops no other."""
+        """Plays SCRIPTS one after another. A failed table or a caught exception does not stop the next path.
+        With --ready, a copy that ends before its last step stops the other copies of its game."""
         for path, steps in scripts:
             if STOPPING.is_set():
                 self.say("menus/run.py: %s: not run (the runner was asked to stop)" % os.path.basename(path))
@@ -197,7 +203,7 @@ def play_pass(args):
     if args.plays:
         one_pass.play_on_free_ports()
     else:
-        one_pass.play_paths(one_pass.scripts, screen_names(args.src))
+        one_pass.play_paths(one_pass.scripts, screen_names())
     if one_pass.results:
         one_pass.write_summary()
     good = sum(not table["wrong"] for table in one_pass.results)

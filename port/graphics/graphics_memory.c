@@ -72,9 +72,10 @@ static int port_video_map_views(void)
 	return result;
 }
 
-/* without the second view: the first alone (the device then has its
-   memory, and port_video_has_write_combined_view says that the locked
-   bits' view is missing) */
+/* Maps the first view alone, for when the two views cannot both be mapped.
+   The device then has its memory, and port_video_has_write_combined_view
+   says that the locked bits' view is missing. If this fails too, the device
+   has no video memory and port_video_alloc returns NULL. */
 static void port_video_map_first_alone(void)
 {
 	if (port_host_map_twin(PORT_VIDEO_FIRST, NULL, PORT_VIDEO_LENGTH) == 0)
@@ -165,8 +166,9 @@ void port_video_free(void *block)
 	pthread_mutex_unlock(&port_video_lock);
 }
 
-/* Check the physical range against the mapped window. The range may
-   include free space between allocated blocks. */
+/* Returns 1 if the whole physical range lies in the mapped window, and 0
+   if it does not or nothing is mapped. The range may include free space
+   between allocated blocks. */
 int port_video_contains(DWORD physical, size_t bytes)
 {
 	return port_video_cached && physical >= PORT_VIDEO_PHYSICAL_START && physical < PORT_VIDEO_PHYSICAL_END &&
@@ -222,19 +224,22 @@ __attribute__((constructor(102))) static void port_addresses_count(void)
 /* Returns 1 if the process has an estimated MEGABYTES or more of free address space
    in total, or if the estimate is unavailable. Any thread may ask.
    Reserving space to test it could briefly deprive the driver of it. */
+#ifdef _WIN32
 int port_addresses_left(unsigned megabytes)
 {
-#ifdef _WIN32
 	struct port_system_memory memory;
 	memset(&memory, 0, sizeof(memory));
 	memory.length = sizeof(memory);
 	return !GlobalMemoryStatusEx(&memory) || memory.addresses_free >> 20 >= megabytes;
+}
 #else
+int port_addresses_left(unsigned megabytes)
+{
 	unsigned long pages = 0;
 	FILE *counts = sizeof(void *) == 4 ? fopen("/proc/self/statm", "r") : NULL;
 	int const read = counts && fscanf(counts, "%lu", &pages) == 1;
 	if (counts)
 		fclose(counts);
 	return !read || (pages >> 8) + megabytes <= port_addresses_all;   /* (256 pages of 4 KB are a megabyte) */
-#endif
 }
+#endif

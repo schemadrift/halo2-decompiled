@@ -4,7 +4,7 @@ The Windows and Linux PC builds use **clang with Microsoft's C++ layout** for th
 The targets are `i686-pc-windows-msvc` for Windows and `i686-pc-windows-msvc-elf` for Linux.
 The latter keeps the same layout in ELF objects. For other processors see [ARM](arm.md).
 
-`port/probe.py` supplies the compiler command used by `port/link.py`. Optimised game files also
+`port/probe.py` supplies the compiler command used by `port/link.py`. Optimized game files also
 go through [the float rounding step](float_rounding.md). The table explains the main flags.
 
 | Flag | Why |
@@ -16,15 +16,15 @@ go through [the float rounding step](float_rounding.md). The table explains the 
 | `-std=gnu++11` | clang reads a `__stdcall` destructor defined outside its class (`saved_game_progress.cpp`) from C++11 on |
 | `-fno-exceptions -fno-rtti` | the game uses neither |
 | `-fcheck-new` | a new object is made only if there was memory for it, as in the console's code |
-| `-fno-builtin-exp2` | clang writes `pow(2.0, x)` as a call of `exp2` where it takes the target's C library to have one: for the Linux objects it does, for the Windows objects it does not. With the flag both programs call `pow`, and nothing else in an object changes |
-| `-fno-builtin-wcslen` | clang 21 makes a call of `wcslen` out of a loop that looks for the end of a text. The game's characters have 2 bytes and those of Linux's function 4, so it would find another end. Clang 18 writes no such call |
+| `-fno-builtin-exp2` | keeps `pow(2.0, x)` as a call to `pow` on both systems. Otherwise clang can replace it with `exp2` on Linux |
+| `-fno-builtin-wcslen` | stops clang from replacing a loop that finds the end of a 16-bit string with a call to the Linux library's `wcslen`, which reads 32 bits at a time |
 | `-fno-strict-aliasing -fno-strict-overflow -fno-delete-null-pointer-checks -fno-strict-return -fno-finite-loops` | the game reads a value as another type, lets a sum wrap, tests `this` for null, reaches the end of a function without returning a value and has loops that can run forever |
 | `-fmax-type-align=4` | a vector read through a pointer may be aligned to only 4 bytes. Some lie in stack buffers that happened to be aligned to 16 bytes on the console |
 | `-Wno-error=address-of-temporary`, `-Wno-c++11-narrowing` | two forms Microsoft's compiler takes |
 | `-no-pie` at the Linux link | the program uses fixed addresses |
 | `-DGAME_BUILD=1` | the whole game, as `tools/game_build.py` builds it, and not the checker's single functions |
 
-`link.py` adds [further flags when optimising](../../link/docs/program.md#an-optimised-game-build).
+`link.py` adds [further flags when optimizing](../../link/docs/program.md#an-optimized-game-build).
 In particular, `-mllvm -enable-load-in-loop-pre=false` keeps a loop waiting for another thread
 from reading its flag just once.
 
@@ -43,23 +43,26 @@ choose `msvc-elf`. The target named `linux` tries the host's own layout for comp
     python3 port/probe.py --compiler clang                  # the port's compiler, for Windows
     python3 port/probe.py --compiler clang --target linux   # the host's own layout
     python3 port/probe.py --compiler clang --target arm     # 32-bit ARM ("Another processor")
+    python3 port/probe.py --compiler clang --target arm64-32 --objects --tag probe-arm64
     python3 port/probe.py --compiler clang --target msvc-elf --objects  # the port's compiler, for Linux, to objects
 
 The probe prints how many files compile and groups the failures by their first error. Look in
 `build/port/probe/` for `summary.txt`, `results.json` and a log for each file. Use `--tag TAG`
-to keep a run in `build/port/TAG/` before making another comparison. `--help` lists every option.
+to keep a run in `build/port/TAG/` before making another comparison. Use a fresh tag when
+changing targets or compiling only some files. The list of undefined names includes every
+object left in that tag's `obj/` folder. `--help` lists every option.
 
 | Option | What it does |
 | --- | --- |
-| `--tag TAG`, `--jobs N`, `--files FILE ...` | the log folder, files at once (8), only these files |
-| `--compare TAG` | which files pass or fail otherwise than in that earlier run |
+| `--tag TAG`, `--jobs N`, `--files FILE ...` | name the output folder, compile N files at once (default 8), or select files by path or pattern from the repository's root |
+| `--compare TAG` | count files that now pass or fail differently from that run, and list the ones that now fail |
 | `--list` | every failing file with its first error |
-| `--objects`, `--opt 0\|1\|2` | writes objects to `obj/` at the chosen optimisation level (default 1). `undefined.txt` groups the names no compiled game file defines. The summary flags functions found only in `src/stubs/`. `--objects` cannot be combined with `--strip-asm` |
+| `--objects`, `--opt 0\|1\|2` | write objects to `obj/` at the chosen optimization level (default 1). With `llvm-nm` or `nm` installed and at least one object, the probe groups undefined names in `undefined.txt` and flags functions found only in `src/stubs/` in the summary. `--objects` cannot be combined with `--strip-asm` |
 | `--compat DIR`, `--platform DIR` | another compiler layer, another platform layer, to try a changed copy |
 
 ### Current numbers
 
-The probe counts `src/*.cpp`. Its first line gives the number that compile and the total for
+The probe counts the game's files. Its first line gives the number that compile and the total for
 your checkout. For a build with clang and Microsoft's layout, every file should compile.
 To check both PC targets all the way to objects and keep both reports, run:
 
@@ -68,7 +71,8 @@ To check both PC targets all the way to objects and keep both reports, run:
 
 With the host's layout, expect size checks to fail. GCC also rejects Microsoft's assembly
 and some explicit constructor calls. On [ARM](arm.md), use `--as-written` to see which files
-need the assembly replacements.
+need the assembly replacements. For [64-bit ARM Linux](arm.md#64-bit-arm-linux) use
+`arm64-32`. The `arm64` target measures which records break with eight-byte pointers.
 
 ## What each compiler does with Microsoft's rules
 
@@ -78,13 +82,14 @@ layout, clang needs a source change for some narrow parameters.
 
 | Rule | GCC 13 | clang 18, the host's layout |
 | --- | --- | --- |
-| `__asm { }` (63 source files and 11 headers) | cannot read it | reads it |
+| Microsoft's `__asm` on one line or in braces | cannot read it | reads it |
 | fastcall as the default | has no option; `compat/msvc.h` leaves the word out, so that all functions are alike | has it |
-| a pointer to a member function in 4 bytes (five classes hold one; every screen has the first) | 8 bytes, so those classes grow and their size checks fail | the same |
-| a class with virtual functions has its first member at the class's own alignment (`c_havok_body_motion_state`: at 16) | at 4, right behind the pointer to the functions. Most files that fail a size check read that class | the same |
-| `goto` past a variable with a first value (about 20 files) | an error no option turns off. `compat/msvc.h` writes each `goto label;` as `goto *&&label;`, which is not checked and compiles to the same jump | taken |
-| a byte after `dword` bit fields starts a new `dword` (6 structures) | it shares theirs; `-mms-bitfields` gives Microsoft's rule | the same |
+| a pointer to a member function takes 4 bytes | 8 bytes, so classes that hold one grow and their size checks fail | the same |
+| a class with virtual functions has its first member at the class's own alignment (`c_physlib_body_motion_state`: at 16) | at offset 4, immediately after the pointer to the virtual function table. Most files that fail a check of a size or an offset read that class | the same |
+| `goto` past a variable with a first value | an error no option turns off. `compat/msvc.h` writes each `goto label;` as `goto *&&label;`, which is not checked and compiles to the same jump | taken |
+| a byte after `dword` bit fields starts a new `dword` | it shares theirs; `-mms-bitfields` gives Microsoft's rule | the same |
 | the padding at a base class's end stays empty (the session states) | the next class's first field goes there; no option changes it | the same |
-| `wchar_t` is `unsigned short` | a type of its own, as large with `-fshort-wchar` | `-fno-wchar` |
+| `wchar_t` is `unsigned short` | a type of its own, as large with `-fshort-wchar` | `-fshort-wchar` and `-fno-wchar` |
 | a parameter read through its address as a wider type | [check the parameter's width](source_checks.md#parameters-that-carry-more-than-their-type) | clang can keep only the declared bytes, even with Microsoft's layout. See [the source changes](source_checks.md#parameters-that-carry-more-than-their-type) |
-| `p->T::T()`; `new (place) T[n]` | an error; `compat/new` gives it | taken |
+| explicit constructor call `p->T::T()` | rejected | accepted |
+| placement array new `new (place) T[n]` | needs the array form of `operator new` supplied by `compat/new` | accepts the single-object form as a fallback |

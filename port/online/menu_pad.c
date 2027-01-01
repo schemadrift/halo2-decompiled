@@ -11,9 +11,11 @@
    runs on the game's thread and advances the gamepad before each read.
 
    With PORT_ONLINE_MENU_PAD naming a file, a thread plugs one gamepad into the
-   runtime's first free port at the start and reads the lines added to the file
-   from then on, every 50 ms (10 ms while steering). The file may not exist
-   yet. The presses are made one after another, in the file's order, whichever
+   runtime's first free port at the start and reads the file from the
+   beginning, including lines added later. Between polls it sleeps for 50 ms, or 10 ms if it
+   saves a steer command in the previous two seconds. A press or tap
+   can delay the next poll. The file may not exist yet.
+   The presses are made one after another, in the file's order, whichever
    gamepad each is on:
 
        press BUTTON HOLD      down at once, up HOLD seconds later
@@ -22,12 +24,13 @@
                               for one more before the next line
        tap BUTTON BUTTON ...  (up to four) each down in turn for its reads,
                               the next one going down at the very read the
-                              one before it is let go; then up for one more
+                              one before it is let go. Consecutive repeats
+                              keep the same button down. Then up for one more
        steer READS [BUTTON ...] [left X Y] [right X Y]
                               the whole gamepad at once, for a player in a
                               map: from the game's next read the buttons named
                               are down and the sticks stand at X and Y (-1 to
-                              1, up and right positive) for READS of its
+                              1, up and right positive) for READS (1 to 1000) of its
                               reads, then everything is let go. The line does
                               not wait: the next steer line takes its place at
                               once. So a script that steers a player from what
@@ -54,7 +57,7 @@
    may already have plugged in a gamepad or canceled its steering.
 
    Why there are taps. The game's menus take a held dpad direction again once it
-   has been down 250 ms (controller_button_is_repeating). On a slow copy a hold
+   has been down 250 ms (controller_button_pressed_or_held). On a slow copy a hold
    of 0.8 s moved two or three items, and a list that wraps round then ends on
    an item that looks like a lost move. A tap of two buttons is for a move and a
    choice together: the system link browser can take its focus back to the first
@@ -62,7 +65,8 @@
    between a tap of the dpad and one of A in the next line.
 
    How the reads are counted. The runtime calls menu_pad_before_read before each
-   of the game's reads. That is the hook of a backend that reads its devices when
+   of the game's reads. It also calls it when checking which gamepad takes first
+   place. Both calls count. That is the hook of a backend that reads its devices when
    asked, so taps and steer lines need HALO2_PORT_GAMEPADS=0, which turns off
    the device search. Otherwise each button in a tap is pressed for 0.1 s.
    Steer lines are ignored with one warning. A tap that counts reads has
@@ -90,7 +94,9 @@
 
 #define MENU_PAD_POLL_SECONDS 0.05
 #define MENU_PAD_STEER_POLL_SECONDS 0.01 /* while steer lines come: to catch a line before the next frame */
+#define MENU_PAD_TAP_POLL_SECONDS 0.005
 #define MENU_PAD_STEER_REST 2.0          /* so long after the last of them */
+#define MENU_PAD_STEER_MAX_READS 1000
 #define MENU_PAD_LINE 256      /* room for a line, its end included */
 #define MENU_PAD_TAP_WAIT 30.0 /* seconds a tap waits for the game's reads */
 
@@ -131,10 +137,7 @@ static void menu_pad_sleep(double seconds)
 		;
 }
 
-/* one gamepad: a tap's state, moved on by the game's thread in
-   menu_pad_before_read, and the steer line it holds, written by this
-   file's thread and taken up by the game's at its next read, both under
-   the lock */
+/* the states of a tap; "left" is the field of struct menu_pad */
 enum
 {
 	MENU_PAD_IDLE,
@@ -152,6 +155,10 @@ struct menu_pad_steer_state
 	short sticks[4]; /* left x and y, right x and y */
 };
 
+/* one gamepad: a tap's state, moved on by the game's thread in
+   menu_pad_before_read, and the steer line it holds, written by this
+   file's thread and taken up by the game's at its next read, both under
+   the lock */
 struct menu_pad
 {
 	int port; /* -1: not plugged in */
@@ -163,7 +170,7 @@ struct menu_pad
 	unsigned long reads; /* the game's reads of the port */
 	struct menu_pad_steer_state steer;
 	int steer_new;     /* a line not taken up yet */
-	int steer_left;    /* reads it is held for still */
+	int steer_left;    /* reads it is held for still; -1: let go at the next read */
 	double steer_last; /* when the last steer line was read */
 	unsigned long steers; /* how many were */
 };
@@ -283,6 +290,15 @@ static void PORT_HOST_CALL menu_pad_before_read(int port)
 	pthread_mutex_unlock(&menu_pad_lock);
 }
 
+/* Install the callback that counts reads from the start for menu_copies.py's
+   frame times and advances taps and steering. Repeat on each file poll,
+   plug, tap and steer because XInitDevices can replace the callback after
+   the script thread starts. */
+static void menu_pad_count_reads(void)
+{
+	port_gamepad_backend_calls(menu_pad_before_read, 0);
+}
+
 /* whether taps can count the game's reads (see the top of the file) */
 static int menu_pad_taps_counted(void)
 {
@@ -334,9 +350,7 @@ static int menu_pad_tap_by_reads(struct menu_pad *pad, const struct menu_pad_but
 {
 	double start = menu_pad_now();
 	int i, state;
-	/* again before every tap: the runtime's start of its device backends
-	   (XInitDevices) sets the calls after this thread has begun */
-	port_gamepad_backend_calls(menu_pad_before_read, 0);
+	menu_pad_count_reads();
 	pthread_mutex_lock(&menu_pad_lock);
 	*reads = pad->reads;
 	for (i = 0; i < count; i++)
@@ -347,7 +361,7 @@ static int menu_pad_tap_by_reads(struct menu_pad *pad, const struct menu_pad_but
 	while (pad->state != MENU_PAD_IDLE && menu_pad_now() - start < MENU_PAD_TAP_WAIT)
 	{
 		pthread_mutex_unlock(&menu_pad_lock);
-		menu_pad_sleep(0.005);
+		menu_pad_sleep(MENU_PAD_TAP_POLL_SECONDS);
 		pthread_mutex_lock(&menu_pad_lock);
 	}
 	state = pad->state;
@@ -430,23 +444,23 @@ static short menu_pad_axis(const char *word, int *bad)
 /* reads the rest of a steer line and, when steering is on, saves the
    gamepad state for the game's next read. The newest line wins.
    Returns 0 for a bad line and 1 for a valid one even when steering is off */
-static int menu_pad_steer_line(struct menu_pad *pad, char **save)
+static int menu_pad_steer_line(struct menu_pad *pad, char **words)
 {
 	struct menu_pad_steer_state state;
-	const char *word = menu_pad_word(save);
+	const char *word = menu_pad_word(words);
 	char *end = 0;
 	long reads = word ? strtol(word, &end, 10) : 0;
 	int bad = 0;
 	memset(&state, 0, sizeof(state));
-	if (!word || end == word || *end || reads < 1 || reads > 1000)
+	if (!word || end == word || *end || reads < 1 || reads > MENU_PAD_STEER_MAX_READS)
 		return 0;
-	while ((word = menu_pad_word(save)) != 0)
+	while ((word = menu_pad_word(words)) != 0)
 	{
 		int stick = strcmp(word, "left") == 0 ? 0 : strcmp(word, "right") == 0 ? 2 : -1;
 		if (stick >= 0)
 		{
-			state.sticks[stick] = menu_pad_axis(menu_pad_word(save), &bad);
-			state.sticks[stick + 1] = menu_pad_axis(menu_pad_word(save), &bad);
+			state.sticks[stick] = menu_pad_axis(menu_pad_word(words), &bad);
+			state.sticks[stick + 1] = menu_pad_axis(menu_pad_word(words), &bad);
 		}
 		else
 		{
@@ -468,7 +482,7 @@ static int menu_pad_steer_line(struct menu_pad *pad, char **save)
 			fprintf(stderr, "port online: pad: steer lines need HALO2_PORT_GAMEPADS=0: left out\n");
 		return 1;
 	}
-	port_gamepad_backend_calls(menu_pad_before_read, 0); /* again, as before a tap */
+	menu_pad_count_reads();
 	pthread_mutex_lock(&menu_pad_lock);
 	pad->steer = state;
 	pad->steer_left = (int)reads;
@@ -493,7 +507,7 @@ static int menu_pad_plug(int last)
 		if (menu_pads[i].port >= 0)
 			continue;
 		if (menu_pad_taps_counted())
-			port_gamepad_backend_calls(menu_pad_before_read, 0);
+			menu_pad_count_reads();
 		int port = port_gamepad_claim();
 		if (port < 0)
 		{
@@ -508,8 +522,9 @@ static int menu_pad_plug(int last)
 	return 1;
 }
 
-/* the kinds of a line, from its second word on. Each does what it says before
-   it returns, or returns 0 when it does not read whole */
+/* One function for each command but "steer", given the words after the
+   command. It carries the command out before it returns, and returns a
+   nonzero value. For a bad line it does nothing and returns 0. */
 
 static int menu_pad_end_line(char **words)
 {
@@ -590,7 +605,9 @@ static int menu_pad_whole_line(char *line)
 	return strcmp(word, "press") == 0 && menu_pad_press_line(pad, &words);
 }
 
-/* a line as it was read, its end included; one that is left out is told of */
+/* Carry out one line as it was read from the file, its end included, and
+   report on standard error a line that is left out. The line is cut into
+   words in place. */
 static void menu_pad_line(char *line)
 {
 	char whole[MENU_PAD_LINE];
@@ -607,21 +624,18 @@ static void *menu_pad_thread(void *unused)
 	char line[MENU_PAD_LINE];
 	int longer = 0;             /* in the middle of a line that is too long */
 	(void)unused;
-	/* The first call of a thread of its own: on Linux it gives the thread a
-	   signal stack, so that a stack overflow on it is reported as on the
-	   game's threads. On Windows the runtime's thread start sees to that */
+	/* The first call of a thread of its own: on Linux it asks for a signal
+	   stack to report a stack overflow as on the game's threads. The call
+	   can fail or be disabled. On Windows the runtime's thread start asks
+	   for room for the report */
 	port_host_fault_stack();
 	if (!menu_pad_plug(0))
 		return 0;
 	for (;;)
 	{
 		FILE *f;
-		/* the reads are counted from the start (menu_copies.py
-		   reads menu_pad_reads, usually one a frame, for the copy's frame times);
-		   set again each time, as the runtime's start of its device
-		   backends may set the calls after this thread has begun */
 		if (menu_pad_taps_counted())
-			port_gamepad_backend_calls(menu_pad_before_read, 0);
+			menu_pad_count_reads();
 		f = fopen(menu_pad_file, "rb");
 		if (f)
 		{

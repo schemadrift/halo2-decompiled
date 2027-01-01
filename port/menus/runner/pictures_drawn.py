@@ -8,6 +8,10 @@ from runner.screens import state_at
 # --draw-frames: port/graphics' setting for which frames are drawn (port/graphics/docs/measuring.md),
 # and the longest time between two drawn frames the runner takes
 DRAW_FRAMES, DRAW_FRAMES_MOST = "HALO2_PORT_DRAW_FRAMES", 5.0
+# the screen's number in the name of a kept picture that shows the level itself, with no menu open
+NO_SCREEN = 0
+# Measure the frame rate from this many seconds into the run. Include the sample at this second.
+FRAME_RATE_START = 100.0
 
 
 def frame_counts(data):
@@ -84,7 +88,9 @@ class FrameReader:
 
 
 def frames_presented(path):
-    """port/play's progress.tsv (link.py reads the counters every 0.1 s): [(second, frames presented)]."""
+    """Reads a run's progress.tsv at PATH: [(second, frames presented)] in the file's order, or [] without a file.
+    It is port/play's (link.py reads the counters every 0.1 s) or, for a Windows run, port/winplay's.
+    Leaves out a row whose first two fields are not numbers."""
     rows = []
     if not path or not os.path.exists(path):
         return rows
@@ -108,8 +114,9 @@ def frame_at(rows, second):
 def frame_rate(rows, after=0.0):
     """Return the frame count, elapsed seconds and longest gap between observed increases from AFTER onward.
     Include the first and last observations as gap boundaries even if the count never increases.
-    Return None for less than ten seconds of observations. ROWS samples the frame count about ten times
-    a second on Linux and once a second on Windows. These samples cannot give the time between individual frames."""
+    Return None for less than ten seconds of observations. Linux checks counters about ten times a second
+    and records changes. Windows records new frame numbers from the frame file, which the device updates
+    at one-second intervals by default. These samples cannot give the time between individual frames."""
     rows = [row for row in rows if row[0] >= after]
     if not rows or rows[-1][0] - rows[0][0] < 10:
         return None

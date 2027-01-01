@@ -18,12 +18,12 @@ enum
 enum { SHADOW_NEVER = 0x200 };
 
 /* a shadow map of 64 x 32 over the memory of a linear texture: a depth surface, with the header render_target_create
-   makes, and the colour target that surface_select_with_viewport puts over the same memory
+   makes, and the color target that surface_select_with_viewport puts over the same memory
    (g_render_shadow_map_color_surface) */
 struct shadow_target
 {
 	D3DTexture *memory;
-	D3DSurface depth, colour;
+	D3DSurface depth, color_target;
 };
 
 /* Allocate the map and put both surface headers over its memory. */
@@ -31,16 +31,17 @@ static void make_shadow_target(shadow_target *target)
 {
 	memset(target, 0, sizeof(*target));
 	target->memory = D3DDevice_CreateTexture2(64, 32, 1, 1, 0, LINEAR_ARGB, D3DRTYPE_TEXTURE);
-	make_depth_and_colour_targets(&target->depth, &target->colour, target->memory ? target->memory->Data : 0, 64, 32);
+	make_depth_and_color_targets(&target->depth, &target->color_target,
+		target->memory ? target->memory->Data : 0, 64, 32);
 }
 
 /* A map of two depths for the reads: the depth cleared to 1.0, then a quad over the map's left half under the depth test
-   on w, so that its words hold W itself. No colour is written, as in render mode 10; that mode's own depth test, on z,
-   is test_light_pass_depth's */
+   on w, so that its words hold W itself. No color is written, as in render mode 10 (_render_mode_shadow_casters). That
+   mode's own depth test, on z, is test_light_pass_depth's */
 static void draw_shadow_quad(shadow_target *target, float w)
 {
 	D3DDevice_SetTexture(0, NULL);
-	D3DDevice_SetRenderTarget(&target->colour, &target->depth);
+	D3DDevice_SetRenderTarget(&target->color_target, &target->depth);
 	set_viewport(0, 0, 64, 32);
 	D3DDevice_Clear(0, NULL, CLEAR_DEPTH | CLEAR_STENCIL, 0, 1.0f, 0);
 	D3DDevice_SetRenderState(D3DRS_COLORWRITEENABLE, 0);
@@ -51,75 +52,75 @@ static void draw_shadow_quad(shadow_target *target, float w)
 	quad(0, 0, 32, 32, w, w, 0xffffffff);
 	D3DDevice_SetRenderState(D3DRS_ZENABLE, 0);
 	D3DDevice_SetRenderState(D3DRS_COLORWRITEENABLE, WRITE_ALL);
-	D3DDevice_SetRenderTarget(g_back, g_depth);
-	set_viewport(0, 0, g_width, g_height);
+	restore_back_buffer();
 }
 
 /* Checks that the device accepts both a depth target and a color target at the game's shadow map address in physical
-   memory, below the device's window. Only the surface headers are read. */
+   memory, below the device's window. Only the surface headers are read. port_surface_taken gives 1 for a depth target
+   and 2 for a color target in rows. */
 static void test_shadow_surface_in_game_memory(void)
 {
-	static D3DSurface game_depth, game_colour;
+	static D3DSurface game_depth, game_color;
 	enum { SIDE = 128 };   /* 128 words per row give a pitch of 512 bytes. */
-	make_depth_and_colour_targets(&game_depth, &game_colour, 0x02b1b000, SIDE, SIDE);
+	make_depth_and_color_targets(&game_depth, &game_color, 0x02b1b000, SIDE, SIDE);
 	TEST_CHECK("pixel", "a shadow map's depth surface in the game's own physical memory (entry 9's "
-		"place in the game, below the device's window) is taken as a depth target, as a colour target "
-		"there is", port_surface_taken(&game_depth) == 1 && port_surface_taken(&game_colour) == 2);
+		"place in the game, below the device's window) is taken as a depth target, as a color target "
+		"there is", port_surface_taken(&game_depth) == 1 && port_surface_taken(&game_color) == 2);
 }
 
-/* Draw one shadow sample and mark its six by eight pixels in the expected frame. */
-static inline __attribute__((always_inline)) void draw_shadow_sample(int left, float const coordinates[4], DWORD color)
+struct shadow_read
 {
-	float const place[4][4] = { { coordinates[0], coordinates[1], coordinates[2], coordinates[3] } };
-	coordinate_quad((float)left, 110, (float)left + 6, 118, place);
-	expect_rectangle(left, 110, left + 6, 118, 0xffffffffu, color);
-}
+	float u, v, depth, q;
+	DWORD filter, comparison, mode, color;
+};
 
-/* Select the light program's stage 0 shadow map and compare depths with the point filter. */
-static inline __attribute__((always_inline)) void select_shadow_map(D3DTexture *map)
+enum { SHADOW_SAMPLE_WIDTH = 6, SHADOW_SAMPLE_HEIGHT = 8, SHADOW_SAMPLE_STEP = 8 };
+
+/* Draw the samples across row 110 and mark their expected colors. Only change states that differ between draws. */
+static inline __attribute__((always_inline)) void draw_shadow_reads(D3DTexture *map, int left,
+	shadow_read const *reads, int count)
 {
-	plain_program(MODE_VOLUME, FIRST_TEXTURE_REGISTER);
-	sampler_states(0, D3DTEXF_POINT);
 	D3DDevice_SetTexture(0, (D3DBaseTexture *)map);
-	D3DDevice_SetRenderState(D3DRS_SHADOWFUNC, D3DCMP_GREATER);
+	for (int i = 0; i < count; i++, left += SHADOW_SAMPLE_STEP)
+	{
+		shadow_read const &sample = reads[i];
+		if (i == 0 || sample.mode != reads[i - 1].mode)
+			plain_program(sample.mode, FIRST_TEXTURE_REGISTER);
+		if (i == 0 || sample.filter != reads[i - 1].filter)
+			sampler_states(0, sample.filter);
+		if (i == 0 || sample.comparison != reads[i - 1].comparison)
+			D3DDevice_SetRenderState(D3DRS_SHADOWFUNC, sample.comparison);
+		float const place[4][4] = { { sample.u, sample.v, sample.depth, sample.q } };
+		coordinate_quad((float)left, 110, (float)(left + SHADOW_SAMPLE_WIDTH), 110 + SHADOW_SAMPLE_HEIGHT, place);
+		expect_rectangle(left, 110, left + SHADOW_SAMPLE_WIDTH, 110 + SHADOW_SAMPLE_HEIGHT, 0xffffffffu, sample.color);
+	}
+	D3DDevice_SetRenderState(D3DRS_SHADOWFUNC, SHADOW_NEVER);
 }
 
-/* The map read as render mode 11 reads it, on stage 0 with the compare "greater" (shadow_compare_states_begin) and
-   texture mode 2, the light programs' own; the last read is under mode 1. The first two coordinates are in texels,
-   the third is a depth in the depth word's steps, all over q */
+/* Checks eight reads of the map. They follow render mode 11 (_render_mode_shadow_receivers), which reads it on stage 0
+   with the compare "greater" (shadow_compare_states_begin) and texture mode 2, the light programs' own. The seventh
+   read has the compare "never" and the last is under mode 1. The first two coordinates are in texels,
+   the third is a depth in the depth word's steps. Divide all three by the fourth coordinate, q. */
 static void test_shadow_reads(D3DTexture *map)
 {
 	unsigned long kinds[PIXEL_KINDS], kinds_after[PIXEL_KINDS];
 	port_pixel_kind_counts(kinds);
-	select_shadow_map(map);
-	static float const reads[8][4] = {
-		{ 10.5f, 10.5f, 3000.0f, 1.0f },        /* in front of the quad's 4000: lit */
-		{ 10.5f, 10.5f, 5000.0f, 1.0f },        /* behind it: 0 */
-		{ 50.5f, 20.5f, 16777000.0f, 1.0f },    /* nothing drawn there, before the clear's depth: lit */
-		{ 50.5f, 20.5f, 16777215.0f, 1.0f },    /* at the clear's depth: not greater, 0 */
-		{ 21.0f, 21.0f, 6000.0f, 2.0f },        /* over q = 2: 10.5, 10.5 at 3000, lit */
-		{ 31.75f, 10.5f, 5000.0f, 1.0f },       /* linear: a quarter of texel 32 (lit), 0.25 */
-		{ 10.5f, 10.5f, 3000.0f, 1.0f },        /* the compare "never" (0x200): 0 */
-		{ 10.5f, 10.5f, 3000.0f, 1.0f } };      /* "greater" again, under mode 1: lit */
-	static DWORD const colours[8] = { 0xffffffffu, 0, 0xffffffffu, 0, 0xffffffffu, 0x40404040u, 0,
-		0xffffffffu };
-	for (int i = 0; i < 8; i++)
-	{
-		if (i == 7)
-		{
-			D3DDevice_SetRenderState(D3DRS_SHADOWFUNC, D3DCMP_GREATER);
-			plain_program(MODE_FLAT, FIRST_TEXTURE_REGISTER);
-		}
-		if (i == 5)
-			sampler_states(0, D3DTEXF_LINEAR);
-		if (i == 6)
-		{
-			sampler_states(0, D3DTEXF_POINT);
-			D3DDevice_SetRenderState(D3DRS_SHADOWFUNC, SHADOW_NEVER);
-		}
-		draw_shadow_sample(262 + 8 * i, reads[i], colours[i]);
-	}
-	D3DDevice_SetRenderState(D3DRS_SHADOWFUNC, SHADOW_NEVER);
+	static shadow_read const reads[] = {
+		/* In front of and behind the quad at depth 4000. */
+		{ 10.5f, 10.5f, 3000, 1, D3DTEXF_POINT, D3DCMP_GREATER, MODE_VOLUME, 0xffffffffu },
+		{ 10.5f, 10.5f, 5000, 1, D3DTEXF_POINT, D3DCMP_GREATER, MODE_VOLUME, 0 },
+		/* Just in front of the clear depth, then exactly at it. */
+		{ 50.5f, 20.5f, 16777000, 1, D3DTEXF_POINT, D3DCMP_GREATER, MODE_VOLUME, 0xffffffffu },
+		{ 50.5f, 20.5f, DEPTH_STEPS, 1, D3DTEXF_POINT, D3DCMP_GREATER, MODE_VOLUME, 0 },
+		/* Dividing by q = 2 gives the first sample again. */
+		{ 21, 21, 6000, 2, D3DTEXF_POINT, D3DCMP_GREATER, MODE_VOLUME, 0xffffffffu },
+		/* The linear filter gives the lit texel at column 32 a quarter of the weight. */
+		{ 31.75f, 10.5f, 5000, 1, D3DTEXF_LINEAR, D3DCMP_GREATER, MODE_VOLUME, 0x40404040u },
+		{ 10.5f, 10.5f, 3000, 1, D3DTEXF_POINT, SHADOW_NEVER, MODE_VOLUME, 0 },
+		{ 10.5f, 10.5f, 3000, 1, D3DTEXF_POINT, D3DCMP_GREATER, MODE_FLAT, 0xffffffffu }
+	};
+	enum { SAMPLES = sizeof(reads) / sizeof(reads[0]) };
+	draw_shadow_reads(map, 262, reads, SAMPLES);
 	bool same = drawn_as_expected("shadow map");
 	port_pixel_kind_counts(kinds_after);
 	/* all eight draws are counted, and each of a quad's 6 x 8 pixels where the software path reads it (with the
@@ -128,9 +129,10 @@ static void test_shadow_reads(D3DTexture *map)
 		"coordinate over q gives 1, else 0, compared at each texel before the linear filter weighs them, and "
 		"the function never gives 0, under mode 2 as the game reads it and under mode 1 (each draw counted, "
 		"and each pixel the software path reads)",
-		same && kinds_after[SHADOW_STAGES] == kinds[SHADOW_STAGES] + 8 &&
+		same && kinds_after[SHADOW_STAGES] == kinds[SHADOW_STAGES] + SAMPLES &&
 			(g_drawing && !g_checking ? kinds_after[SHADOW_PIXELS] == kinds[SHADOW_PIXELS] :
-				kinds_after[SHADOW_PIXELS] >= kinds[SHADOW_PIXELS] + 8 * 6 * 8));
+				kinds_after[SHADOW_PIXELS] >= kinds[SHADOW_PIXELS] +
+					SAMPLES * SHADOW_SAMPLE_WIDTH * SHADOW_SAMPLE_HEIGHT));
 }
 
 /* The map drawn again, its quad at w 6000, and read by two draws with no lock between, as the game's light passes do.
@@ -138,19 +140,18 @@ static void test_shadow_reads(D3DTexture *map)
    reads what the first had made, as the map is unchanged. No image comes to the memory for the reads */
 static void test_shadow_map_drawn_again(shadow_target *target, D3DTexture *map)
 {
-	enum { RAW_MADE, RAW_IN_MEMORY, RAW_REUSED };
-	unsigned long raw_before[4], raw_after[4], targets_before[8], targets_after[8];
+	enum { RAW_MADE, RAW_IN_MEMORY, RAW_REUSED, DEPTH_WORDS_REUSED, RAW_COUNTS };
+	unsigned long raw_before[RAW_COUNTS], raw_after[RAW_COUNTS];
+	unsigned long targets_before[PORT_BACKEND_COUNTS], targets_after[PORT_BACKEND_COUNTS];
 	port_vulkan_shadow_raw_counts(raw_before);
 	port_backend_counts(targets_before);
 	draw_shadow_quad(target, 6000);
-	select_shadow_map(map);
-	static float const again[2][4] = {
-		{ 10.5f, 10.5f, 5000.0f, 1.0f },     /* in front of the quad's 6000: lit */
-		{ 10.5f, 10.5f, 7000.0f, 1.0f } };   /* behind it: 0 */
-	static DWORD const again_colours[2] = { 0xffffffffu, 0 };
-	for (int i = 0; i < 2; i++)
-		draw_shadow_sample(326 + 8 * i, again[i], again_colours[i]);
-	D3DDevice_SetRenderState(D3DRS_SHADOWFUNC, SHADOW_NEVER);
+	/* In front of and behind the new depth of 6000. */
+	static shadow_read const again[] = {
+		{ 10.5f, 10.5f, 5000, 1, D3DTEXF_POINT, D3DCMP_GREATER, MODE_VOLUME, 0xffffffffu },
+		{ 10.5f, 10.5f, 7000, 1, D3DTEXF_POINT, D3DCMP_GREATER, MODE_VOLUME, 0 }
+	};
+	draw_shadow_reads(map, 326, again, sizeof(again) / sizeof(again[0]));
 	port_vulkan_shadow_raw_counts(raw_after);
 	port_backend_counts(targets_after);
 	bool again_same = drawn_as_expected("shadow map drawn again");
@@ -169,13 +170,8 @@ static void test_shadow_map_drawn_again(shadow_target *target, D3DTexture *map)
 		targets_after[COPIES_BACK] - targets_before[COPIES_BACK]);
 }
 
-/* Locate a row of the locked map, allowing for padding after the last pixel. */
-static inline __attribute__((always_inline)) DWORD const *shadow_row(D3DLOCKED_RECT const &locked, int y)
-{
-	return (DWORD const *)((BYTE const *)locked.pBits + y * locked.Pitch);
-}
-
-/* A shadow map, as the level's light passes make and read one */
+/* Checks that a shadow map's words hold the drawn depth and the cleared depth. Then runs the tests of the map's address
+   in the game, of its reads and of a map drawn again. The level's light passes make and read their maps this way. */
 static void test_shadow_map(void)
 {
 	static shadow_target target;
@@ -194,14 +190,14 @@ static void test_shadow_map(void)
 	{
 		D3DLOCKED_RECT locked;
 		D3DTexture_LockRect(memory, 0, &locked, NULL, 0);
-		DWORD const *row10 = shadow_row(locked, 10);
-		DWORD const *row20 = shadow_row(locked, 20);
+		DWORD const *row10 = locked_row(locked, 10);
+		DWORD const *row20 = locked_row(locked, 20);
 		words = row10[10] == (4000u << 8) && row10[31] == (4000u << 8) && row10[32] == CLEARED_DEPTH &&
 			row20[50] == CLEARED_DEPTH;
 		D3DTexture_UnlockRect(memory, 0);
 	}
 	TEST_CHECK("pixel", "a shadow map: the depth surface of the game's own format (0x2e) is drawn into with "
-		"colour writes off, through a colour target over the same memory: its words hold the quad's depth "
+		"color writes off, through a color target over the same memory: its words hold the quad's depth "
 		"and the clear's", memory != NULL && words);
 	test_shadow_surface_in_game_memory();
 	test_shadow_reads(&map);
@@ -218,7 +214,7 @@ static DWORD locked_pixel_word(D3DTexture *texture, int x, int y)
 		return 0;
 	D3DLOCKED_RECT locked;
 	D3DTexture_LockRect(texture, 0, &locked, NULL, 0);
-	DWORD word = shadow_row(locked, y)[x];
+	DWORD word = locked_row(locked, y)[x];
 	D3DTexture_UnlockRect(texture, 0);
 	return word;
 }
@@ -239,14 +235,16 @@ static void print_locked_words(D3DTexture *texture, char const *name)
 		return;
 	D3DLOCKED_RECT locked;
 	D3DTexture_LockRect(texture, 0, &locked, NULL, 0);
-	DWORD sum = 2166136261u;
+	DWORD sum = PORT_HASH32;
 	for (int y = 0; y < 32; y++)
-		sum = (sum ^ checksum((BYTE const *)locked.pBits + y * locked.Pitch, 64 * 4)) * 16777619u;
+		sum = checksum_step(sum, checksum((BYTE const *)locked_row(locked, y), 64 * sizeof(DWORD)));
 	D3DTexture_UnlockRect(texture, 0);
 	printf("depth words %s %08lx\n", name, (unsigned long)sum);
 }
 
-/* A corner at a window place, window z and w (the test's window registers: z times 16777215 over w) */
+/* Send a white vertex at window coordinates x and y with window depth z and the given w.
+   The window transform multiplies clip-space z by 16777215 and divides by w.
+   Undo that transform to get the clip-space z that set_colored_window_vertex takes. */
 static void caster_corner(float x, float y, float z, float w)
 {
 	set_colored_window_vertex(x, y, z * w / DEPTH_STEPS, w, 0xffffffffu);
@@ -263,8 +261,8 @@ static void caster_quad(float x0, float y0, float x1, float y1, float z_left, fl
 	D3DDevice_End();
 }
 
-/* Checks how D3DRS_DEPTHCLIPCONTROL handles a caster whose depth crosses zero. One setting leaves out pixels with
-   negative depth and the other holds their depth at zero. */
+/* Checks how D3DRS_DEPTHCLIPCONTROL handles a caster whose depth crosses zero. The value 1 leaves out pixels with
+   negative depth. The value 0x10 holds their depth at zero. */
 static void test_caster_depth_range(shadow_target *target)
 {
 	D3DDevice_SetRenderState(D3DRS_DEPTHCLIPCONTROL, 1);
@@ -300,8 +298,8 @@ static void test_caster_behind_the_light(shadow_target *target)
 	D3DDevice_End();
 	bool behind = locked_pixel_word(target->memory, 48, 10) == CLEARED_DEPTH &&
 		locked_pixel_word(target->memory, 48, 28) == CLEARED_DEPTH &&
-		depth_near(locked_pixel_word(target->memory, 48, 22), 16777215.0 * (1.0 - (0.5 + 0.5 * 4.5 / 8.0)), 256.0) &&
-		depth_near(locked_pixel_word(target->memory, 48, 18), 16777215.0 * (1.0 - (0.5 + 0.5 * 0.5 / 8.0)), 256.0);
+		depth_near(locked_pixel_word(target->memory, 48, 22), DEPTH_STEPS * (1.0 - (0.5 + 0.5 * 4.5 / 8.0)), 256.0) &&
+		depth_near(locked_pixel_word(target->memory, 48, 18), DEPTH_STEPS * (1.0 - (0.5 + 0.5 * 0.5 / 8.0)), 256.0);
 	TEST_CHECK("pixel", "a caster across the light's own plane (a corner behind the eye) is cut where its "
 		"depth reaches 0, before the division: the rows its corner behind the eye would reach are left "
 		"alone, and the part in front holds its depth", target->memory != NULL && behind);
@@ -340,7 +338,7 @@ static bool slanted_depths_match(D3DTexture *texture)
 	int drawn = 0, cleared = 0;
 	for (int y = 0; y < 32; y++)
 	{
-		DWORD const *row = shadow_row(locked, y);
+		DWORD const *row = locked_row(locked, y);
 		for (int x = 0; x < 64; x++)
 		{
 			DWORD const word = row[x];
@@ -355,7 +353,8 @@ static bool slanted_depths_match(D3DTexture *texture)
 }
 
 /* Slanted casters whose depths fall between the 24-bit steps, as the light's own do: two triangles over one another,
-   the corners of each at three w, with the offset on. Every run must write the same words (print_locked_words) */
+   the corners of each at three w, with the offset on. The offset's amounts are those that test_caster_depth_offset
+   sets, so that test must run first. Every run must write the same words (print_locked_words) */
 static void test_slanted_casters(shadow_target *target)
 {
 	D3DDevice_Clear(0, NULL, CLEAR_DEPTH | CLEAR_STENCIL, 0, 1.0f, 0);
@@ -385,14 +384,14 @@ static bool eye_pixels_match(D3DTexture *texture)
 	bool clear_above = true;
 	for (int y = 0; y < 18; y++)
 	{
-		DWORD const *row = shadow_row(locked, y);
+		DWORD const *row = locked_row(locked, y);
 		for (int x = 0; x < 64; x++)
 			if (row[x] != 0)
 				clear_above = false;
 	}
-	bool const match = clear_above && shadow_row(locked, 22)[48] == 0xffffffffu &&
-		shadow_row(locked, 30)[48] == 0xffffffffu && shadow_row(locked, 31)[30] == 0xffffffffu &&
-		shadow_row(locked, 26)[8] == 0 && shadow_row(locked, 30)[20] == 0;
+	bool const match = clear_above && locked_row(locked, 22)[48] == 0xffffffffu &&
+		locked_row(locked, 30)[48] == 0xffffffffu && locked_row(locked, 31)[30] == 0xffffffffu &&
+		locked_row(locked, 26)[8] == 0 && locked_row(locked, 30)[20] == 0;
 	D3DTexture_UnlockRect(texture, 0);
 	return match;
 }
@@ -405,7 +404,7 @@ static bool eye_pixels_match(D3DTexture *texture)
    at one corner. */
 static void test_eye_plane_without_depth(shadow_target *target)
 {
-	D3DDevice_SetRenderTarget(&target->colour, NULL);
+	D3DDevice_SetRenderTarget(&target->color_target, NULL);
 	D3DDevice_SetRenderState(D3DRS_ZENABLE, 0);
 	D3DDevice_SetRenderState(D3DRS_DEPTHCLIPCONTROL, 0);
 	D3DDevice_SetRenderState(D3DRS_COLORWRITEENABLE, WRITE_ALL);
@@ -435,14 +434,15 @@ static void test_eye_plane_without_depth(shadow_target *target)
 	print_locked_words(target->memory, "eye");
 }
 
-/* The light passes' depth states, as render mode 10 draws the casters into the shadow map: the depth test on z
-   (D3DRS_ZENABLE 1) and no colour written. shadow_map_states_begin also sets D3DRS_DEPTHCLIPCONTROL, to 1 or, for an
-   object's own shadow, to 0x10; and it turns the depth offset on, 550.0 with the slope 2.0 */
+/* Runs five tests of drawing casters into one shadow map. The first four use the light passes' depth states, as render
+   mode 10 (_render_mode_shadow_casters) does: the depth test on z (D3DRS_ZENABLE 1) and no color written.
+   shadow_map_states_begin also sets D3DRS_DEPTHCLIPCONTROL, to 1 or, for an object's own shadow, to 0x10. It turns the
+   depth offset on too, 550.0 with the slope 2.0. The last test turns the depth test off and writes color. */
 static void test_light_pass_depth(void)
 {
 	static shadow_target target;
 	make_shadow_target(&target);
-	D3DDevice_SetRenderTarget(&target.colour, &target.depth);
+	D3DDevice_SetRenderTarget(&target.color_target, &target.depth);
 	set_viewport(0, 0, 64, 32);
 	D3DDevice_Clear(0, NULL, CLEAR_DEPTH | CLEAR_STENCIL, 0, 1.0f, 0);
 	D3DDevice_SetRenderState(D3DRS_COLORWRITEENABLE, 0);
@@ -461,8 +461,7 @@ static void test_light_pass_depth(void)
 	D3DDevice_SetRenderState(D3DRS_ZENABLE, 0);
 	D3DDevice_SetRenderState(D3DRS_CULLMODE, D3DCULL_CCW);
 	D3DDevice_SetRenderState(D3DRS_COLORWRITEENABLE, WRITE_ALL);
-	D3DDevice_SetRenderTarget(g_back, g_depth);
-	set_viewport(0, 0, g_width, g_height);
+	restore_back_buffer();
 	if (target.memory)
 		D3DResource_Release(target.memory);
 }

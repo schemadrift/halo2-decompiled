@@ -4,11 +4,14 @@
    of the players' units. walked measures a path and compare_with_host compares
    a client's positions with the host's. pad_actions supplies the plain actions
    after the walk. The placement and shooting tests share collision_ray
-   and ground_at here. full_house_test.cpp includes this file too. */
+   and ground_at here. The later headers also find a player's unit with
+   player_unit and its place with player_unit_position. world_status prints
+   a line on the game world. full_house_test.cpp includes this file too. */
 #ifndef PORT_ONLINE_SYSTEM_LINK_GAME_TEST_WALK_H
 #define PORT_ONLINE_SYSTEM_LINK_GAME_TEST_WALK_H
 
 #include "collision_result.h"
+#include "gamepad_buttons.h"
 #include "unit_record.h"
 
 /* the runtime's gamepad slots (port/runtime/host_input.h): each copy plugs a
@@ -44,7 +47,9 @@ struct s_host_samples
 	long count;
 	long walker;		/* the player whose unit the host's stick moved, or NONE */
 	long walker_on_ground;	/* how far it walked on the ground, in hundredths */
-	long second;		/* the player that a client's stick moved on the host, or NONE */
+	/* The host writes these two words for the first client that passed the walk
+	   check. Readers skip them (SAMPLE_HEAD in poor_network_test.py). */
+	long second;		/* player slot, or NONE */
 	long second_on_ground;	/* how far that one walked on the ground there */
 	s_player_sample samples[MAXIMUM_SAMPLES];
 };
@@ -54,7 +59,7 @@ static s_host_samples host_samples;
 
 /* the game's own calls that move a player's unit, as its teleporters use them
    (teleporters.cpp): where an object is in the world, also when it rides in
-   another; taking it off what it stands on; putting it somewhere (upright with
+   another; detaching it from its parent; putting it somewhere (upright with
    g_real_math_up3d); and which way a local player faces */
 point3f *object_get_world_position(long object_index, point3f *result);
 void __stdcall object_detach_by_type(long object_index);
@@ -63,8 +68,8 @@ void object_set_position_and_axes(long object_index, point3f const *point, vecto
 	s_location const *location, bool unknown);
 void player_control_point_view(long user_index, vector3f const *forward);
 
-/* an object's data (an s_object_common_datum, and more behind it by its kind),
-   or NULL */
+/* Return the object's common data (s_object_common_datum) followed by the
+   fields specific to its kind, or NULL if the object is missing. */
 static byte *object_data(long object_index)
 {
 	byte *header = g_object_headers && object_index != NONE ? datum_get_inlined(g_object_headers, object_index) : NULL;
@@ -91,6 +96,33 @@ static long player_unit(long player_index, long *parent)
 	return unit_index;
 }
 
+/* Copies an object's world coordinates, including the movement of any vehicle it rides in. */
+static void copy_world_position(long object, real *position)
+{
+	point3f world;
+	object_get_world_position(object, &world);
+	position[0] = world.x;
+	position[1] = world.y;
+	position[2] = world.z;
+}
+
+/* Copy the position stored on the unit itself, relative to its parent if it has one. */
+static void copy_local_position(long unit_index, real *position)
+{
+	memcpy(position, &((s_object_common_datum *)object_data(unit_index))->position, sizeof(real) * 3);
+}
+
+/* Return the unit and its position on foot, or NONE without looking up a rider's world position. */
+static long player_unit_on_foot(long player_index, real *position)
+{
+	long parent;
+	long unit_index = player_unit(player_index, &parent);
+	if (unit_index == NONE || parent != NONE)
+		return NONE;
+	copy_local_position(unit_index, position);
+	return unit_index;
+}
+
 /* where a player's unit is in the world; false when the player slot is free or
    has no unit. The position a riding unit has of its own is its place in the
    vehicle, so the game is asked for that one. Optional outputs receive the
@@ -106,15 +138,9 @@ static bool player_unit_position(long player_index, real *position, long *unit_o
 	if (unit_index == NONE)
 		return false;
 	if (parent != NONE && object_data(parent))
-	{
-		point3f world;
-		object_get_world_position(unit_index, &world);
-		position[0] = world.x;
-		position[1] = world.y;
-		position[2] = world.z;
-		return true;
-	}
-	memcpy(position, &((s_object_common_datum *)object_data(unit_index))->position, sizeof(real) * 3);
+		copy_world_position(unit_index, position);
+	else
+		copy_local_position(unit_index, position);
 	return true;
 }
 
@@ -124,15 +150,16 @@ static bool player_unit_position(long player_index, real *position, long *unit_o
 bool __stdcall collision_trace_line(long flags, point3f const *point, vector3f const *vector,
 	long ignore_object_index, long other_ignored_object_index, s_collision_test_result *result);
 
-/* A biped uses different rays for footsteps and standing. A projectile
-   can also strike the edge of a turret platform (projectile_path_has_collision). */
+/* A biped normally uses the footstep mask to probe the ground. It can also
+   use a level-only ray on a two-sided surface. A projectile can also strike
+   the edge of a turret platform (projectile_path_has_collision). */
 static const long FOOTSTEP_RAY = k_collision_pathfinding_mask;
 static const long STANDING_RAY = k_collision_level_flag | k_collision_entering_solid_flag;
 static const long SHOT_RAY = k_collision_shot_mask;
 
 struct s_ray_hit
 {
-	long type;		/* the kind of hit */
+	long type;		/* the kind of hit (e_collision_hit, collision_flags.h) */
 	real t;			/* how far along the ray, 0 to 1 */
 	real point[3];
 	long object_index;	/* what was hit, or NONE for the level */
@@ -183,13 +210,13 @@ static long sampled_units[SAMPLED_PLAYERS] = {NONE, NONE, NONE, NONE};
 static long units_had[SAMPLED_PLAYERS];
 
 /* prints what lies under a player's new unit: a ray from 0.5 above its position
-   to 20 below, with the flags of the two probes a biped has for the ground, for
-   its footsteps and for standing (bipeds.cpp) */
-static void ground_under(long player_index, long unit_index, const real *position)
+   to 20 below, with the two masks a biped can use to probe the ground
+   (bipeds.cpp) */
+static void report_ground_under(long player_index, long unit_index, const real *position)
 {
 	static const long flags[2] = {FOOTSTEP_RAY, STANDING_RAY};
 	printf("%splayer %ld has a new unit 0x%lx at (%.3f %.3f %.3f) at game time %ld:", who, player_index,
-		(unsigned long)unit_index, position[0], position[1], position[2], g_game_time_globals ? g_game_time_globals->game_time : -1L);
+		(unsigned long)unit_index, position[0], position[1], position[2], game_ticks());
 	for (int k = 0; k < 2; k++)
 	{
 		s_ray_hit hit;
@@ -213,7 +240,7 @@ static void sample_players(void)
 		memset(units_had, 0, sizeof(units_had));
 	s_player_sample *sample = &own_samples.samples[own_samples.count++];
 	memset(sample, 0, sizeof(*sample));
-	sample->game_time = g_game_time_globals ? g_game_time_globals->game_time : NONE;
+	sample->game_time = game_ticks();
 	sample->clock = port_link_test_shared_milliseconds();
 	if (samples_by_clock)
 	{
@@ -232,7 +259,7 @@ static void sample_players(void)
 			if (parent != NONE)
 				sample->seat_mask |= 1 << i;
 			if (unit_index != sampled_units[i])
-				ground_under(i, unit_index, sample->position[i]);
+				report_ground_under(i, unit_index, sample->position[i]);
 			units_had[i] += unit_index != sampled_units[i] || units_had[i] == 0;
 		}
 		/* the player died, and has no unit until it comes back */
@@ -241,7 +268,7 @@ static void sample_players(void)
 		{
 			const real *was = own_samples.samples[own_samples.count - 2].position[i];
 			printf("%splayer %ld has lost its unit 0x%lx at game time %ld: it was last at (%.3f %.3f %.3f)\n", who, i,
-				(unsigned long)sampled_units[i], g_game_time_globals ? g_game_time_globals->game_time : -1L, was[0], was[1], was[2]);
+				(unsigned long)sampled_units[i], game_ticks(), was[0], was[1], was[2]);
 		}
 		sampled_units[i] = unit_index;
 	}
@@ -250,7 +277,7 @@ static void sample_players(void)
 			sample->game_time);
 }
 
-/* the distance between two places */
+/* Distance between two positions or two velocities in three dimensions. */
 static real separation(const real *a, const real *b)
 {
 	real dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
@@ -258,7 +285,7 @@ static real separation(const real *a, const real *b)
 }
 
 /* how far a unit's position is above the ground, by the footstep probe's ray
-   (ground_under); false when the ray hits nothing */
+   (report_ground_under); false when the ray hits nothing */
 static bool height_above_ground(long unit_index, const real *position, real *height)
 {
 	s_ray_hit hit;
@@ -356,14 +383,14 @@ static real walked(const s_host_samples *samples, long player_index, bool on_gro
 }
 
 /* Returns the total drop in z over consecutive samples whose positions
-   are at most 0.5 apart in three dimensions. Stores an estimate of the
-   number of units in *units. Count the first unit and another after
-   each gap or step longer than 0.5. */
-static real fallen(const s_host_samples *samples, long player_index, long *units)
+   are at most 0.5 apart in three dimensions. A gap or longer step starts
+   another run of samples. The run count estimates how many units the
+   player had, but a delayed update can also start a run. */
+static real fallen(const s_host_samples *samples, long player_index, long *sample_runs)
 {
 	const real *last = NULL;
 	real result = 0.0f;
-	*units = 0;
+	*sample_runs = 0;
 	for (long i = 0; i < samples->count; i++)
 	{
 		const s_player_sample *sample = &samples->samples[i];
@@ -374,7 +401,7 @@ static real fallen(const s_host_samples *samples, long player_index, long *units
 		}
 		const real *here = sample->position[player_index];
 		if (!last || separation(here, last) > MAXIMUM_STEP)
-			++*units;
+			++*sample_runs;
 		else if (here[2] < last[2])
 			result += last[2] - here[2];
 		last = here;
@@ -451,21 +478,23 @@ static void compare_with_host(long player_index, long *common, long *near, real 
 
 /* Prints one line about the game world and the players' positions.
    It gives the time, object count, mode (4 for a client, 5 for the host),
-   world state and connection step. Step 4 means the simulation runs
-   (simulation_is_running 0x68250).
+   world state and connection step. Step 4 means the connection is running.
+   The simulation also needs initialization, a running game, an active level
+   section and no halt (simulation_is_running 0x68250).
    It also gives the next tick to produce or consume, the number of queued
    blocks, the last tick added and the next tick to take from the queue.
-   The last of these appears under "taken". Each other machine has a view. */
+   The last of these appears under "taken". The host's views are of its
+   clients. A client's view is of the host. */
 static void world_status(const char *label)
 {
 	c_simulation_world_state *world = (c_simulation_world_state *)g_simulation_shared_game;
 	if (!world)
 		return;
 	printf("%s%s: game time %ld (ticks of %.4f s), objects %ld, mode %d, world state %ld step %ld, next block %ld, queued %ld, last queued %ld, taken %ld, views %ld",
-		who, label, g_game_time_globals ? g_game_time_globals->game_time : -1L, g_game_time_globals ? g_game_time_globals->seconds_per_tick : 0.0f,
+		who, label, game_ticks(), g_game_time_globals ? g_game_time_globals->seconds_per_tick : 0.0f,
 		g_object_headers ? g_object_headers->actual_count : -1L,
 		g_current_game ? (int)g_current_game->simulation_mode : -1,
-		world->state, world->connection_state, world->expected_tick_sequence, world->block_count, world->last_queued_update,
+		world->role, world->connection_state, world->expected_tick_sequence, world->block_count, world->last_queued_update,
 		world->first_queued_update, world->view_count);
 	for (long i = 0; i < world->view_count && i < k_machine_mask_bits - 1; i++)
 	{
@@ -492,22 +521,26 @@ struct s_pad_state
 	short left_x, left_y, right_x, right_y;
 };
 
-/* the places in analog */
-enum { PAD_A, PAD_B, PAD_X, PAD_Y, PAD_BLACK, PAD_WHITE, PAD_LEFT_TRIGGER, PAD_RIGHT_TRIGGER };
-/* a bit of buttons: the left stick pressed down */
-enum { PAD_LEFT_THUMB = 0x40 };
+/* bits of buttons: the sticks pressed as buttons */
+enum { LEFT_STICK_IN = 0x40, RIGHT_STICK_IN = 0x80 };
+
+enum { WALK_START_MS = 1000, WALK_DIRECTION_MS = 2000 };
+
+/* Set the left stick for the current two-second stretch of the walk. */
+static void set_walk_direction(unsigned int milliseconds, const short directions[4][2], s_pad_state *pad)
+{
+	unsigned int phase = (milliseconds - WALK_START_MS) / WALK_DIRECTION_MS % 4;
+	pad->left_x = directions[phase][0];
+	pad->left_y = directions[phase][1];
+}
 
 /* the host's stick, milliseconds into the walk: still for the first second, then
    forward, right, back and left, two seconds each, over and over */
 static void host_stick(unsigned int milliseconds, s_pad_state *pad)
 {
 	static const short directions[4][2] = {{0, 32767}, {32767, 0}, {0, -32767}, {-32767, 0}};
-	if (milliseconds >= 1000)
-	{
-		long phase = (long)((milliseconds - 1000) / 2000) % 4;
-		pad->left_x = directions[phase][0];
-		pad->left_y = directions[phase][1];
-	}
+	if (milliseconds >= WALK_START_MS)
+		set_walk_direction(milliseconds, directions, pad);
 }
 
 /* a client's stick: still for the first second, then right, forward, left and
@@ -517,57 +550,53 @@ static void host_stick(unsigned int milliseconds, s_pad_state *pad)
 static void client_stick(unsigned int milliseconds, s_pad_state *pad)
 {
 	static const short directions[4][2] = {{32767, 0}, {0, 32767}, {-32767, 0}, {0, -32767}};
-	if (milliseconds >= 1000 && (milliseconds - 1000) % 2000 < 1000)
-	{
-		long phase = (long)((milliseconds - 1000) / 2000) % 4;
-		pad->left_x = directions[phase][0];
-		pad->left_y = directions[phase][1];
-	}
+	if (milliseconds >= WALK_START_MS && (milliseconds - WALK_START_MS) % WALK_DIRECTION_MS < WALK_DIRECTION_MS / 2)
+		set_walk_direction(milliseconds, directions, pad);
 }
 
 /* Sets the gamepad for the plain actions (PORT_TEST_ACTIONS 1) after the
    ten-second walk. The actions use the game's default button layout and
-   repeat every sixteen seconds. milliseconds counts from the cycle's start.
+   repeat every sixteen seconds. milliseconds counts from the end of the
+   walk, with 15500 added on a client. It continues through later cycles.
    The short step forward and back wakes a player who hangs at the top of
    a jump (docs/system_link_game.md, "What can stop a game or a player").
    The physics library can put the player's body to sleep there, and only
    moving the stick wakes it, as a thumb would.
-   When the body wakes after its first rest, the code that handles the wake
-   event (the island listener) changes the rules for putting it to sleep.
-   It replaces the game's deactivator with the library's ordinary motion
-   deactivator. The latter lacks the game's rule that keeps an airborne
-   biped awake. */
+   When the body first goes to sleep, the island listener replaces the game's
+   deactivator with a shared one. When the body wakes, the listener replaces
+   the shared one with the library's ordinary motion deactivator. The latter
+   lacks the game's rule that keeps an airborne biped awake. */
 static void pad_actions(unsigned int milliseconds, s_pad_state *pad)
 {
 	unsigned int c = milliseconds % 16000;
 	if (c < 300)
-		pad->analog[PAD_A] = 255;	/* a jump */
+		pad->analog[_gamepad_button_a] = 255;	/* a jump */
 	if (c >= 1500 && c < 1650)
 		pad->left_y = 32767;		/* the step there */
 	if (c >= 1650 && c < 1800)
 		pad->left_y = -32767;		/* and back */
 	if (c >= 1000 && c < 3000)
-		pad->analog[PAD_RIGHT_TRIGGER] = 255;	/* a burst of fire */
+		pad->analog[_gamepad_button_right_trigger] = 255;	/* a burst of fire */
 	if (c >= 3000 && c < 6000)
 		pad->right_y = -32767;		/* the look goes down */
 	if (c >= 4500 && c < 4800)
-		pad->analog[PAD_LEFT_TRIGGER] = 255;	/* a grenade at the player's own feet */
+		pad->analog[_gamepad_button_left_trigger] = 255;	/* a grenade at the player's own feet */
 	if (c >= 6000 && c < 7500)
 		pad->right_y = 32767;		/* the look goes up again */
 	if (c >= 8000 && c < 8300)
-		pad->analog[PAD_B] = 255;	/* a blow */
+		pad->analog[_gamepad_button_b] = 255;	/* a blow */
 	if (c >= 9000 && c < 9300)
-		pad->analog[PAD_X] = 255;	/* a reload */
+		pad->analog[_gamepad_button_x] = 255;	/* a reload */
 	if (c >= 10000 && c < 10300)
-		pad->analog[PAD_Y] = 255;	/* the other weapon */
+		pad->analog[_gamepad_button_y] = 255;	/* the other weapon */
 	if (c >= 11000 && c < 13000)
-		pad->analog[PAD_RIGHT_TRIGGER] = 255;	/* a burst from it */
+		pad->analog[_gamepad_button_right_trigger] = 255;	/* a burst from it */
 	if (c >= 13000 && c < 13500)
-		pad->buttons |= PAD_LEFT_THUMB;	/* a crouch */
+		pad->buttons |= LEFT_STICK_IN;	/* a crouch */
 	if (c >= 14000 && c < 14300)
-		pad->analog[PAD_WHITE] = 255;
+		pad->analog[_gamepad_button_white] = 255;	/* the radio */
 	if (c >= 15000 && c < 15300)
-		pad->analog[PAD_BLACK] = 255;
+		pad->analog[_gamepad_button_black] = 255;	/* the other kind of grenade */
 }
 
 #endif

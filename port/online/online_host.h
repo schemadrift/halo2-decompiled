@@ -1,11 +1,13 @@
 /* port: the boundary between the two sides of the port's networking and
    voice. The game's side (online_native.h) is built as a game file is and
-   answers the calls that the game makes of its console. The host's side
-   carries them out: the settings in online_host.c, the sockets in
-   online_host_posix.c or online_host_windows.c, the headset in
-   voice_headset.c. Every call here means the same on every host. Without
-   PORT_ONLINE_NATIVE the port stays offline and online_offline.cpp answers
-   every call.
+   answers the calls that the game makes of its console. On the host's
+   side, online_host.c reads the settings. Linux, the Mac and Android
+   share online_host_posix.c for sockets. Android adds online_host_android.c
+   and Windows uses online_host_windows.c. The headset is in voice_headset.c.
+   On the Mac, port/macos/host/voice_off.c supplies the voice calls
+   with no headset or voice playback. Without PORT_ONLINE_NATIVE,
+   online_offline.cpp answers the network and voice calls and
+   online_service_offline.cpp answers the online service calls.
 
    Start with "failures and sockets" for a network call. For the address
    and ports a copy uses, start with "the settings, and this machine",
@@ -99,17 +101,18 @@ struct port_net_address
 #define PORT_NET_FRAME_QOS_PROBE 3 /* a quality-of-service probe (online_probes.cpp) */
 #define PORT_NET_FRAME_QOS_REPLY 4 /* and the answer to one */
 #define PORT_NET_FRAME_HELLO 5     /* "a copy is here" (online_probes.cpp), nothing for the game */
+#define PORT_NET_FRAME_CLOSE 6     /* the sender closed the channel to this peer */
 
 struct port_net_frame
 {
 	unsigned char magic[4];        /* PORT_NET_MAGIC */
 	unsigned char kind;            /* PORT_NET_FRAME_* */
 	unsigned char again;           /* 1: sent more than once, each time with this number */
-	unsigned char unused[2];
+	unsigned char sequence[2];     /* send order of those that carry a key, low byte first, 1 to 65535 then 1 again. Zero in the others and from older copies */
 	unsigned char number[4];       /* zeros in one that is sent once */
 	unsigned char for_whom[4];
 	unsigned char sender[0x24];    /* the sender's title address, as the game stores it; its other addresses in a secure one only */
-	unsigned char kid[8];          /* the key ID of a secure datagram, probe or reply */
+	unsigned char kid[8];          /* the key ID of a secure datagram, probe, reply or close */
 };
 
 /* the first bytes of a datagram of the port's. The last one is the
@@ -126,10 +129,12 @@ struct port_net_frame
    lies below the ports that a host hands out by itself. A second copy on one
    PC takes the next base, PORT_NET_PORT_BASE_STEP higher, and so on up to
    PORT_NET_PORT_BASES of them */
+#define PORT_NET_PORT_FIRST 1000
+#define PORT_NET_PORT_LAST 1006
 #define PORT_NET_PORT_BASE_DEFAULT 30000
 #define PORT_NET_PORT_BASE_STEP 100
 #define PORT_NET_PORT_BASES 4
-#define PORT_NET_PORT_BASE_MOST (65535 - 1006)   /* the highest whose ports are all ports */
+#define PORT_NET_PORT_BASE_MOST (65535 - PORT_NET_PORT_LAST)   /* the game's last port plus this is 65535 */
 
 #ifdef __cplusplus
 extern "C" {
@@ -179,6 +184,8 @@ int PORT_NET_CALL port_net_send_frame(int s, const struct port_net_frame *frame,
 	int length, const struct port_net_address *to);
 int PORT_NET_CALL port_net_receive_frame(int s, struct port_net_frame *frame, void *buffer,
 	int length, struct port_net_address *from);
+/* Each of these four returns 0, or -1 on failure. option is one of
+   PORT_NET_OPTION_*. port_net_get_option puts its value in *value. */
 int PORT_NET_CALL port_net_set_option(int s, int option, int value);
 int PORT_NET_CALL port_net_get_option(int s, int option, int *value);
 int PORT_NET_CALL port_net_shutdown(int s);              /* both directions */
@@ -199,55 +206,71 @@ unsigned int PORT_NET_CALL port_net_milliseconds(void);
 
 /* ---- the settings, and this machine ---- */
 
-/* The port's network settings, from the environment:
+/* port_net_title gives the address (4 bytes, network order) and the port base
+   that this copy uses. It returns 0 with an address and -1 without one (the
+   base is filled either way). port_net_reload has the settings read again at
+   the next call. port_net_keep tells the port whether to hold on to its
+   address: 1 while the game has a session, 0 when it has none.
+
+   The port's network settings, from the environment:
    - PORT_ONLINE_ADDRESS: the host's IPv4 address to use, in dotted form,
      or "off" for none. Without it, the address of an interface that is up
      and is not the loopback one, preferring those that can broadcast, then
      the one the system sends to far hosts from (port_net_interface_worth,
-     online_host_system.h); with no such interface there is no address. On Android,
-     where the app has no network play, it is "off" when it is not set.
+     online_host_system.h). With no such interface there is no address.
+     Android ignores PORT_ONLINE_ADDRESS and PORT_ONLINE_BROADCAST.
+     Only with the app's System Link switch on (PORT_ONLINE_WIFI=1)
+     does it choose an address on Wi-Fi or the phone's own hotspot.
    - PORT_ONLINE_PORT_BASE sets the port base (0 to PORT_NET_PORT_BASE_MOST).
      With a valid setting the copy uses that base without reserving it.
      With no setting or an invalid one, it chooses the first of the bases
      above whose ports are free. It holds port 1003 plus that base across
      starts of the transport to reserve the set.
 
-   port_net_title gives the address (4 bytes, network order) and the base:
-   0 with an address, -1 without one (the base is filled either way).
-   port_net_reload has the settings read again at the next call.
+   When the address changes:
 
    Without PORT_ONLINE_ADDRESS the port checks its choice of address once
    a second. The machine's title address, which other machines know this one
    by, has the host's inside, so that changes only for a reason:
    - With port_net_keep off, the port keeps the address while an interface
-     holds it unless it finds a better one or a new address to tell the
-     other machines about. If no interface holds it, the port waits
-     PORT_NET_ADDRESS_WAIT seconds from the first check that misses it
-     before giving it up.
+     holds it, unless another one comes first in the list now or there is
+     a new address to tell the other machines about. If no interface holds
+     it, the port waits PORT_NET_ADDRESS_WAIT seconds from the first check
+     that misses it before giving it up.
    - While port_net_keep is on, the port keeps its address as long as
      any card is up. This holds even if a better address appears or the
      original card goes down. Other machines can find this one by the
      source of its datagrams. With no card up, the port waits
-     PORT_NET_ADDRESS_WAIT_KEPT seconds. This lets the game's own time
-     limits decide whether a brief cable disconnection or a change of
-     wireless access point ends the game.
+     PORT_NET_ADDRESS_WAIT_KEPT seconds. The game itself gives up a silent
+     machine after 22, so a cable disconnection or a change of wireless
+     access point that is over before that does not end the game. The wait
+     ends just before the 22 seconds do: only a link that goes down makes the
+     game tell its player that the network is gone.
      The game keeps port_net_keep on while it has a session key
      registered, from the time it creates or joins a System Link lobby
      until it returns to the main menu.
    - One that is given up leaves none until the game has stopped its network
-     (XNetCleanup) or the next look, and then a new one is taken. */
+     (XNetCleanup), or until the next look after port_net_link has said so.
+     Then a new one is taken.
+
+   port_net_link is the game's poll of the link, once a frame: 0 with an
+   address, -1 without one, as port_net_title gives them. Its -1 also counts
+   as the game having seen the link down, and a new address may be taken after
+   it. So only the game's poll calls it (XNetGetEthernetLinkStatus). Every
+   other caller asks port_net_title. */
 #define PORT_NET_ADDRESS_WAIT 3
-#define PORT_NET_ADDRESS_WAIT_KEPT 10
+#define PORT_NET_ADDRESS_WAIT_KEPT 21
 void PORT_NET_CALL port_net_keep(int on);
 int PORT_NET_CALL port_net_title(unsigned char *address, unsigned int *base);
+int PORT_NET_CALL port_net_link(void);
 void PORT_NET_CALL port_net_reload(void);
 
 /* The machine's name and its other addresses, for its title address; both
    are made when the port takes its address.
    - name, PORT_NET_NAME bytes: what the game tells machines apart by, so
      no two copies that meet may have the same. It is made from the
-     hardware addresses of the PC's cards and the base, and so is the same
-     in the next run: host addresses are not enough, since every PC with
+     hardware addresses of the PC's cards and the base. It stays the same
+     across runs when these inputs stay the same. Host addresses are not enough, since every PC with
      the same virtual machine program has the same address on that
      program's own network. With PORT_ONLINE_ADDRESS it is that address and
      the base. If the host supplies no hardware addresses or their hashes
@@ -255,8 +278,8 @@ void PORT_NET_CALL port_net_reload(void);
      that fails, it uses the process ID and the millisecond clock.
    - others, PORT_NET_OTHERS addresses of 4 bytes: this machine's on its
      other cards, first those that can broadcast; zeros for none or with PORT_ONLINE_ADDRESS. When a
-     card with another address comes and port_net_keep is off, the address is
-     given up, as for a better one, and the new one is among them after it.
+     new address enters this list and port_net_keep is off, the port gives
+     up its address as it does for a better one.
    0, or -1 (and zeros) without an address. */
 #define PORT_NET_NAME 6
 #define PORT_NET_OTHERS 4
@@ -309,22 +332,24 @@ int PORT_NET_CALL port_online_account(int index, char *name);
 /* Where a broadcast goes. The game broadcasts its system link query and
    the answer to it to 255.255.255.255 on its port 1001 (system_link_search_update
    0xb2ea0 and network_message_answer_search 0x93fa0). Two more settings:
-   - PORT_ONLINE_BROADCAST: the host addresses a broadcast is sent to, in
-     dotted form, a list of up to PORT_NET_NAMED_MAX separated by commas:
-     for a network that drops broadcasts, the other PCs' own. Without it:
-     for a host address on the loopback network (127.x.y.z), that network's
-     broadcast address, 127.255.255.255, so a broadcast stays on this
-     machine; with PORT_ONLINE_ADDRESS, the broadcast address of the card
-     that holds it; else that of every card that is up and can broadcast,
-     each network once. 255.255.255.255 when there is none.
+   - PORT_ONLINE_BROADCAST (desktops only) lists up to PORT_NET_NAMED_MAX
+     addresses in dotted form, separated by commas. On a network that
+     drops broadcasts, list the other PCs' addresses. If the list has
+     any valid addresses, port_net_broadcast uses only those.
+     Otherwise a desktop broadcasts once per network on each card that
+     is up and can broadcast. PORT_ONLINE_ADDRESS selects just the card
+     with that address. If no card qualifies, desktops use 255.255.255.255.
+     A loopback address (127.x.y.z) keeps broadcasts on this machine.
+     They go to 127.255.255.255, or to 127.0.0.1 on the Mac, whose
+     loopback network has no broadcast address.
+     Android ignores PORT_ONLINE_BROADCAST and uses only the broadcast
+     addresses of local Wi-Fi and hotspot networks. It has no fallback.
    - PORT_ONLINE_LINK_BASES: the port bases of other copies of the port a
      broadcast reaches as well, a list of numbers separated by commas.
    At each address a broadcast is for this copy's own base, since a console
    hears its own broadcasts, and, from a base the port chose, for the default
-   one. If PORT_ONLINE_BROADCAST supplies at least one valid address,
-   the broadcast goes only to the valid addresses in the list. This PC
-   then hears its own broadcast only when one of them is its own.
-   With no valid address the usual broadcast rules apply.
+   one. port_everybody also lists recently heard copies,
+   using their source addresses and the port bases they advertise.
    port_net_broadcast gives each address (4 bytes, network order) with
    each base, this copy's own first, at most room of them; it returns how
    many it gave, or -1 when there is no host address (the link is down). */
@@ -360,7 +385,7 @@ void PORT_NET_CALL port_net_lag_counts(struct port_net_lag *counts);
 
 /* The online service trace, for a run of the whole game through its menus.
    With PORT_ONLINE_TRACE set to 1, one line on the standard error tells of
-   each online service call that the stand-ins record (online_offline.cpp's
+   each online service call that the stand-ins record (online_service_offline.cpp's
    PORT_CALLED), and of the native calls that show how far a run came: the
    service's start-up and clean-up (online_native.cpp), accounts and sign-in
    (online_accounts.cpp), the session keys and
@@ -372,9 +397,9 @@ void PORT_NET_CALL port_net_lag_counts(struct port_net_lag *counts);
    NAME is the console call; A is the return address in the game's code of
    the call itself, and B, C and D those of the calls that led to it, as
    far as the frame pointer chain goes (at most four); the run's image map
-   names the game functions. FRAME is the stand-in's own frame
+   names the game functions. The argument frame is the stand-in's own frame
    (__builtin_frame_address(0)): the game's files are built with frame
-   pointers, optimised or not (port/link.py), and each link is taken only
+   pointers, optimized or not (port/link.py), and each link is taken only
    when it lies above the one before and less than 64 KB from it. COUNT is
    this call's number for that function, and MS the time since either trace
    first ran. A function's first 16 calls each write a line, and after them every
@@ -390,18 +415,18 @@ void PORT_NET_CALL port_net_trace(const char *name, const void *frame, unsigned 
    port_judge_datagram drops (online_sockets.cpp), and every one
    that the game sends to a secure address that is no peer's:
 
-       port online: packet WHAT s=S KIND LENGTH bytes to|from A.B.C.D:PORT [HEAD] at MS ms
+       port online: packet WHAT s=S KIND LENGTH bytes to|from A.B.C.D:PORT [HEAD] at MS ms seq=N
 
    - WHAT (a PORT_NET_TRACE_* below) is send, recv, "drop (REASON)" or "not
      sent (no such peer)";
    - S is the host's socket number;
-   - KIND is the header's kind: plain, secure, qos-probe, qos-reply, hello, or
-     its number;
+   - KIND is plain, secure, qos-probe, qos-reply, hello or close.
+     Unknown kinds appear by number.
    - LENGTH is the count of the game's bytes after the header. A send that
      fails says so after it;
    - PORT is the host's port, or the game port when there is no such peer;
    - HEAD is the first 16 of the game's bytes in hex;
-   - MS is the time since either trace first ran.
+   - MS is the time since either trace first ran. N is the sequence number.
    Without the setting nothing is written. */
 #define PORT_NET_TRACE_SEND 0
 #define PORT_NET_TRACE_RECEIVE 1
@@ -414,7 +439,7 @@ void PORT_NET_CALL port_net_trace(const char *name, const void *frame, unsigned 
 #define PORT_NET_TRACE_NO_PEER 8          /* sent to a secure address that is no peer's */
 #define PORT_NET_TRACE_DROP_OTHER 9       /* for another machine, by its mark */
 #define PORT_NET_TRACE_DROP_AGAIN 10      /* the same datagram came before, another way */
-void PORT_NET_CALL port_net_trace_packet(int what, int s, const struct port_net_frame *frame,
+void PORT_NET_CALL port_net_trace_packet(int event, int s, const struct port_net_frame *frame,
 	const void *buffer, int length, const struct port_net_address *peer, int result);
 
 /* ---- the headset (voice) ----
@@ -439,11 +464,11 @@ void PORT_NET_CALL port_net_trace_packet(int what, int s, const struct port_net_
    changed or out of order. The sound headset (voice_sound.c) has a
    microphone and an earpiece, each the host's own sound or a sound
    file, and packs the sound with the port's own speech codec
-   (voice_codec.c). It sends frames only while somebody speaks. Every copy
+   (voice_codec.c). It sends speech with a little sound before and after it. Every copy
    in a game needs the same kind. Settings, read with the network's:
    - PORT_ONLINE_HEADSET: the controller ports with a headset, a list of
      numbers 0 to 3 separated by commas. Without it and the next two no port
-     has one, and the game stays as silent as it is offline.
+     has one. The speakers can still play other players' voices.
    - PORT_ONLINE_HEADSET_MICROPHONE and PORT_ONLINE_HEADSET_EARPIECE:
      either one makes the headset the sound one. "host" is the host's
      own sound, its default microphone or output: the sound server on a
@@ -493,17 +518,21 @@ struct port_voice_heard
 
 /* 1 when the settings give the port a headset, 0 when not */
 int PORT_NET_CALL port_voice_headset(int port);
-/* a headset's push to talk: on (1) or off (0); each time it goes on the
-   scripted frames' numbers go on from where they stopped, but a file starts over */
+/* Presses a port's talk button (on is 1) or lets it go (0). At each new press
+   the scripted headset's frame numbers continue from where they stopped. A
+   microphone that is a file starts again from its beginning. The host's own
+   microphone ignores the button. */
 void PORT_NET_CALL port_voice_talk(int port, int on);
 /* the next frame of a port that talks, if one is due: 1 with the
    PORT_VOICE_HEADSET_SIZE bytes filled, 0 with none */
 int PORT_NET_CALL port_voice_capture(int port, unsigned char *frame);
-/* the voice mask of a port's player (the game's SetVoiceMask): what the
-   pitch is multiplied by, and how much of the voice is breath; less than
-   0 is off. The sound headset's microphone speaks through it, voice mail
-   too; the scripted headset's numbers stay as they are */
-void PORT_NET_CALL port_voice_mask(int port, float pitch, float whisper);
+/* Sets the voice mask of a port's player (the game's SetVoiceMask).
+   resonances moves the resonances of the voice, less than 0 leaves them.
+   source is what port_voice_source (voice_codec.h) makes of the pitch and
+   the whisper, -1 changes neither. The sound headset's microphone speaks
+   through the mask, also for voice mail. The scripted headset's numbers
+   stay as they are. */
+void PORT_NET_CALL port_voice_mask(int port, float resonances, float source);
 /* how many frames port_voice_capture has handed over for the port */
 unsigned int PORT_NET_CALL port_voice_captured(int port);
 /* a remote talker's frame (PORT_VOICE_HEADSET_SIZE bytes), to be played,
@@ -527,13 +556,17 @@ int PORT_NET_CALL port_voice_heard_from(unsigned int talker, struct port_voice_h
    reach), and "first" is that frame's number */
 void PORT_NET_CALL port_voice_heard_anew(unsigned int talker);
 
-/* whether a talker plays on a port's headset, by the game's last word: it
-   turns a talker on there with playback priority 0 and off with -1
-   (voice_talker_set_headset_listeners 0x583c0), before every frame it hands
-   over. In a map a talker near by is for the speakers and off the headset, and
-   so is one that is heard by another player of this PC alone, or that the
-   headset's player has muted. The earpiece plays nothing of a talker that is
-   off its port. A talker begins on, and _anew says that it does */
+/* port_voice_headset_enable turns a talker on or off on one port's headset.
+   port_voice_headset_on returns 1 while the talker is on there, 0 when not.
+   port_voice_headset_anew turns the talker on again on every headset, which is
+   how a newly registered talker begins.
+   The game turns a talker on with playback priority 0 and off with -1
+   (voice_talker_set_headset_listeners 0x583c0). It updates routes in the
+   lobby and before it hands over each incoming frame in a map. Nearby speech
+   normally goes to the speakers. The player's output setting can change that.
+   The headset stays off for a talker that only another local player hears
+   or that the headset's player has muted. The earpiece queues no new frames
+   from a talker that is off its port. Frames already queued can still play. */
 void PORT_NET_CALL port_voice_headset_enable(unsigned int talker, int port, int on);
 int PORT_NET_CALL port_voice_headset_on(unsigned int talker, int port);
 void PORT_NET_CALL port_voice_headset_anew(unsigned int talker);

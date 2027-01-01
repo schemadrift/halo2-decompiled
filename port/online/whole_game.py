@@ -9,6 +9,7 @@ Use start_copy to launch each copy. At the time limit, end_of stops
 a host copy. Under Wine, wait_windows leaves the Windows copy to stop itself.
 
 Test scripts should call test_settings.own first (port/test_settings.py)."""
+import collections
 import os
 import random
 import shutil
@@ -20,6 +21,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
 sys.path.insert(0, HERE)
 sys.path.append(os.path.join(ROOT, "port"))
+import private_network  # noqa: E402
 from build_test import NATIVE_FLAG, RUNTIME_CC, load_probe  # noqa: E402
 
 HOST_SOURCE = "system_link_test_host.c"
@@ -110,7 +112,8 @@ def compile_host_side(name, command, obj, step):
 
 
 def without_start_up(rsp, is_start_up):
-    """Return (remaining objects, index of the removed start-up object).
+    """Read the linker's object list from response file rsp.
+    Return (remaining objects, index of the removed start-up object).
     Return None unless the response file contains exactly one start-up object."""
     with open(os.path.join(ROOT, rsp)) as f:
         objects = [line for line in f.read().split("\n") if line.strip()]
@@ -130,9 +133,10 @@ def write_objects(folder, objects):
 
 def rename_as_the_link(out, obj, renamed, step):
     """Write a copy of the test object with its symbols renamed as in the game.
-    Return True if objcopy succeeds. Read the replacement for '@' from one
-    of link.py's rename maps. It is a character no name uses, so GNU ld
-    keeps Microsoft's names whole."""
+    Return True if objcopy succeeds. Microsoft's names contain '@', which the
+    linker reads as a version mark. link.py puts a character that no name uses
+    in its place, so GNU ld keeps the names whole. Read that character from
+    one of link.py's rename maps."""
     maps = sorted(n for n in os.listdir(os.path.join(out, "link-objects")) if n.endswith(".map"))
     with open(os.path.join(out, "link-objects", maps[0])) as f:
         old, new = f.readline().split()
@@ -169,6 +173,7 @@ def build_program(tag, jobs, reuse, source, work, step, link_args=()):
             compile_host_side("compile %s (host)" % HOST_SOURCE, RUNTIME_CC + [NATIVE_FLAG], host_obj, step)):
         return None
     with open(os.path.join(out, "run-link.log")) as f:
+        # The first line is the command that assembles the stand-ins. The second is the link command.
         f.readline()
         words = f.readline().split()
     rsp_word = next((w for w in words if w.startswith("@")), None)
@@ -178,9 +183,11 @@ def build_program(tag, jobs, reuse, source, work, step, link_args=()):
     kept = without_start_up(rsp_word[1:], lambda o: START_OBJECT in os.path.basename(o))
     if kept is None:
         return None
-    rsp, exe, i = write_objects(work, kept[0]), os.path.join(work, base), words.index("-o")
-    p = step("link " + base, words[:i] + ["-o", exe, renamed, host_obj] +
-             [("@" + rsp) if w == rsp_word else w for w in words[i + 2:]])
+    rsp = write_objects(work, kept[0])
+    exe = os.path.join(work, base)
+    output_at = words.index("-o")
+    p = step("link " + base, words[:output_at] + ["-o", exe, renamed, host_obj] +
+             [("@" + rsp) if w == rsp_word else w for w in words[output_at + 2:]])
     missing = sorted(set(line.split("undefined reference to ")[1].strip("`'")
                          for line in p.stderr.splitlines() if "undefined reference to " in line))
     if p.returncode or not os.path.exists(exe) or missing:
@@ -273,6 +280,25 @@ def build_windows_program(tag, jobs, reuse, source, work, step, library="msvcrt"
     return exe if windows_link_is_whole(p, exe, os.path.join(out, "windows", "link-%s.log" % library)) else None
 
 
+def build_for_systems(args, source, work, step):
+    """Build the test's programs for the systems that --windows and --mixed name, and return {True: the Windows program,
+    False: the Linux one} with those that were asked for, or None when one is not built. The build replaces work and its
+    contents even with --reuse. With --mixed each program has a folder of its own there."""
+    programs = {}
+    if args.mixed and os.path.exists(work):
+        shutil.rmtree(work)
+    if args.windows or args.mixed:
+        # first: with --mixed its link.py build is the Linux one's too
+        programs[True] = build_windows_program(
+            args.tag, args.jobs, args.reuse, source, os.path.join(work, "windows-build") if args.mixed else work, step,
+            args.windows_library, args.link_arg)
+    if not args.windows and None not in programs.values():
+        programs[False] = build_program(
+            args.tag, args.jobs, args.reuse or bool(args.mixed), source,
+            os.path.join(work, "posix-build") if args.mixed else work, step, args.link_arg)
+    return None if None in programs.values() else programs
+
+
 def build_quietly(args, work, test, source, windows=False):
     """Build the test and return its path, or report the failure and return None.
 
@@ -290,7 +316,7 @@ def build_quietly(args, work, test, source, windows=False):
 
 def free_base(taken):
     """Choose a base outside taken with UDP ports base + 1000 through
-    base + 1006 free, including base + 1002 for QoS."""
+    base + 1006 free, including base + 1002 for quality-of-service probes."""
     def is_free(port):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             try:
@@ -306,11 +332,15 @@ def free_base(taken):
     sys.exit("no free port base found")
 
 
+OWN_SETTINGS = ("PORT_ONLINE", "PORT_TEST", "HALO2_PORT_")     # setting prefixes these online tests handle
+
+
 def copy_environment(folder, *kept):
-    """Give the copy its own drives under folder/root and disable host gamepads.
-    Preserve the named settings when filtering the environment."""
+    """Return the environment for a copy of the game: this script's own, with the
+    copy's drives under folder/root and the host's gamepads off. Leave out the
+    display and settings whose names start with a prefix in OWN_SETTINGS, except the names in kept."""
     env = {k: v for k, v in os.environ.items()
-           if k in kept or not k.startswith(("PORT_ONLINE", "PORT_TEST", "HALO2_PORT_")) and
+           if k in kept or not k.startswith(OWN_SETTINGS) and
            k not in ("DISPLAY", "WAYLAND_DISPLAY")}
     env.update(LC_ALL="C", HALO2_PORT_ROOT=os.path.join(folder, "root"), HALO2_PORT_GAMEPADS="0")
     return env
@@ -325,15 +355,56 @@ def start_copy(command, folder, env, before=None):
                                 stdin=subprocess.DEVNULL, preexec_fn=before)
 
 
+# the word MAP_ID of system_link_game_test.cpp and full_house_test.cpp (their usage lines), when the run gives the map by its
+# name. With "tables" in the name's place it stands for the first multiplayer map of the game's level tables
+MAP_ID = "0"
+
+
+def copy_name(number):
+    """What the test programs and their scripts call a session's copy by its place: host, client, client2 and so on."""
+    return "client%d" % number if number > 1 else "client" if number else "host"
+
+
+def start_in_network(args, program, work, number, members, holder, *kept, **settings):
+    """Starts a session's copy NUMBER of MEMBERS, a system_link_game_test that plays one game of --map-seconds, in its PC's
+    network (HOLDER, private_network.start). Returns its folder, WORK and its name, and its process. The copies find each
+    other in work/exchange. KEPT: names of this script's settings that the copy gets too; SETTINGS: more for the copy."""
+    name, exchange = copy_name(number), os.path.join(work, "exchange")
+    folder = os.path.join(work, name)
+    os.makedirs(folder)
+    env = copy_environment(folder, "HALO2_PORT_XBE", *kept)
+    # (the time limit 0 is none: the kind's own would end an hour's game after 8 minutes)
+    env.update(settings, HALO2_PORT_DRIVE_D=os.path.abspath(args.drive_d), PORT_ONLINE_TRACE="1",
+               PORT_TEST_MAP_SECONDS=str(args.map_seconds), PORT_TEST_MEMBERS=str(members), PORT_TEST_CLIENT=str(number),
+               PORT_TEST_SECOND_GAME="0", PORT_TEST_TIME_LIMIT="0")
+    words = ["client", exchange] if number else ["host", exchange, MAP_ID, args.map]
+    return folder, start_copy(private_network.enter(holder) + [program] + words, folder, env)
+
+
 def output_of(folder):
     """What a copy wrote."""
     with open(os.path.join(folder, "output.txt"), errors="replace") as f:
         return f.read().replace("\r", "")
 
 
+# What a copy's output says of its end. checks: its line with the number of checks that passed, or None when it came to no
+# end. failed: the lines of the checks that failed. starts, stops: how often its transport started and stopped, by the lines
+# of PORT_ONLINE_TRACE.
+Ending = collections.namedtuple("Ending", "checks failed starts stops")
+
+
+def ending_of(text):
+    """What a copy's output says of its end, as an Ending."""
+    lines = text.splitlines()
+    checks = [line for line in lines if line.endswith("checks pass")]
+    return Ending(checks[-1] if checks else None, [line for line in lines if line.startswith("FAIL")],
+                  *(text.count("port online: call %s " % call) for call in ("XOnlineStartup", "XOnlineCleanup")))
+
+
 def end_of(process, seconds):
-    """Waits for a copy and stops one that is still running after SECONDS: its
-    exit status, or a text when it was stopped."""
+    """Waits for a copy and stops one that is still running after the timeout.
+    The timeout is SECONDS or one second, whichever is longer.
+    Returns its exit status, or a text when it was stopped."""
     try:
         return process.wait(timeout=max(1, seconds))
     except subprocess.TimeoutExpired:
@@ -352,22 +423,32 @@ def windows_path(path):
     return "Z:" + os.path.abspath(path)
 
 
+def settings_for_windows(env, seconds):
+    """Turn a copy's settings into those of a Windows program under Wine: files are named as Windows names them,
+    the program ends itself after so many seconds, and Wine adds no messages of its own."""
+    for key, value in env.items():
+        if key.startswith(OWN_SETTINGS) and value.startswith("/"):
+            env[key] = windows_path(value)
+    env.update(WINEDEBUG="-all", HALO2_PORT_WINDOWS_SECONDS=str(int(seconds)))
+
+
 def wine_command():
     """Return (Wine command, optional child setup function, None), or
-    (None, None, reason). The setup function disables address randomisation.
+    (None, None, reason). The setup function disables address randomization.
     wine_ready requires an existing prefix that needs no update."""
     probe = load_probe(ROOT)
     wine, why_not = probe.wine_ready() if probe and hasattr(probe, "wine_ready") else (None, "no port/probe.py")
     if not wine:
         return None, None, why_not
     rt = probe.load_runtime_test() if hasattr(probe, "load_runtime_test") else None
-    return wine, getattr(rt, "no_randomisation", None), None
+    return wine, getattr(rt, "no_randomization", None), None
 
 
 def wait_windows(proc, seconds):
     """Waits for a Windows copy run under Wine, which ends itself by the
     start-up's time limit. Never stops it. Returns its exit status, or a text
-    when it is still running after SECONDS."""
+    when it is still running after the timeout. The timeout is SECONDS
+    or one second, whichever is longer."""
     try:
         return proc.wait(timeout=max(1, seconds))
     except subprocess.TimeoutExpired:
@@ -388,10 +469,10 @@ def describe_windows_status(code):
 def multiplayer_maps(folder):
     """Return map names without extensions, in filename order. Keep names
     beginning with a letter and exclude the menu and both shared maps."""
-    own = ("mainmenu", "shared", "single_player_shared")
+    excluded_maps = ("mainmenu", "shared", "single_player_shared")
     names = (os.path.splitext(name) for name in sorted(os.listdir(folder)))
     return [stem for stem, extension in names
-            if extension.lower() == ".map" and stem.lower() not in own and stem[:1].isalpha()]
+            if extension.lower() == ".map" and stem.lower() not in excluded_maps and stem[:1].isalpha()]
 
 
 def first_multiplayer_map(folder):

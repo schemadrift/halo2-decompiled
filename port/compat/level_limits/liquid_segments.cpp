@@ -2,8 +2,8 @@
 // A liquid such as a weapon beam has arcs that waver. The level says how often to halve the four starting segments.
 // There is room for 256 segments. At that limit the game advances eight levels of noise.
 
-#include "../../../src/liquid_draw.cpp"
-#include "../../../src/random_real_between.cpp"
+#include "../../../src/effects/liquid_draw.cpp"
+#include "../../../src/base/math/random_real_between.cpp"
 #include "../network_limits/limits.h"
 
 enum { POINTS = k_liquid_maximum_arc_points, LEVELS = k_liquid_noise_level_count, ALL_NOISE_LEVELS = 0xffff };
@@ -15,7 +15,7 @@ real __fastcall tag_function_evaluate(s_tag_data const *, real, real) { return 1
 static s_liquid_arc arc;
 static s_liquid_arc_noise noise;
 
-/* Returns the number of points in the arc, or NONE if either end misses its expected position.
+/* Returns the number of points in the arc, or NONE if either end fails the check of its x coordinate.
    Each subdivision halves the segments. Reduced detail skips up to two subdivisions. */
 static long points_of(short exponent, bool reduced)
 {
@@ -35,8 +35,8 @@ static long points_of(short exponent, bool reduced)
 static long noises_of(short exponent)
 {
 	enum { EXTRA_VALUES = 32, EXTRA_RATES = 16 };
-	struct { s_liquid_arc_noise noise; real behind[EXTRA_VALUES]; } record;
-	struct { s_liquid_arc arc; real behind[EXTRA_VALUES]; } definition;
+	struct { s_liquid_arc_noise noise; real guard[EXTRA_VALUES]; } record;
+	struct { s_liquid_arc arc; real extra_rates[EXTRA_VALUES]; } definition;
 	long count = 0;
 
 	memset(&record, 0, sizeof(record));
@@ -47,9 +47,9 @@ static long noises_of(short exponent)
 	for (long i = 0; i < LEVELS + EXTRA_RATES; i++)
 		rates[i] = 0.5f;
 	liquid_noise_advance(&record.noise, &definition.arc, 1.0f);
-	for (long i = 0; i < (long)NUMBEROF(record.behind); i++)
+	for (long i = 0; i < (long)NUMBEROF(record.guard); i++)
 	{
-		if (record.behind[i] != 0.0f)
+		if (record.guard[i] != 0.0f)
 			return NONE;
 	}
 	for (long i = 0; i < LEVELS; i++)

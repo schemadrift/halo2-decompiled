@@ -40,7 +40,7 @@ def check_lines(checks):
 
 # ---- the queue's notes (HALO2_PORT_RASTER_QUEUE=notes or check)
 
-# a line for each subject, each count behind its name
+# One line per subject, with each count following its name.
 NOTE_LINE = re.compile(r"raster notes, ([^:]+): (.*)")
 NOTE_COUNT = re.compile(r"([^,]+?) (\d+)(?:, |$)")
 # The queue's elapsed time is one of the counters under WAITS.
@@ -116,7 +116,7 @@ CENSUS_SHAPES = 12              # the shapes in the table, the costliest first
 
 def read_census(folder):
     """Read one dictionary per draw shape in the file's order, highest CPU time first.
-    Skip incomplete or malformed rows. Return None if the file is absent."""
+    Skip rows with the wrong number of fields or invalid numbers. Return None if the file is absent."""
     path = os.path.join(folder, CENSUS_FILE)
     if not os.path.exists(path):
         return None

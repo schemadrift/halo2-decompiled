@@ -5,8 +5,8 @@
    state before it changes the render state table. Some state changes also
    update the constants that the next draw takes from the pixel program.
 
-   The game also reads and writes the render and texture stage tables by
-   name. This file supplies the method words for simple render states and
+   The port exports the render and texture stage tables by name.
+   This file supplies the method words for simple render states and
    handles shaders, their constants, vertex streams, textures, palettes,
    indices, scissors, stipple patterns and depth clip planes.
 
@@ -23,15 +23,17 @@
    (on the console sprite_set_default_states clears D3DRS_ALPHATESTENABLE's entry
    itself; the port's build of it goes by the calls alone); 0x100 entries, room for
    every state the game names (the highest is 0x9f) */
-DWORD D3D__RenderState[PORT_RENDER_STATE_COUNT];
+DWORD D3D__RenderState[PORT_RENDER_STATE_COUNT] = {
+	[D3DRS_LINEWIDTH] = 0x3f800000u   /* one pixel until the game sets a width */
+};
 
 /* the texture state table: 32 dwords per stage, four stages
    (on the console sprite_set_default_states clears stage 0's D3DTSS_COLORSIGN
    itself) */
 DWORD D3D__TextureState[PORT_TEXTURE_STAGES][PORT_TEXTURE_STATE_COUNT];
 
-/* the dirty flags (on the console sprite_set_default_states sets bit 0 itself, as
-   it changes stage 0's texture state) */
+/* On the console sprite_set_default_states sets bit 0 when it changes stage 0.
+   The port uses the state calls instead. Only device_test.cpp reads and writes this exported word. */
 DWORD D3D__DirtyFlags;
 
 /* the simple render states' method words, indexed by the render state
@@ -39,6 +41,7 @@ DWORD D3D__DirtyFlags;
    D3DDevice_SetRenderState_Simple). The game shows that one entry; the
    others are the port's own: one word each (count 1 << 18), the method
    moving 4 bytes per state from that one, so that each names its state */
+#define PORT_SIMPLE_METHOD_MASK 0x3ffffu    /* the low 18 bits, below the count in D3DPUSH_ENCODE */
 #define PORT_SIMPLE_METHOD(state) (0x300u + 4u * (DWORD)(state) - 4u * D3DRS_ALPHATESTENABLE)
 #define PORT_SIMPLE_ENTRY(state) D3DPUSH_ENCODE(PORT_SIMPLE_METHOD(state), 1)
 #define PORT_SIMPLE_ROW(s) PORT_SIMPLE_ENTRY(s), PORT_SIMPLE_ENTRY(s + 1), PORT_SIMPLE_ENTRY(s + 2), \
@@ -57,7 +60,7 @@ DWORD const D3DSIMPLERENDERSTATEENCODE[PORT_RENDER_STATE_COUNT] = {
 
 int port_simple_state(DWORD method)
 {
-	DWORD const address = method & 0x3ffff;
+	DWORD const address = method & PORT_SIMPLE_METHOD_MASK;
 	return address >= PORT_SIMPLE_METHOD(0) && (address - PORT_SIMPLE_METHOD(0)) % 4 == 0 ?
 		(int)((address - PORT_SIMPLE_METHOD(0)) / 4) : -1;
 }
@@ -91,8 +94,8 @@ static void port_render_state_set(DWORD state, DWORD value)
 
 /* D3DDevice_SetRenderState(state, value): 15 game files; render_device_initialize
    sets the start-up states (z enable 2, z write 1, z function 0x203, ...),
-   and the game reads some back through D3DDevice_GetRenderState and the
-   table itself. Stored in the table. */
+   and the game reads some back through D3DDevice_GetRenderState.
+   Stored in the table. */
 PORT_GFX_CALL(D3DDevice_SetRenderState);
 void WINAPI port_D3DDevice_SetRenderState(D3DRENDERSTATETYPE state, DWORD value)
 {
@@ -163,7 +166,7 @@ void WINAPI port_D3DDevice_GetTextureStageState(DWORD stage, D3DTEXTURESTAGESTAT
 PORT_GFX_CALL(D3DDevice_SetShaderConstantMode);
 void WINAPI port_D3DDevice_SetShaderConstantMode(DWORD mode)
 {
-	if (mode != 0x11 && port_passed_asked())
+	if (mode != (D3DSCM_192CONSTANTS | D3DSCM_NORESERVEDCONSTANTS) && port_passed_asked())
 		port_passed_other(PORT_PASSED_CONSTANT_MODE);
 }
 
@@ -185,7 +188,8 @@ void WINAPI port_D3DDevice_SetPixelShader(DWORD handle)
    and other callers supply a 0xf0-byte definition. They often use the stack
    or reuse g_render_pixel_shader_definition for the next draw. The copy
    keeps later changes from affecting earlier draws.
-   graphics_pixel_colour.c runs the program for each pixel. */
+   In software, graphics_pixel_colors.c interprets the combiners for each pixel
+   or the rasterizer uses a plan built once per draw. Vulkan generates a fragment shader. */
 PORT_GFX_CALL(D3DDevice_SetPixelShaderProgram);
 void WINAPI port_D3DDevice_SetPixelShaderProgram(D3DPIXELSHADERDEF const *program)
 {
@@ -234,7 +238,9 @@ void WINAPI port_D3DDevice_SetVertexShaderConstantFast(int address, void const *
 /* D3DDevice_LoadVertexShaderProgram(program, address): vertex_shader_load loads a compiled program at
    address 0 (from the shader tags, or the game's built-in g_vertex_shader_builtin_code through
    vertex_shader_get_program); nothing read back. The program's instructions go into the vertex
-   stage's program memory (graphics_program.c). */
+   stage's program memory (graphics_program.c).
+   The load and select calls also keep the supplied address just after the vertex constants.
+   host/limits_test.c checks that a write past the last constant leaves that word intact. */
 PORT_GFX_CALL(D3DDevice_LoadVertexShaderProgram);
 void WINAPI port_D3DDevice_LoadVertexShaderProgram(DWORD const *program, DWORD address)
 {
@@ -283,11 +289,14 @@ void WINAPI port_D3DDevice_SetVertexShaderInputDirect(D3DVERTEXATTRIBUTEFORMAT *
 	}
 }
 
-/* D3DDevice_SetStipple(pattern): the game passes one of its own patterns
-   (opacity_mask_for_value's, g_shader_input_state.texture_masks's), which stay; kept. */
+/* D3DDevice_SetStipple keeps the pointer to the stipple pattern.
+   The caller must keep the pattern valid while the device uses it.
+   The game supplies patterns from stipple_pattern_for_opacity
+   or g_shader_input_state.stipple_patterns. */
 PORT_GFX_CALL(D3DDevice_SetStipple);
 void WINAPI port_D3DDevice_SetStipple(DWORD *pattern)
 {
+	port_push_run(); /* a draw that the game has written already keeps its pattern */
 	port_graphics.stipple = pattern;
 }
 
@@ -303,7 +312,7 @@ void WINAPI port_D3DDevice_SetScissors(DWORD count, BOOL exclusive, void const *
 }
 
 /* D3DDevice_SetDepthClipPlanes(near, far, flags): three game files pass
-   g_render_near_depth and g_render_far_depth (scaled for the first person view) with the
+   g_render_near_depth and g_render_far_depth (only the near depth is scaled for the first person view) with the
    vertex program flag. Stored where the game's build stores them, at the
    device's +0x1c10 and +0x1c14 with the flag ORed into +0x1c18
    (depth_range_apply_parameters's inline form), once the words written before are read. */

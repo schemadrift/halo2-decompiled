@@ -15,11 +15,12 @@ if not __package__:
 
 from xbe import ROOT
 
-DESCRIPTION = """Finds draft bodies that are disabled in the source, so ready.py and"""
+DESCRIPTION = """List the addresses and source files of disabled drafts that
+ready.py and open_work.py skip. The scan needs only the source tree, no SDK or retail XBE."""
 
 MARKER = re.compile(r'^\s*//\s*(?:@retail|retail)\s+(0x[0-9a-fA-F]+)\b', re.IGNORECASE)
 DISABLED_COMMENT = re.compile(r'//\s*disabled implementation for\s+(0x[0-9a-fA-F]+)', re.IGNORECASE)
-# Recognise an unmarked function_<address> definition by its return type
+# Recognize an unmarked function_<address> definition by its return type
 # and opening brace. The signature can span several lines.
 DEFINITION = re.compile(
     r'^[ \t]*(?!return\b)(?:[A-Za-z_]\w*[\s*&]+)+function_([0-9a-fA-F]+)\s*\([^;{}]*\)\s*(?:\r?\n[ \t]*)?\{',
@@ -47,7 +48,7 @@ def disabled_lines(path):
                 word, rest = m.group(1), _expression(m.group(2))
                 if word in ('if', 'ifdef', 'ifndef'):
                     parent = any(stack)
-                    # GAME_BUILD is defined only by tools/game_build.py, so the checker sees 0
+                    # tools/game_build.py defines GAME_BUILD, but the checker sees 0
                     zero = word == 'if' and rest in ('0', 'GAME_BUILD')
                     stack.append(parent or zero)
                 elif word == 'elif':
@@ -87,7 +88,8 @@ def disabled_addresses(root=os.path.join(ROOT, 'src')):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description=DESCRIPTION)
+    ap = argparse.ArgumentParser(description=DESCRIPTION,
+                                 epilog='For example, run python3 tools/matching/drafts.py --root src')
     ap.add_argument('--root', default=os.path.join(ROOT, 'src'),
                     help='source tree to scan (default: src)')
     args = ap.parse_args(argv)

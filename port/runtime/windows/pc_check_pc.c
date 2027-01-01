@@ -146,7 +146,7 @@ static int put_file(const char *path, const char *text)
 
 /* Counts entries in this folder whose names begin with port~.
    The Windows file layer uses this prefix for temporary names when it
-   replaces or deletes open files. */
+   moves an old file aside to replace it. */
 static int count_temporary_names(const char *folder)
 {
 	DIR *list = opendir(folder);
@@ -208,14 +208,14 @@ static void look_at_files(const char *folder)
 			slowest = took;
 	}
 	if (failed)
-		result(FAILED, "%d of 200 small files could not be written, renamed or deleted (the last error %d): another program "
+		result(FAILED, "%d of %d small files could not be written, renamed or deleted (the last error %d): another program "
 			"holds them. End programs that copy or sync the folder, or copy it to a place of your own. A virus scanner can do it "
-			"too: leave that one on, and send this file when you ask for help.", failed, errno);
+			"too: leave that one on, and send this file when you ask for help.", failed, SMALL_FILE_COUNT, errno);
 	else if (slowest > SLOW_FILE_MS)
-		result(TO_KNOW, "200 small files were written, but one took %ld ms: a virus scanner may be looking at each. That "
-			"is no fault; the game may stand still for a moment when it saves.", slowest);
+		result(TO_KNOW, "%d small files were written, but one took %ld ms: a virus scanner may be looking at each. That "
+			"is no fault; the game may stand still for a moment when it saves.", SMALL_FILE_COUNT, slowest);
 	else
-		result(PASSED, "200 small files were written, renamed and deleted, none in more than %ld ms.", slowest);
+		result(PASSED, "%d small files were written, renamed and deleted, none in more than %ld ms.", SMALL_FILE_COUNT, slowest);
 	unlink(one);
 	unlink(two);
 }
@@ -237,9 +237,10 @@ static uint64_t bytes_of_copies(const char *root)
 	return bytes;
 }
 
-/* the room the game's copies of its maps want, and the files of a disc's
-   image when the player has them copied, in MB */
-#define COPIES_MB 1600
+/* The room, in MB, that the game's copies of its maps want, 1500 at the most
+   and 200 to spare, and the room for the files of a disc's image when the
+   player has them copied. linux/check-pc.sh has the same numbers. */
+#define COPIES_MB 1700
 #define IMAGE_MB 5000
 
 /* Reports the drive type, file system, precision of file times and available
@@ -325,8 +326,10 @@ static int folders_protected(void)
 	"address line; error %d), so it can keep no saves there. Make an empty folder named drives beside halo2-port.exe: the game " \
 	"then keeps them in that one."
 
-/* the names beginning with port~ an earlier game left or a running
-   game still uses, apart from the room kept for a save */
+/* Counts the names beginning with port~ in a folder and in the folders inside
+   it: an earlier game left them or a running game still uses them. The room
+   kept for a save does not count. DEPTH is 0 for the first folder and grows by
+   one with each folder further in. At 12 the search goes no deeper */
 static unsigned long names_left(const char *folder, int depth)
 {
 	char path[PATH_ROOM + 300];
@@ -349,12 +352,14 @@ static unsigned long names_left(const char *folder, int depth)
 	return count;
 }
 
-/* the game's own folder, where the saves are elsewhere: the game keeps its log
-   beside its program, and does not start where it cannot (launch_windows.c) */
+/* Tries whether a file can be written into the game's own folder, and reports
+   it when not. This is for a game whose saves are elsewhere: it keeps its log
+   beside its program all the same, and does not start where it cannot
+   (launch_windows.c) */
 static void look_at_own_folder(void)
 {
 	char own[PATH_ROOM], path[PATH_ROOM + 300];
-	if (own_folder(own, sizeof(own)) != 0 || find_image(path, sizeof(path)) <= 0)
+	if (port_host_program_folder(own, sizeof(own)) != 0 || find_image(path, sizeof(path)) <= 0)
 		return;
 	snprintf(path, sizeof(path), "%s\\pc-check.tmp", own);
 	if (put_file(path, "x") != 0)
@@ -416,9 +421,60 @@ static void check_folder_name(const char *root, const char *letters, int utf8)
 		result(PASSED, "The folder for saves and settings can be written to.");
 }
 
+enum { DRIVE_ROOT = 3 }; /* the length of a drive's root, as C:\ */
+
+/* Cuts the last name off a path of AT letters, with the separator in front of it, but leaves LEAST letters. Returns the new
+   length. */
+static size_t cut_last_name(char *path, size_t at, size_t least)
+{
+	while (at > least && path[at - 1] != '\\' && path[at - 1] != '/')
+		at--;
+	if (at > least)
+		at--;
+	path[at] = 0;
+	return at;
+}
+
+/* Makes the folder for the saves, ROOT, and those above it that are not there yet, as the game does (port_make_folders).
+   Returns 0, or -1 with errno set. *THERE becomes the length of the part of ROOT that was there before.
+   The caller gives it to remove_made, after a failure too: the folders made by then stay. */
+static int make_saves_folder(const char *root, size_t *there)
+{
+	char path[PATH_ROOM];
+	size_t at = strlen(root);
+	const size_t least = at >= DRIVE_ROOT && root[1] == ':' && (root[2] == '\\' || root[2] == '/') ? DRIVE_ROOT : 0;
+	snprintf(path, sizeof(path), "%s", root);
+	while (at > least && !is_folder(path))
+		at = cut_last_name(path, at, least);
+	*there = at;
+	while (root[at])
+	{
+		for (at++; root[at] && root[at] != '\\' && root[at] != '/'; at++)
+			;
+		snprintf(path, sizeof(path), "%.*s", (int)at, root);
+		if (mkdir(path, 0777) != 0)
+			return -1;
+	}
+	return 0;
+}
+
+/* Takes away the folders that make_saves_folder made. One with something in it stays. */
+static void remove_made(const char *root, size_t there)
+{
+	char path[PATH_ROOM];
+	size_t at = strlen(root);
+	snprintf(path, sizeof(path), "%s", root);
+	while (at > there)
+	{
+		rmdir(path);
+		at = cut_last_name(path, at, there);
+	}
+}
+
 void part_drives(void)
 {
 	char root[PATH_ROOM], folder[PATH_ROOM + 40];
+	size_t there = 0;
 	const int utf8 = GetACP() == UTF_8;
 	const char *letters = utf8 ? LETTERS : PLAIN_LETTERS;
 	int was_there, kind = saves_folder(root, sizeof(root));
@@ -432,10 +488,11 @@ void part_drives(void)
 	was_there = is_folder(root);
 	if (was_there)
 		check_leftover_files(root, kind);
-	else if (mkdir(root, 0777) != 0)
+	else if (make_saves_folder(root, &there) != 0)
 	{
 		result(FAILED, kind == SAVES_USERS ? USERS_WORDS : "The folder that HALO2_PORT_ROOT names for saves and settings is not there "
 			"and could not be made (error %d). Name another one, or take the setting away.", errno);
+		remove_made(root, there);
 		return;
 	}
 	snprintf(folder, sizeof(folder), "%s\\%s", root, letters);
@@ -459,11 +516,14 @@ void part_drives(void)
 		}
 	}
 	if (!was_there)
-		rmdir(root);
+		remove_made(root, there);
 }
 
 /* ---- the lock on the saves, between two processes ---- */
 
+/* Writes the name of the folder whose lock the check tries, one inside the
+   folder for the saves. It makes no folder and takes no lock. Returns 0, or -1
+   when the name cannot be had or does not fit */
 static int lock_folder(char *folder, size_t size)
 {
 	char root[PATH_ROOM];
@@ -507,10 +567,17 @@ struct holder
 static void *run_holder(void *argument)
 {
 	struct holder *holder = argument;
+	if (stands_in("slow-holder"))
+		pause_ms(HOLDER_START_TIMEOUT_MS + LOCK_HELD_MS);
 	(void)run_part("lock-holder", holder->text, sizeof(holder->text), &holder->status, 10);
 	return NULL;
 }
 
+/* Checks that two copies of the game cannot hold one folder at once, and that
+   the folder is free again when the copy that holds it is ended. The other
+   copy is part_lock_holder in a process of its own, which run_holder starts on
+   a second thread. This process asks for the lock until it gets it,
+   an error occurs or five seconds pass. */
 void part_lock(void)
 {
 	char root[PATH_ROOM], folder[PATH_ROOM];
@@ -518,30 +585,34 @@ void part_lock(void)
 	struct timespec start;
 	pthread_t thread;
 	intptr_t lock = -1;
-	int was_there, answer = 0, refused = 0, late = 0, turn;
+	int was_there, answer = 0, refused = 0, not_seen = 0, reported = 1, turn;
 	long waited = 0;
+	size_t there = 0;
 	if (saves_folder(root, sizeof(root)) < 0 || lock_folder(folder, sizeof(folder)) != 0)
 		return;
 	was_there = is_folder(root);
-	if ((!was_there && mkdir(root, 0777) != 0) || (!is_folder(folder) && mkdir(folder, 0777) != 0))
+	if ((!was_there && make_saves_folder(root, &there) != 0) || (!is_folder(folder) && mkdir(folder, 0777) != 0))
 	{
 		result(NOT_CHECKED, "Two copies on one folder were not tried: the folder could not be made.");
 		if (!was_there)
-			rmdir(root);
+			remove_made(root, there);
 		return;
 	}
-	/* A PC with much to do may look only when the other process is gone again:
-	   the lock is free by then, and that shows nothing. So it is tried anew */
-	for (turn = 0; turn < LOCK_ATTEMPTS && (!turn || late); turn++)
+	/* A PC with much to do may look only when the other process is gone again: the lock
+	   is free by then, and that shows nothing (not_seen). So it is tried anew. There is no
+	   second try if the other process did not report its lock in time (reported is 0): the
+	   first one has taken HOLDER_START_TIMEOUT_MS already */
+	for (turn = 0; turn < LOCK_ATTEMPTS && reported && (!turn || not_seen); turn++)
 	{
 		memset(&holder, 0, sizeof(holder));
-		answer = refused = late = 0;
+		answer = refused = not_seen = 0;
 		if (pthread_create(&thread, NULL, run_holder, &holder) != 0)
 			return;
 		clock_gettime(CLOCK_MONOTONIC, &start);
 		/* until the other process has it; then until it is gone */
 		while (milliseconds_since(&start) < HOLDER_START_TIMEOUT_MS && !strstr(holder.text, "."))
 			pause_ms(5);
+		reported = strstr(holder.text, ".") != NULL;
 		if (stands_in("busy"))
 			pause_ms(2 * LOCK_HELD_MS);
 		clock_gettime(CLOCK_MONOTONIC, &start);
@@ -554,16 +625,17 @@ void part_lock(void)
 		if (answer == 1)
 		{
 			const char *since = strstr(holder.text, "held ");
-			late = !refused && since && pc_time() - strtoul(since + 5, NULL, 10) >= LOCK_HELD_MS;
+			not_seen = !refused && since && pc_time() - strtoul(since + 5, NULL, 10) >= LOCK_HELD_MS;
 			port_host_folder_let_go(lock);
 		}
 		pthread_join(thread, NULL);
+		not_seen |= !reported && !refused;
 	}
 	if (!strstr(holder.text, "held"))
 		result(FAILED, "The folder for the saves could not be locked (error %d), so two copies on it could make a save twice. "
 			"Play with one copy of the game at a time, or copy its folder to a disk inside the PC.",
 			errno);
-	else if (late)
+	else if (not_seen)
 		result(NOT_CHECKED, "Whether two copies on one folder take turns was not seen: this PC had too much else to do. Start this "
 			"program again when it has less.");
 	else if (!refused)
@@ -580,8 +652,10 @@ void part_lock(void)
 			"ms).", waited > LOCK_HELD_MS ? waited - LOCK_HELD_MS : 0);
 	rmdir(folder);
 	if (!was_there)
-		rmdir(root);
+		remove_made(root, there);
 }
+
+/* ---- the power settings and short waits ---- */
 
 /* 200 waits of a millisecond: how long they took, and the longest */
 static long wait_often(long *worst)

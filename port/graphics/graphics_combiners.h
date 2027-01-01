@@ -1,5 +1,5 @@
 /* port/graphics/graphics_combiners.h: shared input checks, storage and byte writers for
-   compiling a draw's colour program into machine code for four pixels
+   compiling a draw's color program into machine code for four pixels
    (graphics_combiners.c) or eight (graphics_combiners_eight.c). */
 
 #ifndef PORT_GRAPHICS_COMBINERS_H
@@ -7,8 +7,10 @@
 
 #include "graphics_plan.h"
 
-/* On 32-bit x86, port_host_code_memory supplies writable, executable
-   memory on both Linux and Windows. */
+/* PORT_CODE_HOST is 1 on 32-bit x86, the one processor the combiner
+   compilers write machine code for, and 0 elsewhere. On that processor
+   port_host_code_memory supplies writable, executable memory on both
+   Linux and Windows. */
 #if defined(__i386__)
 #include "../runtime/host_memory.h"
 #define PORT_CODE_HOST 1
@@ -36,6 +38,12 @@ static inline void port_code_byte(struct port_code *c, unsigned value)
 		c->failed = 1;
 }
 
+/* Emit the x86 ModR/M byte for two registers, with no memory operand. */
+static inline __attribute__((always_inline)) void port_code_register_byte(struct port_code *c, unsigned reg, unsigned rm)
+{
+	port_code_byte(c, 0xc0 | (reg << 3) | rm);
+}
+
 static inline void port_code_u32_le(struct port_code *c, uint32_t value)
 {
 	port_code_byte(c, value & 0xff);
@@ -44,14 +52,27 @@ static inline void port_code_u32_le(struct port_code *c, uint32_t value)
 	port_code_byte(c, (value >> 24) & 0xff);
 }
 
-/* The code check runs the four-pixel compiler against C. The wide check
-   compares cached eight-pixel programs and their descriptions with a fresh build. */
-enum { PORT_PIXEL_CODE_CHECK = 2, PORT_PIXEL_WIDE_CHECK = 2 };
+/* the codes of the x86 instructions that both compilers write */
+enum
+{
+	PORT_CODE_RET = 0xc3,
+	PORT_CODE_LOAD_SPAN = 0x0424448b,   /* mov eax, [esp + 4] */
+	/* The operations on vectors. SSE has the byte 0x0f ahead of these codes. AVX has a prefix of its own there, which says
+	   the same (port_mix_put in graphics_combiners_eight_code.h). */
+	PORT_CODE_LOAD = 0x28, PORT_CODE_STORE = 0x29, PORT_CODE_ADD = 0x58, PORT_CODE_MUL = 0x59, PORT_CODE_SUB = 0x5c,
+	PORT_CODE_MIN = 0x5d, PORT_CODE_MAX = 0x5f, PORT_CODE_XOR = 0x57, PORT_CODE_AND = 0x54, PORT_CODE_AND_NOT = 0x55,
+	PORT_CODE_OR = 0x56,
+	/* With the byte that SSE needs ahead of 0x0f as the high byte: F3 for the truncation to integers, 66 for AND and
+	   equality of integers. The eight-pixel compiler gives port_mix_put that prefix apart from the code. */
+	PORT_CODE_TRUNCATE = 0xf35b, PORT_CODE_INT_AND = 0x66db, PORT_CODE_INT_EQUAL = 0x6676
+};
 
 /* Return 1 if the stage computes the products and sums its writes need,
    each destination fits and each unknown input reads a valid slot.
-   The plan supplies the input parts and write source codes.
-   The eight-pixel compiler keeps only the writable registers and has fewer destinations. */
+   The function trusts the plan for the part each input reads and for
+   each write's source code.
+   DESTINATIONS is the number of slots a stage may write. The eight-pixel
+   compiler keeps only the writable registers and has fewer destinations. */
 static inline __attribute__((always_inline)) int port_code_stage_valid(
 	struct port_plan_stage const *st, unsigned destinations)
 {
@@ -80,7 +101,7 @@ static inline __attribute__((always_inline)) int port_code_final_inputs_valid(st
 	int input;
 	if (plan->g_slot >= PORT_PLAN_SLOTS || plan->g_lane > 3)
 		return 0;
-	for (input = 0; input < 6; input++)
+	for (input = 0; input < PORT_FINAL_INPUTS; input++)
 		if (!plan->final_known[input] && plan->final[input].kind == PORT_PLAN_FINAL_SLOT &&
 			plan->final[input].slot >= PORT_PLAN_SLOTS)
 			return 0;

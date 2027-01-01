@@ -1,3 +1,10 @@
+"""Check how build.build compiles, validates and reuses objects before linking.
+
+fake_tree builds a source tree and FakeTools records compiler and linker calls.
+test_immediate_restart_keeps_abandoned_writer_out_of_the_new_build checks
+that a restart waits for the previous compiler or linker to finish.
+"""
+
 import os
 import shutil
 import struct
@@ -49,16 +56,16 @@ def test_flags_line_after_the_first_thirty_lines_is_ignored():
 
 def test_stub_sources_reads_only_the_stubs_folder(tmp_path):
     (tmp_path / 'src' / 'stubs').mkdir(parents=True)
-    (tmp_path / 'src' / 'stubs' / 'havok.cpp').write_text(STUBS)
-    (tmp_path / 'src' / 'crc.cpp').write_text(SOURCE)
-    assert [m.name for m in stub_sources(str(tmp_path))] == ['hkVector4_length']
+    (tmp_path / 'src' / 'stubs' / 'physlib.cpp').write_text(STUBS)
+    (tmp_path / 'src' / 'sample.cpp').write_text(SOURCE)
+    assert [m.name for m in stub_sources(str(tmp_path))] == ['physlib_vector4_length']
     assert [m.name for m in build.marked_sources(str(tmp_path))][0] == 'crc32_add_bytes'
     assert all(not m.stub for m in build.marked_sources(str(tmp_path)))
 
 
 def test_markers_are_read_again_when_a_source_changes(tmp_path):
     (tmp_path / 'src').mkdir()
-    source = tmp_path / 'src' / 'crc.cpp'
+    source = tmp_path / 'src' / 'sample.cpp'
     source.write_text(SOURCE)
     assert [m.retail for m in build.marked_sources(str(tmp_path))] == [0x163ba0, 0x163c00, 0x259d0]
     source.write_text(SOURCE.replace('0x163c00', '0x163c10'))
@@ -71,10 +78,12 @@ def test_markers_are_read_again_when_a_source_changes(tmp_path):
 
 def test_source_objects_name_objects_as_the_build_does(tmp_path):
     (tmp_path / 'src' / 'stubs').mkdir(parents=True)
-    (tmp_path / 'src' / 'crc.cpp').write_text(SOURCE)
-    (tmp_path / 'src' / 'stubs' / 'havok.cpp').write_text(STUBS)
-    assert build.source_objects(str(tmp_path)) == {'crc.obj': 'src/crc.cpp', 'standard_crc.obj': 'src/crc.cpp',
-                                                   'stubs_havok.obj': 'src/stubs/havok.cpp'}
+    (tmp_path / 'src' / 'math').mkdir()
+    (tmp_path / 'src' / 'math' / 'sample.cpp').write_text(SOURCE)
+    (tmp_path / 'src' / 'stubs' / 'physlib.cpp').write_text(STUBS)
+    assert build.source_objects(str(tmp_path)) == {
+        'sample.obj': 'src/math/sample.cpp', 'standard_sample.obj': 'src/math/sample.cpp',
+        'stubs_physlib.obj': 'src/stubs/physlib.cpp'}
 
 
 def test_entry_source_leaves_fltused_to_libcmt():
@@ -95,8 +104,9 @@ def test_ballast_source_is_unreferenced_code_only():
 
 
 def fake_lib_tool(monkeypatch, members):
-    """Replace build.run_tool and return a list that records each call's first argument.
+    """Simulate the SDK's Lib.Exe and record the first argument of each call.
 
+    Replace build.run_tool and return the list of recorded arguments.
     /LIST returns the supplied member names. /EXTRACT writes a COFF object
     followed by the member name so the test can identify what was extracted.
     """
@@ -256,7 +266,7 @@ def test_parallel_compiles_link_the_objects_in_the_order_of_a_sequential_build(t
     assert linked_names(sequential) == [*(f'{s}.obj' for s in SOURCES), 'stubs_s.obj', 'ltcg_ballast.obj', 'entry.obj']
 
 
-def test_legacy_library_worker_counts_compile_sequentially(tmp_path, monkeypatch):
+def test_nonpositive_jobs_compile_sequentially(tmp_path, monkeypatch):
     root, xdk = fake_tree(tmp_path, monkeypatch)
     tools = FakeTools(monkeypatch)
     for jobs in (0, -1):
@@ -492,20 +502,7 @@ def test_abandoned_link_disables_reuse(tmp_path, monkeypatch):
     assert len(tools.links) == 2 and not Path(str(image) + '.building').exists()
 
 
-@pytest.mark.parametrize('interrupted_tool', ['CL.Exe', 'Link.Exe'])
-def test_immediate_restart_keeps_abandoned_writer_out_of_the_new_build(tmp_path, monkeypatch, interrupted_tool):
-    """Check that a restarted build waits for the old writer and publishes fresh input.
-
-    driver.py runs the build. sdk.py copies the source into the object and
-    the object into the image. The selected tool signals ready after reading
-    its input, then waits for release while the test kills its build parent
-    and starts another build.
-    """
-    import sys
-
-    root, xdk = fake_tree(tmp_path, monkeypatch, sources=['a'])
-    source = Path(root) / 'src/a.cpp'
-    source.write_text('int first;')
+def write_restart_driver(tmp_path):
     driver = tmp_path / 'driver.py'
     driver.write_text("""
 import os, sys
@@ -521,6 +518,10 @@ sdk_tools.sdk_tool_command = command
 (Path(root) / (run + '-started')).touch()
 build.build(root, xdk, reuse=True)
 """)
+    return driver
+
+
+def write_delayed_sdk(tmp_path):
     fake = tmp_path / 'sdk.py'
     fake.write_text("""
 import sys, time
@@ -529,7 +530,8 @@ root, run, delayed, tool, *args = sys.argv[1:]
 d = Path(root)
 obj = d/'build/obj/a.obj'
 if tool == 'CL.Exe':
-    dest = Path(args[-1][3:])
+    assert args[-1].startswith('/Fo')
+    dest = Path(args[-1][len('/Fo'):])
     data = bytes.fromhex('COFF_HEX') + (d/'src/a.cpp').read_bytes()
 else:
     dest = d/'build/halo2.exe'
@@ -549,40 +551,67 @@ if tool == 'Link.Exe':
 if run == 'old' and tool == delayed:
     (d/'old-published').touch()
 """.replace("COFF_HEX", COFF.hex()))
+    return fake
+
+
+def await_file(path):
+    deadline = time.monotonic() + 10
+    while not path.exists():
+        assert time.monotonic() < deadline, path
+        time.sleep(.01)
+
+
+def check_supervisor_locks(root_path, interrupted_tool):
+    # Probe the live supervisor's lease before releasing its SDK stand-in.
+    locks = [root_path/'build/.writer.lock']
+    if interrupted_tool == 'Link.Exe':
+        locks.append(root_path/'build/halo2.exe.lock')
+    for lock in locks:
+        if os.name == 'nt':
+            import _winapi
+            # The CRT's open() maps sharing violations to EACCES and can
+            # discard the Win32 error code. Probe the open handle directly.
+            with pytest.raises(PermissionError) as error:
+                # Request GENERIC_READ (0x80000000) with all share modes (7),
+                # OPEN_EXISTING (3) and FILE_ATTRIBUTE_NORMAL (0x80).
+                # The supervisor's exclusive handle should still prevent the open.
+                handle = _winapi.CreateFile(str(lock), 0x80000000, 7, 0, 3, 0x80, 0)
+                _winapi.CloseHandle(handle)
+            assert error.value.winerror == 32  # ERROR_SHARING_VIOLATION
+        else:
+            import fcntl
+            with lock.open('rb') as probe, pytest.raises(BlockingIOError):
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+@pytest.mark.parametrize('interrupted_tool', ['CL.Exe', 'Link.Exe'])
+def test_immediate_restart_keeps_abandoned_writer_out_of_the_new_build(tmp_path, monkeypatch, interrupted_tool):
+    """Check that a restarted build waits for the old writer and publishes fresh input.
+
+    driver.py runs the build. sdk.py copies the source into the object and
+    the object into the image. The selected tool signals ready after reading
+    its input, then waits for release while the test kills the build driver
+    and starts another build. The tool's supervisor stays alive.
+    """
+    import sys
+
+    root, xdk = fake_tree(tmp_path, monkeypatch, sources=['a'])
+    source = Path(root) / 'src/a.cpp'
+    source.write_text('int first;')
+    driver = write_restart_driver(tmp_path)
+    fake = write_delayed_sdk(tmp_path)
     root_path = Path(root)
+
     def launch(run):
         return subprocess.Popen([sys.executable, '-B', str(driver), os.path.dirname(build.__file__), root,
                                  xdk, str(fake), run, interrupted_tool])
-    def await_file(path):
-        deadline = time.monotonic() + 10
-        while not path.exists():
-            assert time.monotonic() < deadline, path
-            time.sleep(.01)
 
     old = launch('old')
     try:
         await_file(root_path/'ready')
         old.kill()
         assert old.wait(5) != 0
-        # Probe the live supervisor's lease before releasing its SDK stand-in.
-        locks = [root_path/'build/.writer.lock']
-        if interrupted_tool == 'Link.Exe':
-            locks.append(root_path/'build/halo2.exe.lock')
-        for lock in locks:
-            if os.name == 'nt':
-                import _winapi
-                # The CRT's open() maps sharing violations to EACCES and can
-                # discard the Win32 error code. Probe the open handle directly.
-                with pytest.raises(PermissionError) as error:
-                    # Request read access to the existing file and allow all sharing.
-                    # The supervisor's exclusive handle should still prevent the open.
-                    handle = _winapi.CreateFile(str(lock), 0x80000000, 7, 0, 3, 0x80, 0)
-                    _winapi.CloseHandle(handle)
-                assert error.value.winerror == 32  # ERROR_SHARING_VIOLATION
-            else:
-                import fcntl
-                with lock.open('rb') as probe, pytest.raises(BlockingIOError):
-                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        check_supervisor_locks(root_path, interrupted_tool)
         source.write_text('int second;')
         new = launch('new')
         try:
@@ -652,7 +681,7 @@ def test_parallel_compile_bounds_submitted_futures_until_they_are_collected(monk
     assert not outstanding
 
 
-def test_permuter_scorers_build_through_the_guarded_sdk_path(tmp_path, monkeypatch):
+def test_permuter_scorer_builds_with_writer_leases_and_reuses_the_image(tmp_path, monkeypatch):
     root, xdk = fake_tree(tmp_path, monkeypatch, sources=['a', 'b'])
     tools = FakeTools(monkeypatch)
     # Use the real build path and writer leases with a synthetic SDK and a
@@ -661,12 +690,17 @@ def test_permuter_scorers_build_through_the_guarded_sdk_path(tmp_path, monkeypat
     scorer.root, scorer.xdk = root, xdk
     scorer.image = str(tmp_path / 'images' / 'permute.img')
     pair = str(tmp_path / 'images' / 'permute.map'), scorer.image
+
     def publish(tool, args, cwd, xdk, **kwargs):
+        assert not kwargs['lease'].closed
         result = tools.run(tool, args, cwd, xdk, **kwargs)
         if tool == 'Link.Exe':
+            assert not kwargs['input_lease'].closed
+            assert kwargs['lease'] is not kwargs['input_lease']
             for path in pair:
                 Path(path).write_bytes(b'linked')
         return result
+
     monkeypatch.setattr(build, 'run_tool', publish)
     assert scorer.build() == pair
     assert scorer.build() == pair
@@ -688,8 +722,11 @@ def test_unsupported_flock_refuses_the_build_before_sdk_launch(tmp_path, monkeyp
 
 
 def test_parse_cache_round_trip(tmp_path, monkeypatch):
-    """What one process derived from a file is taken by the next while the
-    file is unchanged, and dropped when it changes."""
+    """Check that a saved parse result is reused until the source changes.
+
+    Clear the in-memory cache before loading the saved copy to simulate
+    a new process.
+    """
     source = tmp_path / 'a.cpp'
     source.write_text('// @retail 0x1000\nvoid f(void)\n{\n}\n')
     calls = []

@@ -5,16 +5,17 @@ The same compiler can translate the same source line into different library call
 For example, it can turn pow(2.0, x) into exp2(x) on just one system. Different rounding can make the two
 players' games drift apart over a network.
 
-Compare the Linux and Windows objects from a --windows build, one game function at a time.
+Compare the Linux and Windows objects of a link made with port/link.py --windows, one game function at a time.
 Start with compare for the checks across files. read_pair compares one pair of objects.
-main runs the examples first and decides whether the build passes.
+main runs the examples first and decides whether the build passes. port/linker/windows_link.py calls compare too,
+and the exit status of link.py depends on its answer.
 
   calls  Compare the external functions each game function calls. Allow for the port's library names,
          operations the compiler can write out directly (WRITTEN_OUT), and calls moved into a function
          by inlining. Report other differences with the source file and function name.
 
-  order  Compare call order in unoptimised builds. The compiler can evaluate arguments in a different
-         order when it recognises a library function. For example, copy(a(), b(), size) can call a first
+  order  Compare call order in unoptimized builds. The compiler can evaluate arguments in a different
+         order when it recognizes a library function. For example, copy(a(), b(), size) can call a first
          on one system and b first on the other.
 
   code   Count functions with identical instructions after clearing addresses. A local call resolved by
@@ -48,7 +49,8 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.append(str(ROOT / "port"))
+sys.path += [str(ROOT / "port"), str(ROOT / "tools")]
+import source_tree  # noqa: E402
 from linker.commands import load_probe  # noqa: E402
 import whole  # noqa: E402
 
@@ -59,6 +61,7 @@ IMAGE_REL_I386_REL32 = 20          # distance from the end of a four-byte field
 # port/compat/docs/c_library.md, "The host's C library"
 OWN_NAME = re.compile(r"PORT_(?:WIDE|MICROSOFT|RUNTIME)\((\w+)\)")
 WRITTEN_OUT = {"memcpy", "memmove", "memset", "memcmp", "strlen", "strcmp", "strcpy", "wcslen"}
+RACE_DETECTOR = "__tsan_"       # how the calls begin that the compiler adds for port/checks' race detector
 # what a compiler fills the room between two functions with: single bytes, or no-operations of up to 15 bytes
 FILLING = re.compile(rb"(?:[\xcc\0]|[\x66\x2e]*(?:\x90|\x0f\x1f(?:\0|\x40.|\x44..|\x80.{4}|\x84.{5})))*", re.S)
 PLANT_OTHERS = """#include <math.h>
@@ -77,7 +80,9 @@ void plant_copy_in_steps(void *a, size_t size) { void *from = plant_from(a); mem
 
 
 def plain(name):
-    """a COFF name as ELF has it: without the underscore the format puts before a C name"""
+    """Return the Windows symbol name in the form used for comparison with Linux.
+    Remove the import prefix __imp_ first. Then remove one leading underscore unless
+    the name ends in @ followed by a decimal byte count."""
     if name.startswith("__imp_"):
         name = name[6:]
     if name.startswith("_") and not ("@" in name and name.rsplit("@", 1)[1].isdigit()):
@@ -171,8 +176,15 @@ def coff_functions(path, lengths):
     return found, named
 
 
+def may_differ(name):
+    """Whether one system's program may make this call where the other's does not: it says nothing of the game's results."""
+    return name in WRITTEN_OUT or name.startswith(RACE_DETECTOR)
+
+
 def own_names():
-    """{the port's name: the C library's} for the calls compat's headers rename"""
+    """{the port's name: the C library's} for the calls compat's headers rename.
+    OWN_NAME also matches the definitions of the macros themselves, whose parameter is called name. They are left out.
+    Windows objects ask for time as _time32 (port/compat/time.h)."""
     text = "\n".join(p.read_text(errors="replace") for p in sorted((ROOT / "port" / "compat").glob("*.h")))
     names = {"port_" + n: n for n in OWN_NAME.findall(text) if n != "name"}
     names["_time32"] = "time"
@@ -182,10 +194,10 @@ def own_names():
 def first_turned(linux, windows, own):
     """Return the first mismatched pair of call targets, or None if the sequences agree.
     Each Linux call has a set of possible names. Each Windows call has one name.
-    Translate the port's names with own and skip calls in WRITTEN_OUT."""
+    Translate the port's names with own and skip calls that may_differ allows."""
     ours = [{own.get(n, n) for n in names} for names in linux]
-    ours = [names for names in ours if not names & WRITTEN_OUT]
-    theirs = [n for n in (own.get(n, n) for n in windows) if n not in WRITTEN_OUT]
+    ours = [names for names in ours if not any(may_differ(n) for n in names)]
+    theirs = [n for n in (own.get(n, n) for n in windows) if not may_differ(n)]
     for names, name in itertools.zip_longest(ours, theirs):
         if not names or name not in names:
             return min(names or {"nothing"}), name or "nothing"
@@ -217,12 +229,12 @@ def read_pair(job):
 
 def other_calls(name, linux, windows, own):
     """Return two sorted lists of external calls unique to this function on Linux and on Windows.
-    Skip calls in WRITTEN_OUT. Also skip a call if the other program makes it inside a function
+    Skip calls that may_differ allows. Also skip a call if the other program makes it inside a function
     that only the other program calls here. The compiler may have inlined that function."""
     calls = [{own.get(n, n) for n in side[name][1]} for side in (linux, windows)]
     result = []
     for mine, side, other, theirs in ((0, linux, 1, windows), (1, windows, 0, linux)):
-        alone = {n for n in calls[mine] - calls[other] if n not in side and n not in theirs} - WRITTEN_OUT
+        alone = {n for n in calls[mine] - calls[other] if n not in side and n not in theirs and not may_differ(n)}
         inline = {own.get(n, n) for g in calls[other] - calls[mine] if g in theirs for n in theirs[g][1]}
         result.append(sorted(alone - inline))
     return result
@@ -257,27 +269,31 @@ def compare(pairs, jobs=1, in_order=False):
 
 
 def show(rows, words="only on Linux: %s; only on Windows: %s", limit=20):
+    game_files = source_tree.by_name()
     for where, name, left, right in rows[:limit]:
-        print("  src/%s.cpp: %s: %s" % (where, name, words % tuple(
+        print("  %s: %s: %s" % (game_files.get(where + ".cpp", where), name, words % tuple(
             side if isinstance(side, str) else ", ".join(side) or "nothing" for side in (left, right))))
     if len(rows) > limit:
         print("  and %d more" % (len(rows) - limit))
 
 
-def optimised(command):
+def optimized(command):
     return any(re.match(r"-O[1-9sz]", word) for word in command)
 
 
-OPTIMISED = "the build is optimised"
+OPTIMIZED = "the build is optimized"
 NO_COMMAND = "the link's results.json is missing or damaged, so make the link again  FAIL"
 
 
 def order_left_out(folder):
-    """Why the order of the calls is not compared for the link in this folder: OPTIMISED, NO_COMMAND, or None where it is."""
+    """Why the order of the calls is not compared for the link in this folder: OPTIMIZED, NO_COMMAND, or None where it is."""
     try:
-        return OPTIMISED if optimised(json.loads((folder / "results.json").read_text())["command"]) else None
-    except (OSError, ValueError, KeyError):
+        command = json.loads((folder / "results.json").read_text())["command"]
+    except (OSError, ValueError, KeyError, TypeError):
         return NO_COMMAND
+    if not isinstance(command, list) or not command or not all(isinstance(word, str) for word in command):
+        return NO_COMMAND
+    return OPTIMIZED if optimized(command) else None
 
 
 def compile_command(target, level="-O2"):
@@ -321,8 +337,9 @@ def plant_results():
     """Return True if order_left_out gives the expected answer for every sample link.
     Check call order for a plain build and skip it for an optimized build.
     A missing or damaged results.json must give NO_COMMAND, which fails the test."""
-    wanted = {'{"command": ["clang++", "-O0"]}': None, '{"command": ["clang++", "-O2"]}': OPTIMISED,
-              "{": NO_COMMAND, None: NO_COMMAND}
+    wanted = {'{"command": ["clang++", "-O0"]}': None, '{"command": ["clang++", "-O2"]}': OPTIMIZED,
+              '{"command": "-O2"}': NO_COMMAND, '{"command": []}': NO_COMMAND, '{"command": ["clang++", 2]}': NO_COMMAND,
+              "[]": NO_COMMAND, "{": NO_COMMAND, None: NO_COMMAND}
     wrong = []
     for text, want in wanted.items():
         with tempfile.TemporaryDirectory() as folder:
@@ -340,7 +357,7 @@ def plant_filling():
     filled = ["cc" * 7, "90" * 15, "00" * 3, "6666662e0f1f840000000000" + "0f1f4000" + "90", "0f1f00" + "0f1f440000" + "0f1f8000000000"]
     code = ["c3", "90c3", "0f1f4000" + "31c0", "0f1f84", "558bec5dc3"]
     wrong = [text for text in filled + code if bool(FILLING.fullmatch(bytes.fromhex(text))) != (text in filled)]
-    print("plant: the filling behind a function: %s" % ("read wrongly: %s  FAIL" % ", ".join(wrong) if wrong else "told from code"))
+    print("plant: padding after a function: %s" % ("read wrongly: %s  FAIL" % ", ".join(wrong) if wrong else "told from code"))
     return not wrong
 
 
@@ -350,8 +367,8 @@ def main():
     ap.add_argument("--jobs", type=int, default=8, help="objects read at once (default: 8)")
     ap.add_argument("--plant-only", action="store_true", help="only the check of the check itself; no link needed")
     args = ap.parse_args()
-    if not shutil.which("clang++") and not shutil.which("clang"):
-        print("two_programs_test: clang is missing", file=sys.stderr)
+    if not shutil.which("clang++"):
+        print("two_programs_test: clang++ is missing", file=sys.stderr)
         return 2
     ok = all([plant(), plant_filling(), plant_results()])
     if args.plant_only:

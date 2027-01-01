@@ -8,13 +8,16 @@
      graphics_triangles_named.c  the same list as its corners' numbers, which
                                  nearly every draw takes
 
-   Both paths must get the same answers whether they test a vertex early or a whole triangle later. */
+   The list of whole triangles and the list of corners' numbers must hold the same triangles. The first way
+   tests whole triangles, the second tests each vertex early, so both use the tests below. */
 
 #ifndef PORT_GRAPHICS_TRIANGLES_INTERNAL_H
 #define PORT_GRAPHICS_TRIANGLES_INTERNAL_H
 
 #include "graphics_stages.h"
 
+/* what port_pixel_state's depth holds (D3DRS_ZENABLE): no depth test, or a test on the window z.
+   The third value, D3DZB_USEW, is a test on w */
 enum { PORT_DEPTH_DISABLED = 0, PORT_DEPTH_WINDOW_Z = 1 };
 
 /* whether every corner has a finite place */
@@ -33,7 +36,18 @@ static inline __attribute__((always_inline)) int port_triangle_in_front(struct p
 	return t->w[0] > 0.0f && t->w[1] > 0.0f && t->w[2] > 0.0f;
 }
 
-/* Round window coordinates to the raster grid relative to the pixel centre. */
+/* Mark the corners at or beyond the plane where w is NEAR and return 1 if all three are inside.
+   A NaN fails the comparison even when the other corners are inside. */
+static inline __attribute__((always_inline)) int port_triangle_at_or_beyond(struct port_triangle const *t,
+	float near, int inside[3])
+{
+	inside[0] = t->w[0] >= near;
+	inside[1] = t->w[1] >= near;
+	inside[2] = t->w[2] >= near;
+	return inside[0] && inside[1] && inside[2];
+}
+
+/* Round window coordinates to the raster grid relative to the pixel center. */
 static inline __attribute__((always_inline)) __m128 port_corner_stepped(__m128 at)
 {
 	__m128 const half = _mm_set1_ps(0.5f);
@@ -42,7 +56,8 @@ static inline __attribute__((always_inline)) __m128 port_corner_stepped(__m128 a
 	return _mm_add_ps(_mm_mul_ps(rounded, _mm_set1_ps(1.0f / PORT_RASTER_STEP)), half);
 }
 
-/* Keep coordinates outside port_snap_with's conversion range, including NaN, unchanged. */
+/* Round window coordinates to the raster grid as port_corner_stepped does.
+   Keep those outside port_snap_with's conversion range, including NaN, unchanged. */
 static inline __attribute__((always_inline)) __m128 port_step_in_range(__m128 at)
 {
 	__m128 const near = _mm_cmplt_ps(_mm_andnot_ps(_mm_set1_ps(-0.0f), at), _mm_set1_ps(PORT_RASTER_COORDINATE_LIMIT));
@@ -83,9 +98,10 @@ static inline __attribute__((always_inline)) int port_cull_coincident_corners(fl
 	return area == 0.0f && ((x0 == x1 && y0 == y1) || (x1 == x2 && y1 == y2) || (x2 == x0 && y2 == y0));
 }
 
-/* a corner's distance from a bound of the depth range, inside where it is not
-   below 0: LO 1 the bound at 0, LO 0 the one at LARGEST (port_clip_depth_range
-   says why it is z times w) */
+/* Returns a corner's distance from one bound of the depth range. The corner is
+   inside where the distance is not below 0. LO 1 takes the bound at 0, LO 0
+   the one at LARGEST. The section on the depth range in
+   graphics_triangles_cut.c says why it is z times w. */
 static inline __attribute__((always_inline)) float port_depth_bound_distance(float z, float w, int lo, float largest)
 {
 	float zw = z * w;

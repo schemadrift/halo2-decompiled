@@ -1,12 +1,14 @@
 /* port/graphics/host/vulkan_watch_memory.c tracks images, their views, buffers and the memory they occupy
    for the Vulkan watch. It checks their uses and the ranges the processor maps, flushes or invalidates.
    Start at object_place to see how the watch checks and records both image and buffer bindings.
-   vkAllocateMemory applies the simulated memory limits. check_ranges tracks which writes the
-   processor and the card can see. */
+   vkAllocateMemory applies the simulated memory limits. check_ranges records flushes and
+   invalidations for each allocation. */
 
 #include "vulkan_watch.h"
 
-/* names the watch uses for image properties and errors */
+/* Vulkan values that vulkan_api.h does not name. The first line holds VK_IMAGE_USAGE_STORAGE_BIT,
+   VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT, VK_IMAGE_TILING_LINEAR and VK_IMAGE_VIEW_TYPE_CUBE_ARRAY.
+   The other two are errors. */
 enum
 {
 	USED_AS_STORAGE = 0x8, STORAGE_FORMAT = 0x2, TILING_LINEAR = 1, VIEW_OF_CUBES = 6,
@@ -23,7 +25,8 @@ EXPORT VkResult vkCreateImage(VkDevice d, const VkImageCreateInfo *i, const void
 {
 	VkResult r;
 	struct object *o;
-	uint32_t side = i->extent.width > i->extent.height ? i->extent.width : i->extent.height, chain = 1;
+	uint32_t const side = i->extent.width > i->extent.height ? i->extent.width : i->extent.height;
+	uint32_t longest, chain = 1;
 	FAIL_IF_ASKED(vkCreateImage);
 	if ((option_least || card_played) && (side > own_limits.maxImageDimension2D ||
 		i->arrayLayers > own_limits.maxImageArrayLayers || i->samples != VK_SAMPLE_COUNT_1_BIT))
@@ -59,13 +62,15 @@ EXPORT VkResult vkCreateImage(VkDevice d, const VkImageCreateInfo *i, const void
 	o->format = i->format;
 	o->width = i->extent.width;
 	o->height = i->extent.height;
+	o->slices = i->extent.depth;
 	o->levels = i->mipLevels;
 	o->layers = i->arrayLayers;
 	o->usage = i->usage;
 	o->flags = i->flags;
 	o->linear = i->tiling == TILING_LINEAR;
 	o->depth = i->format == VK_FORMAT_D24_UNORM_S8_UINT || i->format == VK_FORMAT_D32_SFLOAT_S8_UINT;
-	while (side >> chain)
+	/* The slice count halves at each mip level until it reaches one. Array layers stay the same. */
+	for (longest = side > o->slices ? side : o->slices; longest > 1; longest >>= 1)
 		chain++;
 	if (i->mipLevels > chain)
 		report("an image of more levels than its size has");
@@ -205,6 +210,7 @@ EXPORT VkResult vkCreateImageView(VkDevice d, const VkImageViewCreateInfo *i, co
 	pthread_mutex_lock(&watch_lock);
 	o = object_make(VIEW, *v);
 	o->image_handle = i->image;
+	o->parts = i->subresourceRange.aspectMask;
 	image = object_find(IMAGE, i->image);
 	if (image)
 	{
@@ -402,7 +408,8 @@ static int has_cached_coherent_host_memory(void)
 
 /* Check the allocation and the requested range. Record the mapping and where it ends.
    WATCH_HOLLOW can give the caller an allocation with no usable addresses when a memory
-   limit is exceeded. Mapping such an allocation succeeds with all address bits set. */
+   limit is exceeded. If the allocation passes the mapping checks, the watch returns success
+   with all address bits set. */
 EXPORT VkResult vkMapMemory(VkDevice d, VkDeviceMemory m, VkDeviceSize at, VkDeviceSize n, VkFlags f, void **p)
 {
 	struct object *o;
@@ -436,7 +443,14 @@ EXPORT VkResult vkMapMemory(VkDevice d, VkDeviceMemory m, VkDeviceSize at, VkDev
 		*p = (void *)(uintptr_t)-1;
 		return 0;
 	}
-	return real_vkMapMemory(d, m, at, n, f, p);
+	VkResult const result = real_vkMapMemory(d, m, at, n, f, p);
+	if (result == VK_SUCCESS)
+	{
+		pthread_mutex_lock(&watch_lock);
+		o->mapping = at ? NULL : *p;
+		pthread_mutex_unlock(&watch_lock);
+	}
+	return result;
 }
 
 EXPORT void vkUnmapMemory(VkDevice d, VkDeviceMemory m)
@@ -451,13 +465,18 @@ EXPORT void vkUnmapMemory(VkDevice d, VkDeviceMemory m)
 	else if (!o->mapped)
 		report("memory unmapped that is not mapped");
 	if (o)
+	{
 		o->mapped = 0;
+		o->mapping = NULL;
+	}
 	pthread_mutex_unlock(&watch_lock);
 	if (forward)
 		real_vkUnmapMemory(d, m);
 }
 
-/* Check mapped ranges and track visibility for WATCH_STALE.
+/* Check the mapped ranges, record the flush or invalidation for WATCH_STALE and pass the call to the driver.
+   Return REFUSED without calling the driver if an allocation is gone or not mapped.
+   Return VK_SUCCESS if the driver does not have the call.
    A flush makes the processor's writes visible to the card. An invalidation does the reverse. */
 static VkResult check_ranges(VkDevice d, uint32_t n, const VkMappedMemoryRange *r, int flush)
 {
@@ -504,19 +523,27 @@ EXPORT VkResult vkInvalidateMappedMemoryRanges(VkDevice d, uint32_t n, const VkM
 
 /* ---- WATCH_NODRAW: what stands in for the driver ---- */
 
-/* Estimate image storage at 16 bytes per texel. Allow as much again for all smaller mip levels. */
+/* Stand in for vkGetImageMemoryRequirements: give the image's size and alignment.
+   The size is an estimate of 16 bytes per texel, with as much again for all smaller mip levels.
+   record_requirements fills in the memory types. */
 void own_image_size(VkDevice d, VkImage i, VkMemoryRequirements *m)
 {
 	struct object *o;
 	pthread_mutex_lock(&watch_lock);
 	o = object_find(IMAGE, i);
-	m->alignment = 256;
-	m->size = o ? ((VkDeviceSize)o->width * o->height * o->layers * 16 * (o->levels > 1 ? 2 : 1) +
-		255) & ~(VkDeviceSize)255 : 256;
+	m->size = m->alignment = 256;
+	if (o)
+	{
+		VkDeviceSize const texels = (VkDeviceSize)o->width * o->height * o->slices * o->layers;
+		VkDeviceSize const bytes = texels * 16 * (o->levels > 1 ? 2 : 1);
+		m->size = (bytes + m->alignment - 1) & ~(m->alignment - 1);
+	}
 	pthread_mutex_unlock(&watch_lock);
 }
 
-/* a piece of memory's bytes, made when it is first mapped */
+/* Stand in for vkMapMemory: point *P at offset AT in bytes of the watch's own.
+   The bytes start as zero and are made when the memory is first mapped. vkFreeMemory frees them.
+   Return VK_ERROR_OUT_OF_HOST_MEMORY if the memory is gone or there is no room for the bytes. */
 VkResult own_bytes(VkDevice d, VkDeviceMemory m, VkDeviceSize at, VkDeviceSize n, VkFlags f, void **p)
 {
 	struct object *o;

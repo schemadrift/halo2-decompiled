@@ -32,14 +32,17 @@ enum
 	WIDTH = 640, HEIGHT = 480,
 	SCENES = 4,    /* of pass 1, each told apart from the others */
 	QUADS = 40,    /* over the whole window, in each scene */
-	MOST = 24      /* frames of pass 2 */
+	MOST = 24,     /* frames of pass 2 */
+	BETWEEN_FRAMES_US = 20000
 };
 
 static double const MIN_WAIT_MS = 10.0;
 
+/* Send the built-in program a color and a position at a pixel center.
+   set_colored_window_vertex uses the test program's pixel edges instead. */
 static void vertex(float x, float y, DWORD color)
 {
-	D3DDevice_SetVertexDataColor(9, color);
+	D3DDevice_SetVertexDataColor(TEST_COLOR_INPUT, color);
 	send_position(D3DVSDE_VERTEX, x, y);
 }
 
@@ -97,13 +100,14 @@ static void textured_quad(D3DTexture *texture)
 	D3DDevice_SetPixelShaderProgram(NULL);
 }
 
-/* the presented frame's bytes through a lock of the front buffer (every
-   queued draw is drawn first) */
+/* Return a checksum of the presented frame, one byte at a time, skipping row padding.
+   Locking the front buffer waits for all queued draws that touch it.
+   Return zero if there is no front buffer. */
 static DWORD shown_checksum(void)
 {
 	D3DSurface *front = NULL;
 	D3DLOCKED_RECT locked;
-	DWORD sum = 2166136261u;
+	DWORD sum = PORT_HASH32;
 	D3DDevice_GetBackBuffer(-1, D3DBACKBUFFER_TYPE_MONO, &front);
 	if (!front)
 		return 0;
@@ -112,7 +116,7 @@ static DWORD shown_checksum(void)
 	{
 		unsigned char const *row = (unsigned char const *)locked.pBits + y * locked.Pitch;
 		for (DWORD x = 0; x < WIDTH * 4; x++)
-			sum = (sum ^ row[x]) * 16777619u;
+			sum = checksum_step(sum, row[x]);
 	}
 	D3DSurface_UnlockRect(front);
 	D3DResource_Release(front);
@@ -152,7 +156,7 @@ static void present_pass(DWORD const sums[SCENES])
 	{
 		double began;
 		if (drawn)
-			usleep(20000);
+			usleep(BETWEEN_FRAMES_US);
 		scene(drawn % SCENES);
 		began = now_ms();
 		D3DDevice_Swap(0);
@@ -169,7 +173,9 @@ static void present_pass(DWORD const sums[SCENES])
 		shown_checksum() == sums[(drawn - 1) % SCENES]);
 }
 
-/* Check that only the texture in use has to wait and that the queued draw saw its original colour. */
+/* Check that only the texture in use has to wait and that the queued draw saw its original color.
+   Try up to eight times, until a wait is long enough to count or a pixel is wrong.
+   Each try reads four pixels of the textured quad, in column 150. */
 static void lock_pass(D3DSurface *back)
 {
 	D3DTexture *read = D3DDevice_CreateTexture2(64, 64, 1, 1, 0, D3DFMT_A8R8G8B8, D3DRTYPE_TEXTURE);
@@ -230,7 +236,7 @@ int main()
 	D3DDevice_GetDepthStencilSurface(&depth);
 	D3DDevice_SetRenderTarget(back, depth);
 	set_viewport(0, 0, WIDTH, HEIGHT);
-	use_game_program(game_program);
+	load_and_select_program(game_program);
 	set_window_registers(WIDTH, HEIGHT);
 	D3DDevice_SetRenderState(D3DRS_ZENABLE, 0);
 	D3DDevice_SetRenderState(D3DRS_ALPHABLENDENABLE, 1);

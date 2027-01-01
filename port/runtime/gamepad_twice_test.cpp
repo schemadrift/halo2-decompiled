@@ -15,7 +15,8 @@
 
    A second run ("taken", HALO2_PORT_TEST_MODE) has a program's pad beside the
    real one, which the program has closed to everybody else. test.py then looks
-   that the log does not ask the player to mend that. */
+   that the log does not ask the player to mend that. If /dev/mem is missing
+   or readable, the run skips the real pad and the log check. */
 
 #include "test.h"
 #include "test_root.h"
@@ -23,7 +24,6 @@
 #include "host_input.h"
 
 extern "C" int __cdecl close(int fd);
-extern "C" int __cdecl open(const char *path, int flags, ...);
 extern "C" char *__cdecl getenv(const char *name);
 extern "C" int __cdecl mkdir(const char *path, unsigned int mode);
 extern "C" int __cdecl unlink(const char *path);
@@ -36,16 +36,14 @@ typedef long long host_time;
 typedef long host_time;
 #endif
 extern "C" int __cdecl clock_gettime(int clock, host_time time[2]);
-extern "C" int __cdecl unlockpt(int fd);
-extern "C" int __cdecl ptsname_r(int fd, char *buffer, unsigned long size);
 extern "C" int __cdecl creat(const char *path, unsigned int mode);
 extern "C" int __cdecl access(const char *path, int mode);
 
-/* Linux open flags. */
-enum { HOST_O_RDWR = 02, HOST_O_NOCTTY = 0400 };
 enum { EV_SYN = 0, EV_KEY = 1, EV_ABS = 3, BTN_A = 0x130, BTN_B = 0x131, ABS_X = 0, ABS_HAT0Y = 0x11, WAITS = -2 };
 
-/* a stand-in: a socket's end, or the pty its descriptor names */
+/* A stand-in gamepad. One on a socket is known by FD, the backend's end,
+   which is -1 before it is plugged in. One on a pty is known by FILE, the
+   pty's path. */
 struct stand_in
 {
 	int fd;
@@ -69,30 +67,27 @@ static stand_in *pad_of(int fd)
 }
 
 #ifdef HOST_IOCTL
-#define TEST_PASTE2(a, b) a##b
-#define TEST_PASTE(a, b) TEST_PASTE2(a, b)
-extern "C" int __cdecl TEST_PASTE(__real_, HOST_IOCTL)(int fd, unsigned long request, void *argument);
-extern "C" int __cdecl TEST_PASTE(__wrap_, HOST_IOCTL)(int fd, unsigned long request, void *argument)
+extern "C" int __cdecl HOST_IOCTL_ANSWER(int fd, unsigned long request, void *argument)
 {
 	const unsigned long number = request & 0xffff, size = (request >> 16) & 0x3fff;
 	const stand_in *pad = pad_of(fd);
 	if (!pad)
-		return TEST_PASTE(__real_, HOST_IOCTL)(fd, request, argument);
-	if (number == 0x4502) /* who it is */
+		return HOST_IOCTL_REAL(fd, request, argument);
+	if (number == HOST_IOCTL_GET_ID)
 	{
 		unsigned short *id = (unsigned short *)argument;
 		id[0] = HOST_BUS_USB, id[1] = pad->vendor, id[2] = pad->product, id[3] = 1;
 		return 0;
 	}
-	if (number == 0x45a0) /* its events carry the steady clock */
+	if (number == HOST_IOCTL_SET_CLOCK) /* its events carry the steady clock */
 		return 0;
-	if (number == 0x4518 || number == 0x4521 || number == 0x4523) /* what is down, its keys, its axes */
+	if (number == HOST_IOCTL_GET_KEYS_DOWN || number == HOST_IOCTL_GET_KEY_BITS || number == HOST_IOCTL_GET_ABS_BITS)
 	{
 		unsigned char *bytes = (unsigned char *)argument;
 		test_fill(bytes, 0, size);
-		if (number == 0x4521)
+		if (number == HOST_IOCTL_GET_KEY_BITS)
 			bytes[BTN_A / 8] = 0xff;
-		if (number == 0x4523)
+		if (number == HOST_IOCTL_GET_ABS_BITS)
 			bytes[0] = 0xff, bytes[ABS_HAT0Y / 8] = 3;
 		return (int)size;
 	}
@@ -100,7 +95,10 @@ extern "C" int __cdecl TEST_PASTE(__wrap_, HOST_IOCTL)(int fd, unsigned long req
 }
 #endif
 
-/* a stand-in that is not plugged in yet */
+/* Adds a stand-in that is not plugged in yet. Through plug, the backend takes
+   28de:11ff, the numbers of the pad Steam makes, for a program's pad and any
+   other numbers for a real one. For a pad in the searched folder the kernel's
+   list counts too (lay_down). */
 static stand_in *make(unsigned short vendor, unsigned short product)
 {
 	stand_in *pad = &g_pads[g_pad_count++];
@@ -143,8 +141,9 @@ static void send(stand_in *pad, unsigned short type, unsigned short code, long v
 	write(pad->end, events, sizeof(events));
 }
 
-/* Collects insertions in g_in and removals in g_out for up to MOST
-   milliseconds. Returns true if both masks match WANT_IN and WANT_OUT
+/* Collects insertions in g_in and removals in g_out. Each poll counts
+   as two milliseconds toward MOST. A mask has a bit for each port, the first port's the
+   lowest. Returns true if both masks match WANT_IN and WANT_OUT
    exactly. Stops at the first match unless both wanted masks are zero.
    The caller can inspect both masks even when the result is false. */
 static DWORD g_in, g_out;
@@ -162,13 +161,13 @@ static bool told(DWORD want_in, DWORD want_out, long most)
 	}
 	return g_in == want_in && g_out == want_out;
 }
-/* whether the game is told of nothing, until long after a press was read */
+/* whether the game is told of no insertions or removals in 75 polls */
 static bool nothing_told(void)
 {
 	return told(0, 0, 150);
 }
 
-/* whether the game reads A as down (or up) in a port, at most three seconds */
+/* whether the game reads A as down (or up) in a port in up to 1,500 tries */
 static bool a_in(int port, bool down)
 {
 	HANDLE pad = XInputOpen(XDEVICE_TYPE_GAMEPAD, port, XDEVICE_NO_SLOT, NULL);
@@ -184,16 +183,28 @@ static bool a_in(int port, bool down)
 	return right;
 }
 
-/* whether the game's next read of a port has A down and the one after it up:
-   the press was over before the pad had the port */
+/* Whether the game reads A down once in a port and then up. The press was
+   over before the pad had the port. */
 static bool one_press_in(int port)
 {
 	HANDLE pad = XInputOpen(XDEVICE_TYPE_GAMEPAD, port, XDEVICE_NO_SLOT, NULL);
-	XINPUT_STATE first, second;
-	const bool read = pad && SUCCEEDED(XInputGetState(pad, &first)) && SUCCEEDED(XInputGetState(pad, &second));
+	bool down = false;
+	int presses = 0;
+	/* The driver reports the gamepad first and hands the press over a moment later. */
+	for (int i = 0; pad && i < 100 && !(presses && !down); i++)
+	{
+		XINPUT_STATE state;
+		if (!SUCCEEDED(XInputGetState(pad, &state)))
+			break;
+		const bool now_down = state.Gamepad.bAnalogButtons[0] == 0xff;
+		presses += now_down && !down;
+		down = now_down;
+		if (!presses)
+			Sleep(2);
+	}
 	if (pad)
 		XInputClose(pad);
-	return read && first.Gamepad.bAnalogButtons[0] == 0xff && second.Gamepad.bAnalogButtons[0] == 0;
+	return presses == 1 && !down;
 }
 
 static bool plays(int port)
@@ -230,22 +241,23 @@ static void made_folders(const char *root)
 	setenv("HALO2_PORT_INPUT_DIR", path, 1);
 }
 
-/* a pad among the devices, a pty: its name there, and its PLACE by the
-   kernel's list */
+/* Puts a pad among the devices the backend searches. Links NAME in
+   dev/input to a new pty, and NAME in the kernel's list to PLACE, by which
+   the backend tells a program's pad from a real one. */
 static void lay_down(const char *root, stand_in *pad, const char *name, const char *place)
 {
 	char path[300];
-	pad->end = open("/dev/ptmx", HOST_O_RDWR | HOST_O_NOCTTY);
-	unlockpt(pad->end);
-	ptsname_r(pad->end, pad->file, sizeof(pad->file));
+	pad->end = open_test_terminal(pad->file, sizeof(pad->file));
 	snprintf(path, sizeof(path), "%s/sys/class/input/%s", root, name);
 	symlink(place, path);
 	snprintf(path, sizeof(path), "%s/dev/input/%s", root, name);
 	symlink(pad->file, path);
 }
 
-/* the search finds a program's device by the kernel's list, and takes it
-   after the real ones whatever their numbers */
+/* Lays down three pads for the search to find: event3, which a program made,
+   and event5 and event7, which are real, one with a cable and one without.
+   The search has to take the program's pad after the real ones, though its
+   number is the lowest. */
 static void searched(const char *root)
 {
 	static const struct { const char *name, *place; } kinds[3] = {
@@ -266,6 +278,9 @@ static void searched(const char *root)
 static bool closed(const char *root)
 {
 	static const char *const parts[] = {"", "/device", "/device/capabilities"};
+	/* the gamepad's buttons and axes as the kernel lists them: hexadecimal
+	   words the size of the reader's long, the lowest codes in the last word
+	   (port_evdev_told_bit) */
 	static const struct { const char *name, *text; } told[2] = {
 		{"key", sizeof(host_time) == 8 ? "7cdb000000000000 0 0 0 0\n" : "7cdb0000 0 0 0 0 0 0 0 0 0\n"}, {"abs", "3003f\n"}};
 	char path[300];
@@ -296,7 +311,7 @@ static int run_taken(const char *root)
 		printf("NOTE unreadable: not tried, the host has no device that this user may not read\n");
 	XInitDevices(0, NULL);
 	TEST_CHECK(g_call, "a program's pad plays beside the real one that it has closed", told(1, 0, 6000));
-	Sleep(5000); /* (the log names a closed pad after three seconds, where it does) */
+	Sleep(5000); /* No warning should appear even after the three-second grace period. */
 	printf("done %s\n", test_failures ? "with failures" : "ok");
 	return test_failures != 0;
 }
@@ -318,12 +333,14 @@ static void check_search(void)
 	told(0, 3, 6000);
 }
 
-/* Steam's copy, known by its numbers, beside the pad it is of */
+/* Checks that Steam's copy, known by its numbers, gets no port beside its
+   real pad as long as the real pad shares its presses. Both stay plugged in
+   for check_another_pad. */
 static void check_copy(stand_in *pad, stand_in *copy)
 {
 	const int port = plug(pad), waits = plug(copy);
 	TEST_CHECK(g_call, "a pad plays, and its copy has no port", port == 0 && waits == WAITS && told(1, 0, 3000));
-	long t = now() + 3000; /* (ahead, so that no pause of this test makes a press late) */
+	long t = now() + 3000; /* (three seconds ahead to allow for pauses in this test) */
 	for (int i = 0; i < 20; i++)
 		both(pad, copy, t + i * 200, 4 + i % 3);
 	TEST_CHECK(g_call, "twenty presses that both have bring no second player", a_in(0, false) && nothing_told());
@@ -384,7 +401,7 @@ static void matching_press(stand_in *pad, stand_in *copy, long start, int round,
    the copy's port so the player keeps playing there. */
 static void check_distances(stand_in *pad, stand_in *copy)
 {
-	const long t = now() + 3000; /* (ahead, so that no pause of this test makes a press late) */
+	const long t = now() + 3000; /* (three seconds ahead to allow for pauses in this test) */
 	/* Stay within the 150 ms matching window but vary the delay by
 	   more than the 40 ms spread allowed for a copy. */
 	enum { delay_range_ms = 140 };
@@ -402,8 +419,10 @@ static void check_distances(stand_in *pad, stand_in *copy)
 	told(0, 2, 3000);
 }
 
-/* a program's pad with no real one there. Each comes back to the port it had:
-   the program's to the second, the real one to the first */
+/* Checks a program's pad with no real one there, then a real one that comes
+   before and one that comes after the program's has been pressed. Each comes
+   back to the port it had: the program's to the second, the real one to the
+   first. Ends with check_distances on the two. */
 static void check_program_first(void)
 {
 	stand_in *copy = make(0x28de, 0x11ff), *pad = make(0x045e, 0x02ea);
@@ -424,8 +443,9 @@ static void check_program_first(void)
 }
 
 /* Checks that a silent pad makes room for a program's pad and gets another
-   port on its own first press. IN_PORT records which pad has each port at
-   the end. */
+   port on its own first press. KEPT is the silent pad, as one is that a
+   program keeps for itself, and SHOWN is the program's pad. IN_PORT records
+   which pad has each port at the end. */
 static void check_kept(stand_in *in_port[4])
 {
 	stand_in *kept = make(0x045e, 0x02ea), *shown = make(0x28de, 0x11ff);
@@ -456,8 +476,9 @@ static void check_full(stand_in *in_port[4])
 	in_port[1] = fifth;
 }
 
-/* a pad of another model in a port where one has played, and a program that keeps
-   it for itself */
+/* Checks that a new pad counts as silent in a port where a pad of another
+   model has played, so it makes room for a program's pad too. KEPT and SHOWN
+   are as in check_kept. Unplugs the four pads in IN_PORT first. */
 static void check_kept_after_another(stand_in *in_port[4])
 {
 	send(in_port[0], EV_KEY, BTN_A, 1, now());
@@ -477,8 +498,9 @@ static void check_kept_after_another(stand_in *in_port[4])
 
 /* Checks that the real pad takes its copy's port and the friend's pad
    keeps its own. The copy plays first. The friend's pad connects next,
-   then the real pad. The friend presses at the same time as the player
-   for a few rounds. */
+   then the real pad. The friend's press comes 3 ms after the player's
+   in each round the test reaches from 9 to 13, counted from 0, since
+   the backend decides at the twelfth matching press in a row (PORT_EVDEV_COPY_SHARES). */
 static void check_friend(void)
 {
 	stand_in *asleep = make(0x045e, 0x0b20), *copy = make(0x28de, 0x11ff), *friends = make(0x045e, 0x0b13), *pad = make(0x045e, 0x0b20);
@@ -493,7 +515,7 @@ static void check_friend(void)
 	const DWORD copy_mask = g_in;
 	const int friend_port = plug(friends), real_port = plug(pad);
 	ready = ready && copy_mask && friend_port >= 0 && real_port >= 0 && told(1u << friend_port | 1u << real_port, 0, 3000);
-	const long t = now() + 3000; /* (ahead, so that no pause of this test makes a press late) */
+	const long t = now() + 3000; /* (three seconds ahead to allow for pauses in this test) */
 	DWORD in = 0, out = 0;
 	for (int i = 0; i < 200 && !(in && out); i++)
 	{

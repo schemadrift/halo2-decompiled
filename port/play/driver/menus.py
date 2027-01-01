@@ -7,7 +7,7 @@ import struct
 from driver import levels, watches
 from driver.levels import later
 
-MENU_LEVELS = ("easy", "normal", "heroic", "legendary")
+MENU_DIFFICULTIES = ("easy", "normal", "heroic", "legendary")
 # What the menus option asks for: a new profile's first level; the saved game of a kept profile; the level its level
 # list opens on; the campaign for new players on one copy, as many as the players option says; and the same for kept
 # profiles
@@ -28,6 +28,8 @@ MENUS = {TITLE: ("title screen", "start-button", None), PROFILES: ("choose profi
 SHARED_NAMES = {SIGN_IN: "sign-in", NEW_PROFILE: "the new profile", LOBBY: "lobby", SETTINGS: "lobby's settings"}
 # Split-screen campaign steps in order, each (screen, gamepad, button, target row).
 # Skip the "difficulty" steps unless a difficulty is requested. Skip the "level" steps unless resume names a level.
+# As a target row, "difficulty" and "level" mean the requested entry on the screen that lists them, and no row in the
+# lobby. "difficulty 1" and "level 0" mean rows 1 and 0 of the lobby's settings.
 # In the lobby the two entries sit side by side. A d-pad press moves focus to another widget.
 SharedStep = collections.namedtuple("SharedStep", "screen pad button row")
 SHARED_TITLE = tuple(SharedStep(*step) for step in (
@@ -63,6 +65,11 @@ def shared_steps(players):
     return SHARED_TITLE + sign_in + SHARED_LOBBY
 
 
+def difficulty_row(difficulty):
+    """Return the row to select, or None to leave the difficulty unchanged."""
+    return MENU_DIFFICULTIES.index(difficulty) if difficulty else None
+
+
 def shared_row(goal):
     """The row of the level a goal belongs to in the list that the lobby of a shared campaign offers (its first is the
     third level), or None for no goal."""
@@ -80,7 +87,19 @@ def in_front(reads):
 
 
 class Menus:
-    """The way from the title to the play. What it keeps is in s["menu"], times in seconds of the run."""
+    """The way from the title to the play. What it keeps is in s["menu"], times in seconds of the run.
+
+    "screen" is the number of the screen in front and "since" when its time began to count. "at" starts the wait
+    before another menu step. That wait restarts when the runtime reports the press. "row_at" starts the wait
+    after a row adjustment, a shared dialog answer or a solo row timeout. "presses" counts menu step presses,
+    including retries but excluding row adjustments and shared dialog answers. "tries" counts solo step presses
+    on this screen. "moves" counts row adjustments on this screen. Solo play sets it to MOVES_MOST when the row
+    stays unreadable past the wait. "late" is
+    True once the keyboard for a new profile came up where a kept one was to be chosen.
+    For shared play "step" is the index of the present step, and "made_on" the (screen, focus) at its press, None
+    before it.
+    "line" is the script line of the last command. "waits" is since when its report is awaited, "made" the ticks of
+    the first and the last look after the report, and "seen" how many of those looks showed a new tick."""
 
     def press_menus(self, seconds, tick, reads):
         """One look at the menus: the press of the screen in front once it is up, its list's focus brought to its row
@@ -98,7 +117,10 @@ class Menus:
             self.press_alone(m, seconds, tick, reads, way, difficulty)
 
     def move_menu_row(self, m, seconds, focus, want, prefix=""):
-        """Return the focused row and whether to wait for a reading or a d-pad move before selecting."""
+        """Tap the d-pad once if the focus is not on the row want.
+        Return (the focused row, whether to wait before selecting). Wait after a tap, and for up to ROW_WAIT seconds
+        while the row cannot be read. If want is None, leave the focus alone. Make at most MOVES_MOST taps on one
+        screen. prefix names the gamepad in the script line."""
         if want is None:
             return None, False
         row = self.menu_row(focus)
@@ -131,8 +153,7 @@ class Menus:
                 screen == TITLE and (tick or 0) < MENU_TITLE or seconds - m["at"] < MENU_AGAIN or \
                 seconds - m["row_at"] < 1.0:
             return
-        want = (MENU_LEVELS.index(difficulty) if difficulty else None) if rows == "difficulty" else rows and \
-                rows[MENU_WAYS.index(way)]
+        want = difficulty_row(difficulty) if rows == "difficulty" else rows and rows[MENU_WAYS.index(way)]
         row, waiting = self.move_menu_row(m, seconds, focus, want)
         if waiting:
             return
@@ -152,11 +173,7 @@ class Menus:
         """Follow the shared menu steps, skipping screens already passed. A press completes when the screen
         changes. For a d-pad press, a change of focus also counts."""
         order, shared = shared_row(self.o["resume"]), shared_steps(self.o["players"])
-        steps = [step for step in shared if (difficulty or not str(step.row).startswith("difficulty")) and
-                 (order is not None or not str(step.row).startswith("level"))]
-        if kept:        # (each takes the list's second row: it leaves out a profile that is signed in already)
-            steps = [step._replace(row=1) if step.screen == PROFILES else step for step in steps
-                     if step.screen not in (KEYBOARD, NEW_PROFILE)]
+        steps = self.steps_to_take(shared, order, difficulty, kept)
         screen, focus = in_front(reads)
         if screen != m["screen"]:
             m.update(screen=screen, since=seconds, row_at=-1e9, moves=0)
@@ -168,11 +185,8 @@ class Menus:
                 m.update(step=m["step"] + 1, made_on=None, at=-1e9)
         up, in_menus = seconds - m["since"] >= MENU_SHOWN, reads.get(watches.GAME_STATE) == watches.MENU_STATE
         if in_menus and screen in MENUS and all(screen != step.screen for step in shared):
-            if up and seconds - m["row_at"] >= MENU_AGAIN:          # (a dialog, or the question whether to sign in)
-                name, button, _ = MENUS[screen]
-                m["row_at"] = seconds
-                self.log("%.1f s: %s (screen 0x%x): %s" % (seconds, name, screen, button))
-                m["line"] = self.send(["+0 tap %s" % button])
+            if up and seconds - m["row_at"] >= MENU_AGAIN:
+                self.answer_dialog(m, seconds, screen)
             return
         k = m["step"]
         if m["made_on"] is None and k < len(steps) and steps[k].screen != screen and up:
@@ -184,8 +198,8 @@ class Menus:
             return
         m["step"] = k
         _, pad, button, want = steps[k]
-        want = {"difficulty 1": 1, "difficulty": MENU_LEVELS.index(difficulty) if difficulty and screen == DIFFICULTIES
-                else None, "level 0": 0, "level": order if screen == LEVEL_LIST else None}.get(want, want)
+        want = {"difficulty 1": 1, "difficulty": difficulty_row(difficulty) if screen == DIFFICULTIES else None,
+                "level 0": 0, "level": order if screen == LEVEL_LIST else None}.get(want, want)
         word = "pad %d " % pad if pad > 1 else ""
         row, waiting = self.move_menu_row(m, seconds, focus, want, word)
         if waiting:
@@ -197,9 +211,29 @@ class Menus:
             if again else ""))
         m["line"] = self.send(["+0 %stap %s" % (word, button)])
 
+    @staticmethod
+    def steps_to_take(shared, order, difficulty, kept):
+        """The steps of the shared menus that this run needs: without those for the difficulty or the level if it gives
+        none, and with kept profiles without the screens that make one."""
+        steps = [step for step in shared if (difficulty or not str(step.row).startswith("difficulty")) and
+                 (order is not None or not str(step.row).startswith("level"))]
+        if not kept:
+            return steps
+        # (each takes the list's second row: it leaves out a profile that is signed in already)
+        return [step._replace(row=1) if step.screen == PROFILES else step for step in steps
+                if step.screen not in (KEYBOARD, NEW_PROFILE)]
+
+    def answer_dialog(self, m, seconds, screen):
+        """Press the known button of a screen that is no step of the way: a dialog, or the question whether to sign in."""
+        name, button, _ = MENUS[screen]
+        m["row_at"] = seconds
+        self.log("%.1f s: %s (screen 0x%x): %s" % (seconds, name, screen, button))
+        m["line"] = self.send(["+0 tap %s" % button])
+
     def menu_taken(self, m, seconds, tick):
         """Return True when the next press can safely follow the last one.
         Once the runtime reports the last press, wait for two observed tick changes or MENU_PASS ticks.
+        End the wait early if the tick is unreadable or falls below the first tick after the report.
         This keeps presses from spilling onto the next screen at low frame rates. Give up waiting for
         an unreported press after MENU_LOST seconds."""
         if m.get("line") is None or self.made_line is None:

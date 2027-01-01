@@ -9,7 +9,7 @@
 #include <stdlib.h>
 
 /* Each queue holds one second. The game sends 20 ms blocks in batches
-   about 83 ms apart. The first batch holds only 60 ms. To cover delays,
+   about 83 ms apart. The first batch can hold just 60 ms. To cover delays,
    playback starts when the queue holds its lead or the first sample has
    waited that long. The initial lead of 120 ms covers one batch interval
    and one game frame.
@@ -149,9 +149,12 @@ static void catch_up(struct talker *t, unsigned frames)
     t->next_cut = quiet ? voice_join : voice_speech_cut_interval;
 }
 
-/* The queue is dry. In the middle of a word its last 10 ms are played
-   backwards as they fade, so that the sound neither stops at a step nor
-   says anything new. */
+/* Ends a talk whose queue ran dry in the block that starts at NOW, and empties
+   the queue. If the last 20 ms were speech, a word broke off. Then the next
+   lead grows, and the last 10 ms go into TAIL to be played backwards as they
+   fade, so that the sound neither stops at a step nor says anything new. After
+   a quiet ending the next lead shrinks. The ring keeps samples that have been
+   played, so the last 20 ms are there even if the queue held less. */
 static void run_dry(struct talker *t, uint64_t now)
 {
     t->broken = spoken(t, loudness(t, t->held + voice_capacity - voice_block, voice_block));
@@ -325,9 +328,10 @@ static unsigned mix_tail(struct talker *t, struct sound_pair *rendered, unsigned
     return from + count;
 }
 
-/* The frame of this block in which a talker that waits begins, FRAMES when
-   it goes on waiting: once it holds its lead, or once its first sample has
-   waited that long. */
+/* Starts a waiting talker once it holds its lead, or once its first sample has
+   waited that long. Gives the frame of this block at which it begins, or FRAMES
+   if it goes on waiting. If its last talk broke off in the middle of a word, the
+   new sound fades in over 5 ms. */
 static unsigned start_when_ready(struct talker *t, uint64_t now, unsigned frames)
 {
     unsigned from = 0, lead = voice_lead_least + t->extra_lead_samples;
@@ -357,7 +361,7 @@ static unsigned start_when_ready(struct talker *t, uint64_t now, unsigned frames
 static unsigned mix_held(struct talker *t, struct sound_pair *rendered, unsigned from, unsigned frames, int *dry)
 {
     /* frames until every held sample has played, as sound_mix_span counts
-       them; the last sample is held until its end, as a one-shot's is */
+       them; the last sample is held until its end */
     uint64_t end = (uint64_t)t->held * frame_unit;
     uint64_t remaining = 1 + (end - t->phase - 1) / step;
     unsigned count = frames - from;
@@ -387,7 +391,7 @@ static unsigned mix_held(struct talker *t, struct sound_pair *rendered, unsigned
    Route the result as a mono game voice with no 3D settings and no input
    buffer of its own. Its bins lead to the speakers, the rooms' shared
    send or the input buffers that receive them. Its levels glide as a
-   game voice's do. A new talk starts at its own levels. */
+   game voice's do. After a gap in routing, a new talk starts at its own levels. */
 static void mix_talker(struct talker *t, struct sound_mix *mix, uint64_t now, unsigned frames)
 {
     struct sound_pair rendered[sound_block_frames];

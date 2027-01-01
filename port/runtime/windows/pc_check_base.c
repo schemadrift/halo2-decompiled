@@ -1,6 +1,6 @@
 /* port/runtime/windows/pc_check_base.c supplies the functions that the parts of check-pc.exe share.
    Start with result to see how a part sends its findings. The next sections cover names safe to
-   print in the report, the game's folders and read-only access to the Windows registry.
+   print in the report, the game's folders (where the saves are says saves_folder.c) and read-only access to the Windows registry.
    pc_check.h declares the shared functions. */
 
 #include "pc_check.h"
@@ -8,9 +8,11 @@
 
 /* ---- results ---- */
 
-/* a part's result, on its pipe */
+/* the C library's call that formats a va_list, for result */
 int __cdecl _vsnprintf(char *buffer, size_t size, const char *format, va_list values);
 
+/* Writes a part's result to its pipe as one line: RESULT_MARK, KIND, a space
+   and the text. A text that does not fit the line is cut. */
 void result(char kind, const char *format, ...)
 {
 	char line[2400];
@@ -87,7 +89,7 @@ int holds(const char *text, const char *name)
 	return 0;
 }
 
-/* four numbers with dots between them */
+/* whether text holds four numbers with dots between them, as a network address has */
 static int holds_address(const char *text)
 {
 	for (; *text; text++)
@@ -162,74 +164,11 @@ const char *outside_words(char *to, size_t size, const char *from)
 
 /* ---- folders ---- */
 
-/* Writes the folder containing this program in the character encoding the game uses.
-   The startup manifest selects UTF-8 on Windows 10 version 1903 and later.
-   Returns 0 on success or -1 if the path cannot be read, does not fit or contains
-   a character the encoding cannot represent. */
-int own_folder(char *folder, size_t size)
-{
-	port_wide wide[1024];
-	unsigned long length = GetModuleFileNameW(NULL, wide, 1024);
-	char *end;
-	int lost = 0;
-	if (!length || length >= 1024 ||
-		!WideCharToMultiByte(0, 0, wide, -1, folder, (int)size, NULL, GetACP() == UTF_8 ? NULL : &lost) || lost)
-		return -1;
-	for (end = folder + strlen(folder); end > folder && *end != '\\' && *end != '/'; end--)
-		;
-	*end = 0;
-	return 0;
-}
-
-/* Returns the path to settings.txt in the saves folder the game uses when a player starts it.
-   Returns NULL if HALO2_PORT_ROOT is set or the path cannot be built. The runtime then
-   chooses the path itself. It reads the file before main. The individual checks report
-   their findings, including problems with the file. */
-const char *__cdecl port_settings_place(void)
-{
-	static char path[PATH_ROOM + 32];
-	char folder[PATH_ROOM];
-	return !port_setting("HALO2_PORT_ROOT") && saves_folder(folder, sizeof(folder)) >= 0 &&
-		snprintf(path, sizeof(path), "%s\\settings.txt", folder) < (int)sizeof(path) ? path : NULL;
-}
-
-/* (the player's copy can be the image of the disc: port/runtime/disc_files.h) */
-int is_folder(const char *path)
-{
-	struct port_disc_status status;
-	return port_disc_look(path, &status) == 0 && status.is_folder;
-}
-
+/* whether a path names a file, inside the image of a disc too, as is_folder (saves_folder.c) */
 int is_file(const char *path)
 {
 	struct port_disc_status status;
 	return port_disc_look(path, &status) == 0 && status.is_file;
-}
-
-int port_root_folder(char *folder, size_t size); /* port/runtime/paths.c */
-
-/* Writes the saves folder path and returns the source of that path.
-   SAVES_NAMED means HALO2_PORT_ROOT, SAVES_BESIDE means drives beside the program
-   and SAVES_USERS means the user's application data folder.
-   Returns -1 if the path cannot be obtained, is too long or contains a character
-   the process cannot represent. */
-int saves_folder(char *folder, size_t size)
-{
-	const char *set = port_setting("HALO2_PORT_ROOT");
-	char own[PATH_ROOM];
-	int i;
-	if (set && *set)
-		return snprintf(folder, size, "%s", set) < (int)size ? SAVES_NAMED : -1;
-	if (own_folder(own, sizeof(own)) != 0 || snprintf(folder, size, "%s\\drives", own) >= (int)size)
-		return -1;
-	if (is_folder(folder))
-		return SAVES_BESIDE;
-	if (port_root_folder(folder, size) != 0)
-		return -1;
-	for (i = 0; folder[i]; i++)
-		if (folder[i] == '/')
-			folder[i] = '\\';
-	return SAVES_USERS;
 }
 
 /* Describes the saves folder without naming the player, in words that fit after "in". */
@@ -271,16 +210,17 @@ unsigned long attributes(const char *path)
 	return GetFileAttributesW(wide);
 }
 
-/* the game's program beside this one, halo2-port.exe, else a link's own
-   image-LIBRARY.exe (an older build's file may lie beside the newer one):
-   1, 0 when there is none, or -1 when the folder cannot be listed */
+/* Finds the game's program beside this one: halo2-port.exe, or else an
+   image-LIBRARY.exe, the name that port/link.py gives a Windows program.
+   (An older build's file may lie beside the newer one.) Returns 1, 0 when
+   there is none, or -1 when the folder cannot be listed. */
 int find_image(char *image, size_t size)
 {
 	char own[PATH_ROOM];
 	DIR *folder;
 	struct dirent *entry;
 	*image = 0;
-	if (own_folder(own, sizeof(own)) != 0 || !(folder = opendir(own)))
+	if (port_host_program_folder(own, sizeof(own)) != 0 || !(folder = opendir(own)))
 		return -1;
 	while ((entry = readdir(folder)) != NULL)
 	{
@@ -327,6 +267,8 @@ struct settings_calls
 	long (__stdcall *close)(void *key);
 };
 
+/* Returns the registry's calls, or NULL if one of them cannot be found.
+   They are looked up at the first use. */
 static const struct settings_calls *settings(void)
 {
 	static struct settings_calls calls;
@@ -396,7 +338,8 @@ int setting_at(int of_pc, const char *key, const char *name, unsigned long index
 	*text = 0;
 	if (file_name && *file_name)
 	{
-		/* the test's settings, their letters as Windows gives them */
+		/* The test's file in place of the registry. Each line is HKCU|key|name|text or HKLM|key|name|text in UTF-8.
+		   The text is made wide first, so value_text gets its letters as Windows gives them. */
 		static char line[SETTING_ROOM];
 		static port_wide letters_of_line[SETTING_ROOM];
 		char start[400];

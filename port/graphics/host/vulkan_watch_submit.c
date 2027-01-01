@@ -16,7 +16,7 @@ enum
 {
 	NOT_READY = 1,                       /* VK_NOT_READY: a fence whose work is not over */
 	SUBMISSION_BUFFERS = 2,
-	HELD_BACK_MOST = 16, ASKED_MOST = 40 /* WATCH_LAZY: so many submissions, and so many questions after their fences */
+	HELD_BACK_MOST = 16, ASKED_MOST = 40 /* WATCH_LAZY: the most submissions held back, and the most fence checks before they go */
 };
 
 void check_outside_pass(char const *what)
@@ -25,7 +25,9 @@ void check_outside_pass(char const *what)
 		report("%s inside a pass", what);
 }
 
-/* one thread at a time records commands and gives them to the card */
+/* Take commands_lock and then watch_lock for the call NAME. leave_commands releases both.
+   Only one thread at a time may record commands and give them to the card. If another thread
+   is doing so, report the call and wait for that thread. */
 void enter_commands(char const *name)
 {
 	if (pthread_mutex_trylock(&commands_lock))
@@ -36,6 +38,8 @@ void enter_commands(char const *name)
 	pthread_mutex_lock(&watch_lock);
 }
 
+static int frame_in_pass;   /* The frame pass flag saved while recording the other buffer. */
+
 /* Locks command recording and sets up the watch for a command in this buffer.
    The card runs the second buffer we record before the frame's buffer, so the watch hides
    the frame's open render pass until leave_commands restores it. */
@@ -45,7 +49,7 @@ void enter_buffer(char const *name, VkCommandBuffer c)
 	into_buffer_ahead = c != frame_commands;
 	if (into_buffer_ahead)
 	{
-		pass_of_frame = in_pass;
+		frame_in_pass = in_pass;
 		in_pass = 0;
 	}
 }
@@ -53,7 +57,7 @@ void enter_buffer(char const *name, VkCommandBuffer c)
 void leave_commands(void)
 {
 	if (into_buffer_ahead)
-		in_pass = pass_of_frame;
+		in_pass = frame_in_pass;
 	into_buffer_ahead = 0;
 	pthread_mutex_unlock(&watch_lock);
 	pthread_mutex_unlock(&commands_lock);
@@ -70,9 +74,11 @@ static struct
 	uint32_t count;
 	VkFence fence;
 } held_back[HELD_BACK_MOST];
+int held_back_count;
 static int status_asked;
 
-/* Send all queued submissions to the real driver in order. Return the last error, or 0. */
+/* Send all queued submissions in order. WATCH_NODRAW skips the real driver.
+   Return the last error, or 0. */
 VkResult submissions_let_go(void)
 {
 	int i, n = held_back_count;
@@ -164,7 +170,8 @@ static int submission_refused(uint32_t n, VkSubmitInfo const *s, VkFence fence)
 	return refused;
 }
 
-/* Marks the fence and command buffers pending, even if WATCH_LAZY delays the submission. */
+/* Marks the fence and command buffers pending under the current submission number and moves on to the next
+   number, even if WATCH_LAZY delays the submission. A call that brings only a fence keeps the number. */
 static void submission_out(uint32_t n, VkSubmitInfo const *s, VkFence fence)
 {
 	uint32_t const buffers = followed_buffers(n, s);
@@ -205,7 +212,9 @@ static void submission_hold_back(VkQueue q, uint32_t n, VkSubmitInfo const *s, V
 	held_back[held_back_count++].fence = fence;
 }
 
-/* Checks a submission, notes it and gives it to the driver, unless the device is lost, hangs or keeps it back. */
+/* Checks a submission, records it and gives it to the driver.
+   A requested failure, a lost device or a refused submission stops the call before recording.
+   A hang or WATCH_NODRAW prevents delivery to the driver. WATCH_LAZY delays delivery. */
 EXPORT VkResult vkQueueSubmit(VkQueue q, uint32_t n, const VkSubmitInfo *s, VkFence fence)
 {
 	VkResult r = 0;
@@ -310,6 +319,14 @@ EXPORT VkResult vkResetFences(VkDevice d, uint32_t n, const VkFence *f)
 	return real_vkResetFences(d, n, f);
 }
 
+/* With watch_lock held, retire work through the submission covered by this fence, if pending. */
+static void retire_fence_submission(VkFence fence)
+{
+	struct object *o = object_find(FENCE, fence);
+	if (o && o->pending)
+		submissions_end(o->submission);
+}
+
 /* Wait for the fences and retire their submissions when the driver returns success.
    The watch then treats every listed fence as finished, even when the caller asks
    to wait for any one of them. After WATCH_HANG_MS expires, a simulated wait
@@ -341,18 +358,16 @@ EXPORT VkResult vkWaitForFences(VkDevice d, uint32_t n, const VkFence *f, VkBool
 	pthread_mutex_lock(&watch_lock);
 	submissions_let_go();
 	pthread_mutex_unlock(&watch_lock);
-	/* A run with a hang gives the device a second. A driver that draws on the processor can take longer for a frame on a
-	   busy PC, and is waited for here: only the hang may use the second up. */
+	/* With WATCH_HANG set, wait until the host's driver is done, however often its wait times out.
+	   Such a run can give the backend a short limit on its waits (HALO2_PORT_VULKAN_WAIT). A driver that draws
+	   on the processor can take longer for a frame on a busy PC, and only the simulated hang may use the limit up. */
 	do
 		r = real_vkWaitForFences(d, n, f, all, t);
 	while (r == VK_TIMEOUT && getenv("WATCH_HANG"));
 	pthread_mutex_lock(&watch_lock);
-	for (i = 0; !r && i < n; i++)
-	{
-		struct object *o = object_find(FENCE, f[i]);
-		if (o && o->pending)
-			submissions_end(o->submission);
-	}
+	if (r == VK_SUCCESS)
+		for (i = 0; i < n; i++)
+			retire_fence_submission(f[i]);
 	pthread_mutex_unlock(&watch_lock);
 	return r;
 }
@@ -360,7 +375,6 @@ EXPORT VkResult vkWaitForFences(VkDevice d, uint32_t n, const VkFence *f, VkBool
 EXPORT VkResult vkGetFenceStatus(VkDevice d, VkFence f)
 {
 	VkResult r;
-	struct object *o;
 	FAIL_IF_ASKED(vkGetFenceStatus);
 	FAIL_IF_LOST();
 	if (device_hangs)
@@ -374,9 +388,8 @@ EXPORT VkResult vkGetFenceStatus(VkDevice d, VkFence f)
 	if (held_back_count && ++status_asked > ASKED_MOST)
 		submissions_let_go();
 	r = real_vkGetFenceStatus(d, f);
-	o = object_find(FENCE, f);
-	if (!r && o && o->pending)
-		submissions_end(o->submission);
+	if (r == VK_SUCCESS)
+		retire_fence_submission(f);
 	pthread_mutex_unlock(&watch_lock);
 	return r;
 }

@@ -2,26 +2,43 @@
    software path. Start with the four calls in pixel_test.cpp's main, in order: draw_large_triangles,
    draw_filtered_texels, draw_blends and draw_texture_formats.
    The test has no independently calculated frame for these draws. read_frame reads the backend's pixels.
-   frame_apart compares them with the pixels in memory. They must match exactly except when the card does
-   the blending itself, where draw_blends allows up to four steps per channel in the comparison run. */
+   frame_apart compares them with the pixels in memory. With HALO2_PORT_GRAPHICS_CHECK=1 those are the
+   software path's. In a Vulkan run without it, a lock brings the backend's own pixels to memory, and test.py
+   compares the checksums that read_frame prints with those of the other runs.
+   The pixels must match exactly except when the card does the blending itself, where draw_blends allows up to
+   four steps per channel in the comparison run. */
 #ifndef PORT_GRAPHICS_PIXEL_TEST_RANDOM_H
 #define PORT_GRAPHICS_PIXEL_TEST_RANDOM_H
 
 #include "pixel_test_stages.h"    /* sample_address_modes */
-#include "test_scenes.h"    /* next_scene_seed and use_game_program */
+#include "test_scenes.h"    /* next_scene_seed */
 
-/* a cleared frame, drawn on through the game's own vertex program with every test and the blend off */
-static void begin_plain_frame(void)
+/* Clear the frame to black and disable fog, culling and the depth, alpha and stencil tests. */
+static void clear_random_frame(void)
 {
 	clear(0xff000000);
-	use_game_program(game_program);
-	D3DDevice_SetRenderState(D3DRS_ALPHABLENDENABLE, 0);
-	D3DDevice_SetRenderState(D3DRS_COLORWRITEENABLE, WRITE_ALL);
+	D3DDevice_SetRenderState(D3DRS_FOGENABLE, 0);
 	D3DDevice_SetRenderState(D3DRS_ZENABLE, 0);
 	D3DDevice_SetRenderState(D3DRS_CULLMODE, 0);
-	D3DDevice_SetRenderState(D3DRS_FOGENABLE, 0);
 	D3DDevice_SetRenderState(D3DRS_ALPHATESTENABLE, 0);
 	stencil_mode(0);
+}
+
+/* Use the game's built-in vertex program and write all four channels without blending. */
+static void begin_plain_frame(void)
+{
+	clear_random_frame();
+	load_and_select_program(game_program);
+	D3DDevice_SetRenderState(D3DRS_ALPHABLENDENABLE, 0);
+	D3DDevice_SetRenderState(D3DRS_COLORWRITEENABLE, WRITE_ALL);
+}
+
+/* Save the pixels read back and present the frame. present prints the saved copy's checksum
+   so frame_tests.py can check the frame file. */
+static void keep_frame_and_present(void)
+{
+	memcpy(g_expected, g_read, g_width * g_height * 4);
+	present();
 }
 
 /* Count pixels with any color in the frame just read back, ignoring alpha. */
@@ -34,20 +51,13 @@ static unsigned long count_lit_pixels(void)
 	return lit;
 }
 
-/* 300 triangles, their corners up to 2,600 pixels outside the window, on sixteenths of a pixel, each at its own w. Each
-   triangle adds 6 to one colour part, so a pixel that one path covers and the other does not is 6 apart */
+/* Draws 300 large triangles, checks that the backend and the software path cover the same pixels, and presents the
+   frame. The corners lie on sixteenths of a pixel, up to 2,600 pixels outside the window, each at its own w. Each
+   triangle adds 6 to one color channel, so a pixel that one path covers and the other does not is 6 apart. */
 static void draw_large_triangles(void)
 {
-	clear(0xff000000);
-	D3DDevice_SetRenderState(D3DRS_FOGENABLE, 0);
-	D3DDevice_SetRenderState(D3DRS_ZENABLE, 0);
-	D3DDevice_SetRenderState(D3DRS_CULLMODE, 0);
-	D3DDevice_SetRenderState(D3DRS_ALPHATESTENABLE, 0);
-	D3DDevice_SetRenderState(D3DRS_ALPHABLENDENABLE, 1);
-	D3DDevice_SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ONE);
-	D3DDevice_SetRenderState(D3DRS_DESTBLEND, D3DBLEND_ONE);
-	D3DDevice_SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
-	stencil_mode(0);
+	clear_random_frame();
+	enable_additive_blend();
 	plain_program(0, VERTEX_COLOR_REGISTER);
 	enum { MARGIN = 2600 };
 	DWORD seed = 20261213u;
@@ -72,9 +82,7 @@ static void draw_large_triangles(void)
 	TEST_CHECK("pixel", "300 large triangles (corners up to 2,600 pixels outside the window, each at its own w) "
 		"cover most of the window, and the frame the backend drew is the software path's pixel for pixel",
 		apart == 0 && covered > g_width * g_height / 2);
-	/* what was read back becomes the test's copy, whose checksum test.py compares across runs */
-	memcpy(g_expected, g_read, g_width * g_height * 4);
-	present();
+	keep_frame_and_present();
 }
 
 /* fills a level of SIZE by SIZE texels, a row every PITCH bytes (0: as the lock says), each word the next random one */
@@ -109,7 +117,8 @@ enum { FILTER_LEFT = 20, FILTER_TOP = 16, FILTER_STEP = 76, FILTER_SIDE = 64 };
 
 /* A row of draw_filtered_texels, a quad for each address mode. Rows 0 and 1 are magnified, 2 and 3 minified (levels 1 and
    2 weighed), all through the linear filters; row 4 is read through the point filters, magnified and minified in turns;
-   row 5 reads the linear texture. The alpha test is on in every second row */
+   row 5 reads the linear texture, whose texels lie in rows, through the linear filters. The alpha test is on in every
+   second row */
 static void draw_filtered_row(int row, D3DTexture *levels, D3DTexture *linear)
 {
 	float const y = (float)(FILTER_TOP + FILTER_STEP * row);
@@ -161,12 +170,12 @@ static void check_filtered_frame(void)
 		apart == 0 && kept_out > 1000 && drawn > 1000);
 }
 
-/* Random texels read between their centres, through the linear and the point filters, under the four address modes,
+/* Random texels read between their centers, through the linear and the point filters, under the four address modes,
    magnified and minified, with the alpha test on in half the rows.
 
-   A pixel steps 37/64 of a texel, or 2 5/16 texels where the texture is minified. Both paths get exactly these places,
-   and the filter's weights are sixty-fourths. So a weighed byte often lies half-way between two steps, where a filter
-   that rounds in its own way lands on the other side */
+   A pixel steps 37/64 of a texel, or 2 5/16 texels where the texture is minified. Both paths get exactly these places.
+   In the magnified rows the linear filter's weights along each axis are multiples of 1/128. A weighed byte can lie
+   halfway between two steps, where a filter that rounds in its own way lands on the other side */
 static void draw_filtered_texels(void)
 {
 	begin_plain_frame();
@@ -182,10 +191,9 @@ static void draw_filtered_texels(void)
 	sampler_states(0, D3DTEXF_POINT);
 	read_frame();
 	check_filtered_frame();
-	memcpy(g_expected, g_read, g_width * g_height * 4);
 	D3DResource_Release(levels);
 	D3DResource_Release(linear);
-	present();
+	keep_frame_and_present();
 }
 
 /* Return the left edge of a quad in the blend and format tests. Both grids have eight 64 x 64 quads per row. */
@@ -271,13 +279,12 @@ static void draw_blends(void)
 	unsigned long apart = frame_apart(&most);
 	/* where the host device blends, its unit rounds in steps of its own */
 	TEST_CHECK("pixel", "random sources blended over random ground under every blend factor and operation, "
-		"the blend colour and a colour write mask among them: the frame the backend drew is the software "
+		"the blend color and a color write mask among them: the frame the backend drew is the software "
 		"path's pixel for pixel where the shaders blend themselves (at most a few steps apart where the "
 		"card blends)",
 		g_checking && !port_vulkan_blending_shapes() ? most <= 4 : apart == 0);
-	memcpy(g_expected, g_read, g_width * g_height * 4);
 	D3DResource_Release(random);
-	present();
+	keep_frame_and_present();
 }
 
 /* Whether each texel of a quad read through the point filter covers four pixels each way, and the texels differ */
@@ -295,7 +302,7 @@ static bool texels_four_pixels_wide(int quad)
 	return differ;
 }
 
-/* Device format codes from g_texture_hardware_format_table. Y is grey, AY8 uses it for alpha too. */
+/* Device format codes from g_texture_hardware_format_table. Y is gray, AY8 uses it for alpha too. */
 enum
 {
 	SWIZZLED_A8 = 0x19, SWIZZLED_Y8 = 0x00, SWIZZLED_AY8 = 0x01, SWIZZLED_A8Y8 = 0x1a,
@@ -304,7 +311,7 @@ enum
 	LINEAR_A8 = 0x1f, LINEAR_Y8 = 0x13, LINEAR_AY8 = 0x1b, LINEAR_A8Y8 = 0x20,
 	LINEAR_RGB565 = 0x11, LINEAR_ARGB1555 = 0x10, LINEAR_XRGB8888 = 0x1e
 };
-static DWORD const random_formats[] = {
+static constexpr DWORD random_formats[] = {
 	SWIZZLED_A8, SWIZZLED_Y8, SWIZZLED_AY8, SWIZZLED_A8Y8,
 	SWIZZLED_RGB565, SWIZZLED_ARGB1555, SWIZZLED_ARGB4444, SWIZZLED_XRGB8888, D3DFMT_A8R8G8B8,
 	FORMAT_DXT1, FORMAT_DXT3, FORMAT_DXT5, FORMAT_P8,
@@ -314,11 +321,14 @@ static DWORD const random_formats[] = {
 };
 enum
 {
-	SWIZZLED_FORMATS = 13, FORMAT_COUNT = sizeof(random_formats) / sizeof(random_formats[0]),
+	FRACTION_FORMATS = 13, FORMAT_COUNT = sizeof(random_formats) / sizeof(random_formats[0]),
 	FORMAT_QUADS = 2 * FORMAT_COUNT, MIN_AVERAGE_LIT_PER_QUAD = 64 * 60
 };
+static_assert(random_formats[FRACTION_FORMATS - 1] == FORMAT_P8 && random_formats[FRACTION_FORMATS] == LINEAR_A8,
+	"The formats in rows follow all others");
 
-/* Fill the palette first so the textures continue the same random sequence. */
+/* Create a palette of random colors. The caller releases it.
+   Call this before making the textures, which continue the same random sequence. */
 static D3DPalette *make_random_palette(DWORD &seed)
 {
 	D3DPalette *palette = D3DDevice_CreatePalette2(D3DPALETTE_256);
@@ -332,7 +342,8 @@ static D3DPalette *make_random_palette(DWORD &seed)
 	return palette;
 }
 
-/* Fill every byte of a 16 x 16 texture, including row padding. Each compressed row holds four rows of texels. */
+/* Create a 16 x 16 texture in this format and fill it with random bytes, including row padding. The caller releases
+   it. Each compressed row holds four rows of texels. */
 static inline __attribute__((always_inline)) D3DTexture *fill_random_format_texture(DWORD format, DWORD &seed)
 {
 	bool const block = format == FORMAT_DXT1 || format == FORMAT_DXT3 || format == FORMAT_DXT5;
@@ -355,8 +366,8 @@ static inline __attribute__((always_inline)) void draw_format_pair(int n, D3DPal
 	D3DTexture *texture = fill_random_format_texture(format, seed);
 	D3DDevice_SetTexture(0, (D3DBaseTexture *)texture);
 	D3DDevice_SetPalette(0, format == FORMAT_P8 ? palette : NULL);
-	/* a linear texture's coordinates are in texels, a swizzled one's in fractions of its size */
-	float const scale = n >= SWIZZLED_FORMATS ? 1.0f : 1.0f / 16.0f;
+	/* Swizzled and block-compressed textures use fractions of the size. Linear textures use texels. */
+	float const scale = n < FRACTION_FORMATS ? 1.0f / 16.0f : 1.0f;
 	sampler_states(0, D3DTEXF_POINT, D3DTADDRESS_WRAP);
 	set_text_registers(0.25f * scale, 0.25f * scale);
 	glyph(grid_quad_x(2 * n), grid_quad_y(2 * n), 64.0f, 64.0f, 0.0f, 0.0f, 0xffffffff);
@@ -405,9 +416,8 @@ static void draw_texture_formats(void)
 	sampler_states(0, D3DTEXF_POINT);
 	read_frame();
 	check_format_frame();
-	memcpy(g_expected, g_read, g_width * g_height * 4);
 	D3DResource_Release(palette);
-	present();
+	keep_frame_and_present();
 }
 
 #endif

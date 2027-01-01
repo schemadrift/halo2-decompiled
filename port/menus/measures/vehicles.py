@@ -5,9 +5,9 @@ import math
 import struct
 
 from measures.game import (
-    ASSAULT, CARRIED_POSITION, CTF, NEAR_BY, NEAR_RULES, ODDBALL, Level, carries_something, player_at, read_game,
-    settings_of, unit_of)
-from measures.layout import CONTROL, CONTROL_FIRST, CONTROL_SIZE, ENGINE, PROBE_MOST, SCENARIO, TICKS
+    ASSAULT, CTF, NEAR_BY, NEAR_RULES, ODDBALL, Level, carries_something, player_at, read_game,
+    read_game_and_player, settings_of, unit_of)
+from measures.layout import ENGINE, PROBE_MOST, SCENARIO, TICKS
 from measures.level_things import VEHICLE, header_offset
 from measures.places import CHOICES, PLACES, PLACE_SIZE, STATES_AT, STATE_SIZE, respawn_seconds
 from measures.profile import INTERACT, angle_between
@@ -18,13 +18,14 @@ OBJECT_KIND_AT = 3  # Byte offset of the kind in level_things.OBJECT_HEADER.
 OBJECT_CARRIER, PLACE_LEFT, PLACE_AT = 0x14, 0x10, 0x40    # what carries an object; a place's rules and its middle
 # a vehicle's: the unit that drives it, and the one that fires its weapon
 SEATS = (0x248, "driver"), (0x24c, "gunner")
-# and the setting that lets it drive (game_engine_carrier_barred_from_vehicles)
+# by game type, the setting that lets the carrier of a flag, bomb or ball drive (game_engine_carrier_barred_from_vehicles)
 RIDES = {CTF: 0x39, ASSAULT: 0x42, ODDBALL: 0x2e}
 
 
 class Vehicle:
     """Track a vehicle and its spawn point. The game records the respawn countdown and the time
-    the vehicle has spent abandoned, both in seconds. A zero countdown means no timer is running."""
+    the vehicle has spent abandoned, both in seconds. A zero countdown means no timer is running.
+    self.first is the index of the object that stood there when this record was made. now() gives the current one."""
 
     def __init__(self, level, index):
         self.index, self.mem, engine = index, level.mem, read_word(level.mem, level.at(ENGINE))
@@ -78,9 +79,10 @@ OFFER, OFFERS_SEAT, SEATS_LISTED, SEAT_SIZE, STEERS = 0x6c, (4, 5, 6), 0x1cc, 0x
 
 def offered(probe, level):
     """The seat the game offers the step's player: (its object, whether it steers), or None where it offers none."""
-    base = read_word(probe.mem, probe.at(CONTROL))
-    raw = read_block(probe.mem, base and base + CONTROL_FIRST + probe.pad * CONTROL_SIZE + OFFER, 8)
-    kind, seat, index = struct.unpack("<hhi", raw) if raw else (0, 0, -1)
+    raw = probe.control_record()
+    if raw is None:
+        return None
+    kind, seat, index = struct.unpack_from("<hhi", raw, OFFER)
     if kind not in OFFERS_SEAT or index == -1:
         return None
     tag = read_word(probe.mem, level.object(index))
@@ -92,8 +94,9 @@ def offered(probe, level):
 def comes_back(wait, begun, moved_off, free, left):
     """Return the earliest expected replacement tick, or None if neither timer applies.
     WAIT is the respawn delay in seconds from tick BEGUN. A negative WAIT disables replacement.
-    FREE is the last tick the vehicle was occupied or someone was nearby. If it moved more than ten units
-    (MOVED_OFF), abandonment can trigger replacement once the time since FREE exceeds LEFT seconds."""
+    FREE is the last tick the test player was in or near the vehicle. If it moved more than ten units
+    (MOVED_OFF), abandonment can trigger replacement once the time since FREE exceeds LEFT seconds.
+    A zero LEFT disables the abandonment timer."""
     if wait < 0:
         return None
     ways = [] if begun is None else [max(begun + wait * TICKS, free)]
@@ -130,6 +133,7 @@ class Boarding:
         self.tried, self.side, self.first = 0, None, 0.0
         self.steps_off = False                      # whether it goes to where its way up to the vehicle begins
         # Track progress on this approach in game ticks and across approaches to this vehicle in real seconds.
+        # closest is (distance, tick) for this approach, near is (distance, real time) for this vehicle.
         self.begun, self.closest = 0, (math.inf, 0)
         self.near = math.inf, probe.now
 
@@ -140,27 +144,27 @@ class Boarding:
 
     def run(self, longest, look=None):
         """The way into a vehicle, with LONGEST seconds to start approaches: a generator of waits. LOOK(vehicle) is
-        called before each step towards it."""
+        called before each step toward it."""
         probe, walker, late = self.probe, self.walker, self.probe.now + longest
         walker.patient = True
         while probe.now < late and not self.drives() and not (self.total and self.tries >= self.total):
             mine = self.level.carried(self.unit())
-            if mine and self.vehicle is None and not self.choose(mine[CARRIED_POSITION]):
+            if mine and self.vehicle is None and not self.choose(mine.position):
                 if not self.refused and probe.now - self.waits_since > 15:
                     break
                 # (a game's first moments have none yet; and once each was tried, they are tried again)
                 self.refused.clear()
                 yield probe.ticks(10)
                 continue
-            there = (self.level.place(self.vehicle.first) if self.vehicle and is_there(self.level, self.vehicle.first)
-                     else None)
+            there = (self.level.position_of(self.vehicle.first)
+                     if self.vehicle and is_there(self.level, self.vehicle.first) else None)
             if not mine or there is None:
                 self.vehicle = self.vehicle if there else None
                 yield probe.ticks(10)
                 continue
             if look:
                 look(self.vehicle)
-            yield from self.come_nearer(mine[CARRIED_POSITION], there)
+            yield from self.come_nearer(mine.position, there)
             yield probe.ticks(3)
         walker.stop()
         walker.patient = False
@@ -171,7 +175,7 @@ class Boarding:
         Otherwise set self.vehicle to None and return False."""
         places = [Vehicle(self.level, p.index) for p in self.level.places(CHOICES)
                   if p.stands is not None and p.index not in self.refused]
-        places = [v for v in places if v.is_vehicle() and math.dist(self.level.place(v.first), v.home) < 1]
+        places = [v for v in places if v.is_vehicle() and math.dist(self.level.position_of(v.first), v.home) < 1]
         self.vehicle = min(places, key=lambda v: math.dist(v.home, mine) + FLOORS_APART * abs(v.home[2] - mine[2]),
                            default=None)
         if self.vehicle:
@@ -185,7 +189,8 @@ class Boarding:
 
     def come_nearer(self, mine, there):
         """Guide the player from MINE toward the vehicle at THERE for one step.
-        Try a seat when the game offers the driver's seat or the vehicle blocks the approach.
+        Try the driver's seat when the game offers it. A blocked approach also counts as an attempt,
+        but the player presses the button then only with a TOTAL attempt limit.
         Give up on the vehicle if the player makes no progress for NO_NEARER seconds."""
         probe, walker = self.probe, self.walker
         far, bearing = math.dist(there[:2], mine[:2]), math.atan2(mine[1] - there[1], mine[0] - there[0])
@@ -267,9 +272,11 @@ TRIED_LEAST = 3         # how many tries a carrier needs for its staying out to 
 
 def board_vehicle(probe, times):
     """Give a flag, bomb or ball carrier up to TIMES attempts to drive while keeping the objective.
-    With the game's RIDES setting off, the carrier may sit as a passenger but may neither drive nor fire
-    the vehicle's weapon (game_engine_carrier_barred_from_vehicles)."""
-    me, got, began = player_at(probe), read_game(probe.mem, probe.at), probe.tick
+    With the game's RIDES setting off, the weapon's driver and gunner seat restrictions apply
+    (game_engine_carrier_barred_from_vehicles). The test allows a passenger seat but expects the carrier
+    to stay out of the driver's and gunner's seats."""
+    got, me = read_game_and_player(probe)
+    began = probe.tick
     values, engine = settings_of(got)
     lets, had = bool(values.get(RIDES.get(engine))), carries_something(got, me)
     way = Boarding(probe, Level(probe), Walker(probe, probe.pad), lambda: unit_of(probe, me), times, times)
@@ -295,7 +302,8 @@ class DrivenAway:
         self.near_by, = struct.unpack("<f", read_block(
             probe.mem, read_word(probe.mem, self.level.rules + NEAR_RULES) + NEAR_BY, 4))
         self.vehicle, self.far = None, 0.0
-        # Record the countdown's first tick and duration, and the first change of object index (tick, index).
+        # Record the tick and seconds left at the first positive countdown for the original vehicle,
+        # and the first change of object index (tick, index).
         # An empty place (-1) counts as a change even before another vehicle appears.
         self.wait_began = self.wait_asked = self.first_change = None
         self.free_since = probe.tick                            # since when nobody is near the old one
@@ -307,7 +315,7 @@ class DrivenAway:
         """Track the spawn point and return the original vehicle's current position, or None once it is gone."""
         one, level, tick = vehicle or self.vehicle, self.level, self.probe.tick
         current_index, wait, _ = one.now()
-        original_position = level.place(one.first) if is_there(level, one.first) else None
+        original_position = level.position_of(one.first) if is_there(level, one.first) else None
         mine = level.carried(self.unit())
         if current_index != one.first:
             self.first_change = self.first_change or (tick, current_index)
@@ -316,7 +324,7 @@ class DrivenAway:
         if original_position:
             self.far = max(self.far, math.dist(original_position, one.home))
             if (sits_in(level, self.unit()) == one.first or
-                    mine and math.dist(original_position, mine[CARRIED_POSITION]) < self.near_by):
+                    mine and math.dist(original_position, mine.position) < self.near_by):
                 self.free_since = tick
         return original_position
 
@@ -348,10 +356,10 @@ class DrivenAway:
         late = probe.tick + 45 * TICKS
         while probe.tick < late and self.first_change is None:
             at, mine = self.observe_vehicle(), level.carried(self.unit())
-            if at is None or mine and math.dist(at, mine[CARRIED_POSITION]) > self.near_by + 3:
+            if at is None or mine and math.dist(at, mine.position) > self.near_by + 3:
                 break
             if mine:
-                position = mine[CARRIED_POSITION]
+                position = mine.position
                 way = [m - a for m, a in zip(position[:2], at[:2])]
                 size = math.hypot(*way) or 1.0
                 goal = tuple(m + 8 * w / size for m, w in zip(position[:2], way)) + (position[2],)
@@ -368,7 +376,7 @@ class DrivenAway:
     def await_next(self, wait, seconds, late):
         """Watch for the first change of object at the spawn point, even if the point becomes empty.
         Stop at the real-time deadline LATE or 20 game seconds past the expected tick, whichever comes first.
-        If WAIT gives no expected tick, allow 12 game seconds past the longer of the map's delay SECONDS
+        If due(WAIT) gives no expected tick, allow 12 game seconds past the longer of the map's delay SECONDS
         and the abandonment delay, still subject to LATE."""
         while self.first_change is None and self.probe.now < late:
             due = self.due(wait)
@@ -383,7 +391,8 @@ class DrivenAway:
             yield self.probe.ticks(5)
 
     def since(self, tick):
-        """A TICK in seconds after the wait began, and with nobody near."""
+        """Return TICK in words for a verdict: the seconds since the wait began, if it did, and the seconds since
+        somebody was last near the old vehicle."""
         return "%safter %.1f s with nobody near" % (
             "" if self.wait_began is None else "%.1f s after the wait began, " % ((tick - self.wait_began) / TICKS),
             (tick - self.free_since) / TICKS)
@@ -417,7 +426,7 @@ class DrivenAway:
     def place_verdict(self):
         """Where the next one stands, and whether the old one is still there."""
         one = self.vehicle
-        new, kept = Level(self.probe).place(self.first_change[1]), is_there(self.level, one.first)
+        new, kept = Level(self.probe).position_of(self.first_change[1]), is_there(self.level, one.first)
         expected = "gone" if one.remove_old_vehicle else "where it was left"
         distance = math.dist(new, one.home) if new is not None else None
         seen = "%.1f units from it" % distance if new else "nothing there"
@@ -427,8 +436,9 @@ class DrivenAway:
 
 
 def drive_vehicle(probe, units):
-    """The player at the step's gamepad goes to a nearby vehicle at its place, favoring its own height, gets in, drives it
-    UNITS away, gets out and leaves it: when the next one comes to the place, and what becomes of the old one."""
+    """Check when a new vehicle comes to a place whose own was driven UNITS away, and what becomes of the old one.
+    The player at the step's gamepad goes to a nearby vehicle at its place, favoring its own height, gets in, drives it
+    away, gets out and leaves it."""
     began, late = probe.tick, probe.now + PROBE_MOST - FINAL_CHECK_SECONDS
     away = DrivenAway(probe, player_at(probe))
     way = Boarding(probe, away.level, away.walker, away.unit)

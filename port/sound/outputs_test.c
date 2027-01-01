@@ -35,7 +35,8 @@
    A numbered frame i holds i's low 15 bits on the left, the rest on the right.
    Options before the mode:
      pieces N       Write up to N numbered frames at a time, as the mixer
-                    does during modulation (modulation.c).
+                    can do when checking for packet callbacks during
+                    pitch modulation (stream.c).
      silent         Replace the samples with zeros. Use only with stereo
                     output. The zero buffer holds two samples per frame,
                     so do not combine this option with six.
@@ -60,8 +61,9 @@ static int stopped, silent;
 static unsigned piece = block; /* the numbered frames of one write, at most */
 
 #ifdef __linux__
-/* The program is linked so that its own reads of a clock come to the wrapper
-   below; the test's own times are the real clock's. */
+/* Reads the real clock, by which now_us times the test. The program is linked
+   so that all other reads of a clock go to __wrap___clock_gettime64 below,
+   which the steps wall and nap set ahead. */
 int __real___clock_gettime64(clockid_t which, struct timespec *now);
 #define real_gettime __real___clock_gettime64
 #else
@@ -72,6 +74,13 @@ int __real___clock_gettime64(clockid_t which, struct timespec *now);
 static uint64_t timespec_us(struct timespec time)
 {
     return (uint64_t)time.tv_sec * 1000000u + (unsigned long)(time.tv_nsec / 1000);
+}
+
+/* Converts a sleep duration in microseconds to seconds and nanoseconds. */
+static struct timespec timespec_from_us(uint64_t us)
+{
+    struct timespec duration = {(time_t)(us / 1000000), (long)(us % 1000000) * 1000};
+    return duration;
 }
 
 #ifdef _WIN32
@@ -87,7 +96,7 @@ int __wrap_port_host_nanosleep(const struct timespec *wait, struct timespec *lef
     if (!us)
         return __real_port_host_nanosleep(wait, left);
     uint64_t ticks = (timespec_us(*wait) + us - 1) / us;
-    struct timespec whole = {(time_t)(ticks * us / 1000000), (long)(ticks * us % 1000000) * 1000};
+    struct timespec whole = timespec_from_us(ticks * us);
     return __real_port_host_nanosleep(&whole, left);
 }
 #endif
@@ -101,7 +110,7 @@ static uint64_t now_us(void)
 
 static void sleep_us(unsigned long us)
 {
-    struct timespec pause = {(time_t)(us / 1000000), (long)(us % 1000000) * 1000};
+    struct timespec pause = timespec_from_us(us);
     nanosleep(&pause, NULL);
 }
 
@@ -148,7 +157,8 @@ static int start_limit(unsigned long seconds)
 
 #ifdef __linux__
 /* "wall" sets the wall clock's lead in seconds. Each "nap" adds an hour
-   to the steady clock at the specified real time in microseconds.
+   to the steady clock from the moment when that clock, without any nap, reaches
+   nap_at in microseconds.
    Keep earlier naps so the output thread never sees the clock go back. */
 static long wall_ahead;
 enum { most_naps = 8, nap_s = 3600 };
@@ -195,8 +205,8 @@ static void numbered(unsigned long first, unsigned long count, unsigned long spr
 {
     int16_t stereo[2 * block];
     uint64_t start = spread_us ? now_us() : 0;
-    unsigned long blocks = (count + piece - 1) / piece;
-    unsigned long share_us = blocks ? spread_us / blocks : 0;
+    unsigned long pieces = (count + piece - 1) / piece;
+    unsigned long share_us = pieces ? spread_us / pieces : 0;
     unsigned long done = 0;
     while (count) {
         unsigned frames = count < piece ? (unsigned)count : piece;
@@ -237,8 +247,9 @@ static void six(unsigned long count)
    incomplete. Otherwise it returns 1 even if the output stops. */
 static int replay(const char *path, int paced)
 {
+    enum { stereo_header_bytes = 44 };
     FILE *file = fopen(path, "rb");
-    unsigned char header[44];
+    unsigned char header[stereo_header_bytes];
     int16_t stereo[2 * block];
     if (!file || fread(header, 1, sizeof(header), file) != sizeof(header)) {
         printf("NO FILE\n");
@@ -249,7 +260,7 @@ static int replay(const char *path, int paced)
     unsigned long sent = 0;
     uint64_t start = now_us();
     size_t frames;
-    while ((frames = fread(stereo, 4, block, file)) > 0) {
+    while ((frames = fread(stereo, 2 * sizeof(*stereo), block, file)) > 0) {
         if (paced)
             sleep_until_us(start + (uint64_t)(sent / frames_per_ms) * 1000);
         put(stereo, (unsigned)frames);
@@ -260,8 +271,8 @@ static int replay(const char *path, int paced)
     return 1;
 }
 
-/* Count complete frames, splitting off whole milliseconds so even a
-   64-bit microsecond count fits when multiplied by the rate. */
+/* Returns how many whole frames play in ELAPSED microseconds. It splits off
+   the whole milliseconds first, so that the product does not overflow. */
 static unsigned long frames_for_elapsed_us(unsigned long elapsed)
 {
     return elapsed / 1000 * frames_per_ms + elapsed % 1000 * frames_per_ms / 1000;
@@ -429,9 +440,10 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "six") && argc > 2 && sound_output_channels() == 6)
         six(strtoul(argv[2], NULL, 10));
     else if (!strcmp(argv[1], "gap")) {
-        numbered(0, 4800, 0);
+        enum { burst_frames = 100 * frames_per_ms };
+        numbered(0, burst_frames, 0);
         sleep_us(300000);
-        numbered(4800, 4800, 0);
+        numbered(burst_frames, burst_frames, 0);
     } else
         ok = 0;
     report_writes();

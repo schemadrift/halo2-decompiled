@@ -24,7 +24,7 @@ def kept_frames(play, kept):
     frames, before = [], None
     for number, second, path, why in kept:
         try:
-            counts, rows = play.frame_numbers(path), play.bmp_pixels(path)[2]
+            counts, rows = play.picture_counts(path), play.bmp_pixels(path)[2]
         except (OSError, ValueError):
             continue
         counts.update({"number": number, "second": second, "file": os.path.relpath(path, ROOT), "why": why,
@@ -44,8 +44,8 @@ def output(run_dir, name):
         return ""
 
 
-def thread_lines(lines):
-    """Summarise thread starts and exits from (run second, line) pairs.
+def thread_summary(lines):
+    """Summarize thread starts and exits from (run second, line) pairs.
     Count all events, peak and remaining threads, and stack sizes in KB. Keep the first THREAD_ROWS_KEPT
     events as [second, event, thread ID, is main, stack low, stack top]."""
     got = {"rows": [], "new": 0, "ended": 0, "most at once": 0, "main": None, "running": [], "stacks": {}}
@@ -54,8 +54,11 @@ def thread_lines(lines):
         m = THREAD_LINE_RE.match(line.strip())
         if not m:
             continue
-        kind, main = m.group(1), bool(m.group(3))
-        thread, low, top = (None if x is None else "0x" + x for x in m.group(2, 4, 5))
+        kind, thread, main_mark, low, top = m.groups()
+        main = bool(main_mark)
+        thread = "0x" + thread
+        if low:
+            low, top = "0x" + low, "0x" + top
         if len(got["rows"]) < THREAD_ROWS_KEPT:
             got["rows"].append([None if second is None else round(second, 1), kind, thread, main, low, top])
         got[kind] += 1
@@ -73,9 +76,12 @@ def thread_lines(lines):
     return got
 
 
-def summarise(run_dir, settings, places, letters, script_steps, status, harness_stop, reader_lines, started,
+def summarize(run_dir, settings, places, letters, script_steps, status, harness_stop, reader_lines, started,
               launched, progress, code=None, record=None):
     """Build the report summary from the run's output, exit status and frame progress.
+    letters is port/play's MapLetters, which puts a letter in the place of each map's name. places names
+    addresses by the image's map. harness_stop is the harness's reason for ending the run, or None.
+    code and record are the image's code and the host's fault record for find_stop(), or None.
     reader_lines holds (time, text) pairs from stderr, including the runtime's gamepad notes.
     Run seconds start when the harness reads the call to main (started), or at process launch
     (launched) if that line never arrives. progress holds (run second, frame number) pairs."""
@@ -112,7 +118,7 @@ def summarise(run_dir, settings, places, letters, script_steps, status, harness_
            "start-up values": "not found" if LOADER_MISSING_TEXT in errs + outs else
            "asked for" if settings.get("xbe") else "not asked for",
            "output": {"standard output lines": len(stdout_lines), "standard error lines": len(errs.splitlines())}}
-    threads = thread_lines([(when - origin, line) for when, line in reader_lines])
+    threads = thread_summary([(when - origin, line) for when, line in reader_lines])
     if threads["rows"]:
         got["threads"] = threads
     return got

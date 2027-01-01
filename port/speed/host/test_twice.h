@@ -6,7 +6,7 @@
    plain way, call test_make and save the result with test_keep_first.
    Select the way under test and call test_make again. Each call restores
    the initial color and depth buffers and clears the counts. Use
-   test_colour_differs and test_depth_differs to compare the results. */
+   test_color_differs and test_depth_differs to compare the results. */
 
 #ifndef PORT_SPEED_TEST_TWICE_H
 #define PORT_SPEED_TEST_TWICE_H
@@ -73,7 +73,7 @@ static void test_keep_first(void)
 	memcpy(test_depth_first, test_depth, sizeof(test_depth_first));
 }
 
-static int test_colour_differs(void)
+static int test_color_differs(void)
 {
 	return memcmp(test_first, test_target, sizeof(test_first)) != 0;
 }
@@ -83,22 +83,21 @@ static int test_depth_differs(void)
 	return memcmp(test_depth_first, test_depth, sizeof(test_depth_first)) != 0;
 }
 
-enum { TEST_ADDRESS_MIRROR = 2 };
-
 /* Set the magnification filter, usually match it for minification, then choose level filtering and bias. */
 static inline __attribute__((always_inline)) void test_set_filters(struct port_sampler *s, DWORD magnification)
 {
 	s->mag_filter = magnification;
-	s->min_filter = test_next(4) ? s->mag_filter : D3DTEXF_POINT + D3DTEXF_LINEAR - s->mag_filter;
+	s->min_filter = test_next(4) ? magnification : magnification == D3DTEXF_POINT ? D3DTEXF_LINEAR : D3DTEXF_POINT;
 	s->mip_reads = s->mip_levels > 1 && test_next(4);
 	s->mip_filter = s->mip_reads ? D3DTEXF_POINT + test_next(2) : D3DTEXF_NONE;
 	s->lod_bias = test_next(3) ? 0.0f : 3.0f * test_part() - 0.5f;
 }
 
-/* Build one of four color programs. Way 0 combines the four texels,
-   the first color and constants for both color and alpha. Way 1 uses
-   no texel alpha. Way 2 returns the first texel's color with alpha 1.
-   Way 3 uses the second color and the texels' alphas.
+/* Build one of four color programs. WAY is its number, 0 to 3. Program 0
+   combines the four texels, the first color and constants for both color
+   and alpha. Program 1 uses no texel alpha. Program 2 returns the first
+   texel's color with alpha 1. Program 3 uses the second color and the
+   texels' alphas.
 
    Each stage's RGB and alpha input words hold A, B, C and D from the
    high byte to the low byte. The final step's second word holds E, F,
@@ -131,8 +130,8 @@ static void test_weighing_program(unsigned way)
 		p->PSConstant0[i] = test_word();
 		p->PSConstant1[i] = test_word();
 	}
-	p->PSFinalCombinerInputsABCD = way == 2 ? 0x8 : 0xc;
-	p->PSFinalCombinerInputsEFG = way == 2 ? 0x3000 : 0x1c00;
+	p->PSFinalCombinerInputsABCD = way == 2 ? 0x8 : TEST_FINAL_COLOR_R0;
+	p->PSFinalCombinerInputsEFG = way == 2 ? TEST_FINAL_ALPHA_1 : 0x1c00;
 	if (way == 2)
 		p->PSCombinerCount = TEST_SEPARATE_CONSTANTS | 1;
 	if (way == 3)

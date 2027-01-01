@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""port/online/fault_report_test.py: test the fault report that every whole-game
-test has (system_link_test_host.c) with a small program that faults
+"""port/online/fault_report_test.py: test the fault report that some whole-game
+tests use (system_link_test_host.c) with a small program that faults
 (fault_report_test.c).
 
 A fault on any thread must end the program with status 99, name the function it
@@ -16,7 +16,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
 sys.path.insert(0, HERE)
 import build_test  # noqa: E402
-from system_link_game_test import symbolize  # noqa: E402
+from code_addresses import symbolize  # noqa: E402
 
 STATUS = 99                             # system_link_test_host.c's fault_report
 KINDS = (("main", "a fault on the main thread", ("touch_nothing", "fault_from_here")),
@@ -29,7 +29,7 @@ def main():
     out = os.path.join(ROOT, "build", "port", "fault-report")
     os.makedirs(out, exist_ok=True)
     program = os.path.join(out, "fault_report_test")
-    # not optimised, so that each function has a call of its own
+    # not optimized, so that each function has a call of its own
     command = [word for word in build_test.RUNTIME_CC if word != "-O1"] + [
         build_test.NATIVE_FLAG, "-pthread", "-no-pie", os.path.join(HERE, "fault_report_test.c"),
         os.path.join(HERE, "system_link_test_host.c"), "-w", os.path.join(ROOT, build_test.RUNTIME_FAULTS), "-o", program]
@@ -52,4 +52,7 @@ def main():
 
 
 if __name__ == "__main__":
+    if "-h" in sys.argv[1:] or "--help" in sys.argv[1:]:
+        print(__doc__)
+        sys.exit(0)
     sys.exit(main())

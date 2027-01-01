@@ -7,6 +7,8 @@ static pthread_mutex_t port_vulkan_lock = PTHREAD_MUTEX_INITIALIZER;
 /* held while the window reads a frame's pixels (port_vulkan_window_frame), so that the program's end does not free them;
    taken before the other */
 static pthread_mutex_t port_vk_window_lock = PTHREAD_MUTEX_INITIALIZER;
+static __thread int port_vk_window_held; /* set on the thread that holds it for the window */
+extern __thread int port_second_showing; /* showing the reader's picture in port_second_take_window */
 static int port_vulkan_state;            /* 0 not tried yet, 1 on, -1 off */
 static int port_vulkan_check;            /* HALO2_PORT_GRAPHICS_CHECK: the memory kept alongside and compared */
 /* Keep small helpers in the loops that record draws and write corners. */
@@ -39,18 +41,21 @@ static char port_vulkan_name[256];
 	} while (0)
 
 static VkInstance port_vk_instance;
-/* HALO2_PORT_VULKAN_FIRST_LANE: unset or 1, the pixel stage's shaders read the
-   triangle's flat numbers (its place in the corners' buffer among them) from
-   their subgroup's first lane (port_shader_key's first_lane), on a host device
-   that shades one triangle's pixels alone in a subgroup: llvmpipe, which calls
-   its fragment shader for one triangle's block of pixels at a time (on another
-   device a subgroup may hold pixels of several triangles, so none there); the
-   instance asks for Vulkan 1.1 where the loader has it, and the device must
-   give 1.1 too (SPIR-V 1.3's subgroup reads). 0: never, with no change to the
-   instance version. port_vk_first_lane: set when the exact shaders can do so (and where the device's
-   subgroup properties have the reads in the fragment stage);
-   port_vk_subgroup_size: the subgroup's lanes the device gives then (for the
-   notes) */
+/* port_vk_first_lane: enables a first-lane broadcast of input 8 in the exact pixel shaders.
+   A subgroup is the pixels that a shader works on together, and a lane is one of them. A flat number is the same at
+   every pixel of the triangle, such as the triangle's place in the corners' buffer. The shaders take the vector
+   containing that number from the subgroup's first lane (port_shader_key's first_lane).
+   That is right only where a subgroup holds pixels of one
+   triangle alone. llvmpipe does so: it calls its fragment shader for one triangle's block of pixels at a time. On
+   another device a subgroup may hold pixels of several triangles, so it is never set there.
+
+   The full corner record must fit both the vertex output and the fragment input limits. Each must allow at least
+   96 components (port_vk_few_parts). The instance and device must both support Vulkan 1.1 for SPIR-V 1.3 subgroup
+   reads. The instance requests Vulkan 1.1 when the loader supports it (port_vk_instance_11). The device must support
+   basic subgroup operations and ballot operations in the fragment stage.
+   HALO2_PORT_VULKAN_FIRST_LANE=0 disables these reads without changing the instance version.
+   With the setting unset or 1, the backend enables them when all these conditions hold.
+   port_vk_subgroup_size: the subgroup's lanes the device gives then (for the notes) */
 static int port_vk_first_lane, port_vk_instance_11;
 static uint32_t port_vk_subgroup_size;
 static VkPhysicalDevice port_vk_physical;
@@ -63,8 +68,9 @@ static VkPhysicalDevice port_vk_physical;
 #define PORT_VULKAN_QUERIES_AHEAD 64      /* more than a frame's tests draw */
 /* the most vectors of four floats the vertex shader passes on for a pixel
    stage corner (graphics_shader_internal.h's PORT_CORNER_VECTORS: the place,
-   and 23 the fragment shader takes). They are read from the corners' buffer: there are
-   no vertex inputs */
+   and 23 the fragment shader takes). The shader reads the corner data from
+   storage. Only chip mode takes a vertex input, one 32-bit corner number
+   at location 0. */
 #define PORT_VULKAN_CORNER_VECTORS 24
 static int port_vk_query_precise;         /* the host device counts exactly */
 static int port_vk_query_state;           /* 0 no pool yet, 1 made, -1 refused */
@@ -92,7 +98,7 @@ static VkDevice port_vk_device;
 static VkQueue port_vk_queue;
 static uint32_t port_vk_queue_family;
 /* set when the drawing queue runs compute shaders too (the
-   depth buffer made colour bytes on the host device, port_vk_depth_colour) */
+   depth buffer made color bytes on the host device, port_vk_depth_color) */
 static int port_vk_queue_computes;
 static VkPhysicalDeviceMemoryProperties port_vk_memory;
 static uint32_t port_vk_kinds_usable;     /* of its kinds, a bit each (device.h) */
@@ -101,20 +107,27 @@ static int port_vk_divides;               /* and its driver's quotients are the 
 static VkCommandPool port_vk_pool;
 static VkCommandBuffer port_vk_commands;  /* the buffer being recorded: one of the two below */
 static int port_vk_recording;            /* commands recorded and not yet given to the host device */
-/* the present gives the frame's commands to the card without waiting for them (port_vk_give), and
+/* Present normally gives the frame's commands to the card without waiting for them (port_vk_give), and
    the next frame is recorded into the other of two command buffers while the card works on the
-   first. A buffer given so is waited for before it is recorded into again, or earlier when a
+   first. In check mode, present calls port_vk_flush and waits instead.
+   A buffer given without a wait is waited for before it is recorded into again, or earlier when a
    frame, a query's result or a texture needs it (port_vk_wait_number). What needs the card to
    finish everything (a copy back to the memory, a read of the image, a shared ring full) goes
    through port_vk_flush, which waits for every buffer given. A buffer still running never has
    its room written over. */
 #define PORT_VULKAN_SUBMITS 2
 static VkCommandBuffer port_vk_command_buffers[PORT_VULKAN_SUBMITS];
-/* Beside each, one whose commands the card runs before those (port_vk_ahead):
-   a texture filled in the middle of a frame then ends no pass */
+/* Beside each, one whose commands the card runs before those (port_vk_ahead).
+   A texture upload there leaves the pass open. An upload that must follow earlier reads closes it. */
 static VkCommandBuffer port_vk_ahead_buffers[PORT_VULKAN_SUBMITS];
 static int port_vk_ahead_recording;
 static VkFence port_vk_fences[PORT_VULKAN_SUBMITS];
+#ifdef PORT_ANDROID_APP
+/* What the window waits for before it closes its surface on this device,
+   read under port_vulkan_lock: the fence of each slot's last submission.
+   Zero without one, also if the queue refused the slot's new work. */
+static uint64_t port_vk_window_fences[PORT_VULKAN_SUBMITS];
+#endif
 static VkFence port_vk_idle_fence;       /* of the submission that is waited for at once (port_vk_wait_idle) */
 static int port_vk_pending[PORT_VULKAN_SUBMITS];  /* submitted with its own fence and not yet known to be finished */
 static int port_vk_idle_out;             /* the same of port_vk_idle_fence (port_vk_wait_idle) */
@@ -124,10 +137,18 @@ static uint64_t port_vk_numbers[PORT_VULKAN_SUBMITS];      /* the number of each
    the commands of every draw before that one lie in that submission or an
    earlier one (port_vk_texture_settle) */
 /* (in 64 bits: a long on a 32-bit host lasts some 28 hours of play, and a
-   count that starts again takes a texture in use for the oldest) */
-static uint64_t port_vk_draw_now;
+   count that starts again takes a texture in use for the oldest. It starts at
+   0. watch_test.cpp's own build starts it just below 2^32 with
+   PORT_VK_DRAWS_FROM, to go past that within its run) */
+#ifndef PORT_VK_DRAWS_FROM
+#define PORT_VK_DRAWS_FROM 0
+#endif
+static uint64_t port_vk_draw_now = PORT_VK_DRAWS_FROM;
 static uint64_t port_vk_draws_given[PORT_VULKAN_SUBMITS];
 static uint64_t port_vk_draws_given_last;
+/* The clock for aging textures and pipelines, updated by port_vk_present_counted. */
+static uint64_t port_vk_shown;           /* presents so far */
+static uint64_t port_vk_second;          /* monotonic seconds at pixel stage setup or the latest present */
 /* Submission numbers and the numbers stored with queries both use 64 bits.
    A 32-bit count wraps after about 550 days. A new query can then look
    finished before its commands run. The tests start the count just below
@@ -137,7 +158,7 @@ static uint64_t port_vk_draws_given_last;
 #endif
 static uint64_t port_vk_submitted = PORT_VK_GIVEN_FROM;    /* submissions numbered so far (1, 2, ...) */
 static uint64_t port_vk_finished = PORT_VK_GIVEN_FROM;     /* every submission up to this number is finished
-                                                     (a queue's fence is signalled after everything
+                                                     (a queue's fence is signaled after everything
                                                      given before it) */
 static int port_vk_current;                       /* the index of port_vk_commands */
 static int port_vk_given_since_flush;             /* commands given without a wait since the last flush */
@@ -164,25 +185,30 @@ static int port_vk_given_since_flush;             /* commands given without a wa
 static int port_vk_parts;
 #define PORT_VK_PART ((size_t)(port_vk_parts ? port_vk_current : 0))
 #define PORT_VK_PARTS (port_vk_parts ? PORT_VULKAN_SUBMITS : 1)      /* those the buffers are made with */
-/* the room of a part of the corners' buffer in bytes: all of it, or less
-   with HALO2_PORT_VULKAN_RING_ROOM (the test's way of having a part used
-   up every few triangles; never less than a few triangles' room) */
+/* The byte limit for a part of the corners' buffer, from HALO2_PORT_VULKAN_RING_ROOM.
+   An unset or empty setting allows the whole part. A smaller request, including zero,
+   gets at least 8,192 bytes for several triangles. A larger request cannot enlarge the part.
+   The test uses a small limit to fill a part every few triangles. */
 static size_t port_vk_vertex_room;
 static unsigned long port_vk_submits_unwaited;    /* presents given without a wait */
 static unsigned long port_vk_fence_waits;         /* buffers waited for before recording into them again
                                                      or by submission number (port_vk_wait_number) */
-static unsigned long port_vk_window_frames;       /* frames handed to the window from its copies */
+static unsigned long port_vk_window_frames;       /* frames handed to the window from its copies or directly */
 /* The render pass the last draw or clear left open, by the images it draws on
    (both NULL: none), for the next one on the same images. A driver that draws
    on the processor, or tile by tile as a phone's does, loads and stores the
    whole target at a pass's start and end, so a frame has as few as can be. A
    pass is closed (port_vk_close_pass) before any command that cannot be inside
-   one: a barrier, a copy, a query's reset, another pass, and the end of the
+   one: a barrier (but for the one after a clear, port_vk_clears_before_reads),
+   a copy, a query's reset, another pass, and the end of the
    commands. The shaders that blend themselves read the target as an input
    attachment in rasterization order, which holds from draw to draw within the
    pass. */
-static struct port_vulkan_image *port_vk_open_colour, *port_vk_open_depth;
-/* the passes, by what each does with the colour image and with the depth
+static struct port_vulkan_image *port_vk_open_color, *port_vk_open_depth;
+/* the parts of the open pass's images (VK_IMAGE_ASPECT_) that a clear wrote, with no barrier since
+   (port_vk_clears_before_reads) */
+static VkFlags port_vk_open_cleared;
+/* the passes, by what each does with the color image and with the depth
    buffer's when it starts. Those that differ in that alone share their
    framebuffers and pipelines, which are made with the pass that keeps what the
    images hold */
@@ -197,16 +223,21 @@ static VkRenderPass port_vk_stencil_pass;
 static uint32_t port_vk_depth_format;
 static int port_vk_depth_float;
 
-/* an image over a target's memory (a colour target, or the depth and
+/* The game's linear color formats and clear flags. The flags differ from Vulkan's image aspect bits. */
+enum { PORT_VK_LINEAR_ARGB8888 = 0x12, PORT_VK_LINEAR_XRGB8888 = 0x1e };
+enum { PORT_VK_CLEAR_DEPTH = 1, PORT_VK_CLEAR_STENCIL = 2 };
+
+/* an image over a target's memory (a color target, or the depth and
    stencil buffer), with the buffer its pixels pass through on their way
    to and from the memory */
 struct port_vulkan_image
 {
 	int used;
 	int depth;                           /* the depth and stencil buffer */
-	int over_w;                          /* it holds one over the word (the lighter way: port_vk_depth_kind) */
+	int over_w;                          /* Reciprocal depth on the lighter path (port_vk_depth_kind).
+	                                        Zero maps to 1 and maximum depth to 0. */
 	DWORD clear_depth;                   /* the depth word of the clear that waits */
-	int swizzled;                        /* a swizzled colour target: the memory holds the pixels in
+	int swizzled;                        /* a swizzled color target: the memory holds the pixels in
 	                                        bitmap_get_swizzled_offsets's order, the image, the buffer and the kept copy in
 	                                        rows of pitch (width * 4) */
 	DWORD physical, width, height, pitch;
@@ -219,7 +250,7 @@ struct port_vulkan_image
 	VkFramebuffer framebuffer;
 	VkBuffer staging;
 	VkDeviceMemory staging_memory;
-	unsigned char *staging_bytes;        /* mapped: a colour target's rows as the memory has them (pitch *
+	unsigned char *staging_bytes;        /* mapped: a color target's rows as the memory has them (pitch *
 	                                        height bytes); a depth buffer's depths (4 bytes each), then its
 	                                        stencils (1 byte each), width a row */
 	uint32_t layout;
@@ -235,7 +266,7 @@ struct port_vulkan_image
 	VkClearRect cleared;
 	unsigned char *shadow;               /* the check: the memory as it was when the two were last in step */
 	uint64_t used_at;
-	/* a colour image's framebuffer with the depth buffer's image beside it
+	/* a color image's framebuffer with the depth buffer's image beside it
 	   (the pixel stage's draws with the depth or stencil test), and that
 	   image's view when it was made */
 	VkFramebuffer both_framebuffer;
@@ -243,7 +274,7 @@ struct port_vulkan_image
 	/* a stamp taken again (from port_vk_change_clock) whenever the image may be
 	   written: it is moved to any layout but the two that are only read
 	   (port_vk_layout), and so at its making. A copy made from the image on the
-	   host device (a shadow map's raw depths, port_vk_depth_colour) holds while
+	   host device (a shadow map's raw depths, port_vk_depth_color) holds while
 	   the stamp it was made at is the image's */
 	unsigned long changes;
 	/* a depth buffer's: the image of its stencil bytes (NULL: none made yet), and whether the stencils are there and
@@ -263,10 +294,10 @@ static uint64_t port_vulkan_clock;
 /* the pixel stage's draws, for the notes (pixel_counts.h) */
 static unsigned long port_vk_pixel_count[PORT_VULKAN_PIXEL_COUNTS];
 
-/* drawing: the two shaders, the layout, a pipeline per colour write mask
-   (made when first needed), and the buffer the corners go through
-   (mapped, filled from the start of a part when it comes round or
-   after port_vk_flush) */
+/* The fill with one color that clears some channels of a target (channel_clear.h): its two shaders, their layout and a
+   pipeline per color write mask, made when first needed. The pixel stage has its own shaders and pipelines (shaders.h,
+   draw_rings.h). Then the buffer that the corners of every draw go through (mapped, filled from the start of a part
+   when it comes round or after port_vk_flush) */
 static VkShaderModule port_vk_vertex_shader, port_vk_fragment_shader;
 static VkPipelineLayout port_vk_pipeline_layout;
 static VkPipeline port_vk_pipelines[16];
@@ -274,12 +305,14 @@ static VkBuffer port_vk_vertex_buffer;
 static VkDeviceMemory port_vk_vertex_memory;
 static float *port_vk_vertex_floats;
 static size_t port_vk_vertex_used;      /* bytes */
+static uint32_t port_vk_number_count;  /* corner numbers in use in the current part */
 static int port_vk_drawing;             /* 0 not tried yet, 1 ready, -1 failed */
-/* an exact triangle is 640 bytes there (384 the lighter way), so 32 MB hold 52,000 exact triangles:
+/* an exact triangle is 640 bytes there (in the lighter way 48 to 384 with three corners of its own, less where it
+   shares them), so 32 MB hold 52,000 exact triangles:
    most frames, but not the second level's opening
-   film, which has 88,000 (corner_pieces.h). The shaders read them as a storage buffer of this range
-   (every card takes 128 MB), at a float's index (32 MB is 8 million floats, each index exact in a float's
-   24 bits) */
+   film, which has 88,000 (corner_pieces.h). The descriptor range is capped at maxStorageBufferRange
+   (every card takes 128 MB). 32 MB is 8 million floats, each index exact in a float's
+   24 bits. */
 #ifdef __APPLE__
 /* With 32 MB the first level filled the buffer every few frames, and each time the drawing thread waited for all of the
    host device's work (HALO2_PORT_VULKAN_RING_PARTS=1 drew wrong there). Past the 2^24 floats named above, the shaders'
@@ -293,4 +326,8 @@ static int port_vk_drawing;             /* 0 not tried yet, 1 ready, -1 failed *
 #else
 #define PORT_VULKAN_VERTEX_BYTES (32u << 20)
 #endif
-#define PORT_VULKAN_CORNER_FLOATS 8     /* a place (x, y, z, w) and a colour */
+#define PORT_VULKAN_CORNER_FLOATS 8     /* a place (x, y, z, w) and a color */
+/* Shared and chip draws write 32-bit numbers after the corner data.
+   With short corners a draw can fill the number ring first.
+   port_vk_draw_find_room checks both limits. */
+#define PORT_VULKAN_NUMBER_BYTES (PORT_VULKAN_VERTEX_BYTES / 4)

@@ -2,12 +2,14 @@
 // The game keeps up to 32 friendly actors and adds the players after them. It tests the grenade's
 // path against a capsule around each person, an upright cylinder with rounded ends.
 // Check that the number of player capsule tests matches the number of players and that the stack guard stays intact.
-// @with src/ai.cpp
+// @with src/ai/ai.cpp
 // @flags -fstack-protector-all
 //
-// The compiler puts a guard word after the array and asks __security_check_cookie to check it on return.
+// ai_projectile_path_is_clear keeps the capsules in an array on the stack. On the console the players can run past
+// its end. The port's array has room for them. The compiler puts a guard word after the array and asks
+// __security_check_cookie to check it on return.
 
-#include "../../../src/ai_projectile_clearance.cpp"
+#include "../../../src/ai/ai_projectile_clearance.cpp"
 #include "actor_datum.h"
 #include "bit_vector.h"
 #include "game_allegiances.h"
@@ -89,13 +91,14 @@ static void throw_beside(long player_count)
 	bool is_clear = ai_projectile_path_is_clear(k_actor_salt_bits | k_friends, &origin, &velocity,
 		k_projectile_step_seconds, -1.0f, NONE, false);
 	port_check(is_clear, "nobody is in the grenade's way");
+	/* The two counts tell us how many capsules were tested, without identifying players or recording their order. */
 	port_check(capsule_tests == k_friend_limit + player_count && player_capsule_tests == player_count,
-		"each player is looked at, behind the 32 friends");
+		"32 friend capsule tests and as many player capsule tests as players");
 }
 
 static void port_test(void)
 {
-	campaign.game_type = _game_state_campaign;
+	campaign.game_mode = _game_mode_campaign_level;
 	memset(&all_at_peace, 0xff, sizeof(all_at_peace));
 	actors.data = (byte *)friends;
 	clumps.data = (byte *)&group;

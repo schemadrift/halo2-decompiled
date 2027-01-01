@@ -37,11 +37,11 @@ from harness.launch import DISPLAY_SETTINGS, XBE_SETTING, XBE_SHOWN, hide_execut
 from harness.launch import link_command, run_environment  # noqa: E402
 from harness.map_letters import MapLetters  # noqa: E402
 from harness.pad_script import SCRIPTS, find_script, read_script, script_steps  # noqa: E402
-from harness.pictures import FrameKeeper, frame_numbers  # noqa: E402
+from harness.pictures import FrameKeeper, picture_counts  # noqa: E402
 from harness.report import report_text  # noqa: E402
 # what port/menus, port/longrun and port/winplay use of the harness, through this file
 from harness.folders import CACHE_DRIVES, cache_lock, copy_saves, forget_preferences  # noqa: E402, F401
-from harness.folders import freeze_preferences, lock_holder, release_lock, take_lock  # noqa: E402, F401
+from harness.folders import freeze_preferences, release_lock, take_lock  # noqa: E402, F401
 from harness.network import loopback_env, online_loopback  # noqa: E402, F401
 from harness.pad_script import BUTTONS  # noqa: E402, F401
 from harness.pictures import bmp_pixels, frame_note_number  # noqa: E402, F401
@@ -61,7 +61,7 @@ STOPPED = 130               # run.py's answer when it was stopped from outside
 
 def drive_module():
     """drive.py, loaded for its watches and options."""
-    spec = importlib.util.spec_from_file_location("play_drive", os.path.join(HERE, "drive.py"))
+    spec = importlib.util.spec_from_file_location("play_drive", DRIVE)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -97,7 +97,8 @@ class Plan:
         return os.path.join(self.run_dir, name)
 
     def with_film_taps(self, text):
-        """Record whether the taps were inserted. Scripts that wait for the title screen stay unchanged."""
+        """Return the script TEXT with the taps that end the opening films (script_copy.with_film), and record whether this
+        added any. A script that waits for the title screen needs none and stays as it is."""
         changed = script_copy.with_film(text)
         self.film_taps_added = changed != text
         return changed
@@ -123,7 +124,9 @@ class Plan:
             self.copy, self.steps = text, script_steps(text.split("\n"))[0]
 
     def with_driver(self, text, add_film_taps):
-        """The script's text up to the driver's part, with the driver's files and options settled."""
+        """Settle the driver's files and options in self.drive and return the script's text up to the driver's part.
+        Add the driver's watches and settings to args, and a sample interval if none is given.
+        Raise ValueError if the script's hand-over lines do not alternate (script_copy.drive_cut)."""
         args, options, mod = self.args, list(self.args.drive_opt), drive_module()
         players = mod.parse_opts(options)["players"]
         if players > 2:
@@ -189,12 +192,16 @@ def show(plan, env):
 
 
 def free_ports(bases):
-    """Stops where another process has a port of this copy's."""
-    busy = network.ports_in_use(bases[0]) if bases else ()
+    """Stops if a UDP socket cannot bind to any one of this copy's ports."""
+    if not bases:
+        return
+    base = bases[0]
+    busy = network.ports_in_use(base)
     if busy:
-        raise SystemExit("run.py: --online-loopback %d: port %s in use by another process (a copy needs its base plus "
-                         "%d to %d free); give this copy another base" % (
-                             bases[0], ", ".join(map(str, busy)), network.GAME_PORTS[0], network.GAME_PORTS[-1]))
+        raise SystemExit("run.py: --online-loopback %d: cannot use UDP port%s %s. Choose another base and update the "
+                         "other copies. This run needs ports %d to %d free." % (
+                             base, "s" if len(busy) > 1 else "", ", ".join(map(str, busy)),
+                             base + network.GAME_PORTS[0], base + network.GAME_PORTS[-1]))
 
 
 def ready_cache(args):
@@ -289,7 +296,8 @@ def no_run(plan, status):
 
 
 def frames_kept(plan, kept):
-    """The kept frames' counts, and the list of them for a report that is written again later."""
+    """Write frames.tsv, the list of kept frames that frames_of_last_run reads for --report-only.
+    Return the counts of each frame whose picture can be read."""
     with open(plan.file("frames.tsv"), "w") as f:
         f.write("frame\tsecond\twhy\n")
         f.writelines("%d\t%.2f\t%s\n" % (number, second, why) for number, second, _, why in kept)
@@ -313,30 +321,33 @@ def frames_of_last_run(plan):
 def counted(number, second, path, why):
     """A kept frame's counts, or None where the picture cannot be read."""
     try:
-        return dict(frame_numbers(path), number=number, second=second, file=os.path.relpath(path, ROOT), why=why)
+        return dict(picture_counts(path), number=number, second=second, file=os.path.relpath(path, ROOT), why=why)
     except (OSError, ValueError):
         return None
 
 
 def last_settings(plan):
-    """Return the saved settings and the first available script's steps for --report-only.
-    Look for followed.txt, then script.txt, then the original script. Return an empty list if none exists.
-    A reused run folder can still contain a script copy from an earlier run.
-    Fall back to the current plan if the settings file cannot be opened."""
+    """Use the script this run played. A reused folder can hold copies from older runs."""
     try:
         with open(plan.file("settings.json")) as f:
             settings = json.load(f)
     except OSError:
         return plan.settings(), plan.steps
-    played = [plan.file("followed.txt"), plan.file("script.txt"), os.path.join(ROOT, settings.get("script") or "none")]
-    return settings, next((read_script(path)[0] for path in played if os.path.exists(path)), [])
+    if not settings.get("script"):
+        return settings, []
+    script = os.path.join(ROOT, settings["script"])
+    if settings.get("drive"):
+        script = plan.file("followed.txt")
+    elif settings.get("difficulty_asked") or settings.get("film_taps_added"):
+        script = plan.file("script.txt")
+    return settings, read_script(script)[0] if os.path.isfile(script) else []
 
 
 def write_report(plan, settings, steps, frames, launched=0.0):
     """Write report.json and report.txt and print the text. Return 1 for a port bind failure, otherwise 0."""
     args = plan.args
-    folder = plan.run_dir if os.path.exists(plan.file("run.txt")) else plan.tag_dir
-    summary = outcome.summarise(folder, MapLetters(os.path.join(args.out, "map-letters.tsv")), steps)
+    folder = plan.run_dir
+    summary = outcome.summarize(folder, MapLetters(os.path.join(args.out, "map-letters.tsv")), steps)
     failed = outcome.bind_failure([plan.run_dir, plan.tag_dir] if launched else [folder], launched)
 
     # By default, measure frame time and graphics work starting ten seconds after the last timed gamepad step.
@@ -373,6 +384,8 @@ def main(argv=None):
         show(plan, run_environment(args))
         return 0
     if args.report_only:
+        if not os.path.isfile(plan.file("run.txt")):
+            raise SystemExit("run.py: no run.txt for %s. Check --name or run the script again." % args.name)
         settings, steps = last_settings(plan)
         return write_report(plan, settings, steps, frames_of_last_run(plan))
     free_ports(plan.loopback)

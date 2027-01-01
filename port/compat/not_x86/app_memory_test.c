@@ -1,5 +1,9 @@
-/* The app's own image objects with a small main in the game's place.
-   In particular the thread in foreign comes straight from libc. */
+/* Tests the memory, threads, clocks, pause and log of the app's library without the game.
+   The app's own objects (app_image.c, app_threads.c, low_memory.c) are linked with this file in the game's place.
+   main stands for the app. port_low_main stands for the game and calls one check after another: begin there.
+   family_test.py --app runs the program with and without the argument "primary". Each run ends as an address above
+   4 GB is refused: in a worker thread after all checks, or with "primary" in the game's own thread before them.
+   A plain pthread_create in this file is libc's own, so the thread in foreign has a stack of the host's. */
 #define _GNU_SOURCE
 #define PORT_APP 1
 #include "app_internal.h"
@@ -14,6 +18,8 @@
 #include <unistd.h>
 
 #define CHECK(test) do { if (!(test)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #test); exit(1); } } while (0)
+/* An empty entry in the list of the game's constructors. It makes the linker define the start and the end of the list,
+   which app_image.c walks. */
 static const unsigned none __attribute__((used, section("game_starts")));
 static char sample[] = "test";
 extern char *port_app_text;
@@ -43,6 +49,8 @@ static void *save(void *unused)
 	__atomic_store_n(&saving, 0, __ATOMIC_RELEASE);
 	return unused;
 }
+static int closes;
+void port_window_on_close(void) { closes++; }
 void sound_lock_and_mix(void) {}
 void sound_unlock(void) {}
 FILE *port_fopen(const char *name, const char *mode) { return fopen(name, mode); }
@@ -113,7 +121,10 @@ static void check_short_map(void)
 	}
 }
 
-/* Two pieces with the same name do not own the gap between them. */
+/* Checks what port_app_mmap borrows from the Java heap (app_mappings.h). A named memory file stands in for the heap.
+   Two pieces with the same name do not own the gap between them. Two pieces side by side are borrowed as one.
+   gap and last lie in the range that the game may borrow. first lies more than 64 MB below them, since the first
+   64 MB of the heap are never lent. */
 static void check_gap(void)
 {
 	int file = memfd_create("dalvik-free list large object space", MFD_CLOEXEC);
@@ -145,7 +156,7 @@ static void *failed_worker(void *unused)
 	return unused;
 }
 
-static void check_words(int argc, const uint32_t *argv)
+static void check_start_and_handles(int argc, const uint32_t *argv)
 {
 	char line[32];
 	CHECK(argc == 1 && !strcmp((char *)(uintptr_t)*argv, "game"));
@@ -157,6 +168,10 @@ static void check_words(int argc, const uint32_t *argv)
 	CHECK(s && (uintptr_t)s < UINT32_MAX && port_stream_fgets(line, sizeof(line), s) == line);
 	CHECK(!port_stream_fclose(s));
 	puts("PASS low settings and stream handle");
+}
+
+static void check_no_writable_code(void)
+{
 	int both = PROT_READ | PROT_WRITE | PROT_EXEC;
 	errno = 0;
 	CHECK(port_app_mmap(NULL, 16384, both, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0) == MAP_FAILED);
@@ -243,12 +258,28 @@ static void check_pause(void)
 	puts("PASS pause waits three seconds in all, for the drawing and the save together");
 }
 
+/* The app's close goes to the window's code at the next frame, once, and the sound is silent from the moment it was asked. */
+static void check_close(void)
+{
+	port_app_frame();
+	CHECK(!closes && !port_app_closing());
+	session->close = 1;
+	CHECK(port_app_closing() && !closes);
+	port_app_frame();
+	port_app_frame();
+	CHECK(closes == 1 && port_app_closing() && !session->stop);
+	puts("PASS the app's close reaches the window's code once, at a frame");
+}
+
 static void check_kept_lines(void)
 {
-	port_app_keep("the lines of a first look\n");
-	port_app_keep("the lines of the last one\n");
+	port_app_keep(PORT_KEPT_PACKS, "the lines of a first look\n");
+	port_app_keep(PORT_KEPT_PACKS, "the lines of the last one\n");
+	port_app_keep(PORT_KEPT_SOUND, "where the sound goes\n");
+	port_app_keep(PORT_KEPT_FILMS, "a film\n");
 	fputs("a line of the game's\n", port_app_stderr);
-	CHECK(!strcmp(session->kept, "the lines of the last one\n"));
+	CHECK(!strcmp(session->kept.packs, "the lines of the last one\n"));
+	CHECK(!strcmp(session->kept.sound, "where the sound goes\n") && !strcmp(session->kept.films, "a film\n"));
 	CHECK(strstr(session->last, "a line of the game's") && !strstr(session->last, "the lines of"));
 	puts("PASS lines that are to stay have a place of their own");
 }
@@ -259,12 +290,14 @@ int port_low_main(int argc, uint32_t *argv)
 	CHECK(fegetround() == FE_TONEAREST);
 	if (fail_primary)
 		port_app_word((uintptr_t)session, "test high return");
-	check_words(argc, argv);
+	check_start_and_handles(argc, argv);
+	check_no_writable_code();
 	check_threads(argv);
 	check_clocks();
 	check_short_map();
 	check_gap();
 	check_pause();
+	check_close();
 	check_kept_lines();
 	/* The run ends as a worker fails while the game's own thread waits. */
 	CHECK(!port_app_pthread_create(&thread, NULL, failed_worker, NULL));
@@ -280,15 +313,22 @@ static void interrupt_sleep(int signal_number)
 	(void)signal_number;
 }
 
-/* Run before the workers start so the timer interrupts this thread.
-   The port's callers retry with the same timespec for request and rest. */
+/* Checks that an interrupted port_app_nanosleep gives back all the time that was not slept.
+   Nothing of the whole wait may be lost: the rest and the time that the call took are together no shorter than it.
+   The port's callers retry with the same timespec for request and rest.
+   Run this before the workers start so the timer interrupts this thread.
+   The timer goes on until the sleep has ended: on a busy PC the first signals can come before it begins. */
 static void check_sleep(void)
 {
+	enum { SIGNAL_EVERY_US = 10000 };
 	struct timespec wait = {1, 50000000};
+	const uint64_t whole = 1050000000, start = port_monotonic_ns();
 	CHECK(signal(SIGALRM, interrupt_sleep) != SIG_ERR);
-	ualarm(10000, 0);
+	ualarm(SIGNAL_EVERY_US, SIGNAL_EVERY_US);
 	CHECK(port_app_nanosleep(&wait, &wait) == -1 && errno == EINTR);
-	CHECK(wait.tv_sec == 1 || (wait.tv_sec == 0 && wait.tv_nsec >= 950000000));
+	const uint64_t took = port_monotonic_ns() - start, rest = wait.tv_sec * 1000000000ull + wait.tv_nsec;
+	ualarm(0, 0);
+	CHECK(rest <= whole && rest + took >= whole);
 	CHECK(signal(SIGALRM, SIG_DFL) != SIG_ERR);
 	puts("PASS interruption preserves the unslept part of the whole wait");
 }
@@ -296,6 +336,7 @@ static void check_sleep(void)
 int main(int argc, char **argv)
 {
 	fail_primary = argc > 1 && !strcmp(argv[1], "primary");
+	setvbuf(stdout, NULL, _IONBF, 0);	/* a crash leaves the lines before it */
 	char *pairs[] = {"TEST=copy", NULL};
 	struct port_session app = {.lock = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER,
 		.began = port_monotonic_ns(), .settings = pairs};
@@ -303,7 +344,7 @@ int main(int argc, char **argv)
 	alarm(20);
 	CHECK(!fesetround(FE_DOWNWARD));
 	port_app_text = sample;
-	CHECK(port_image_start(&app, NULL, 0) == 125);
+	CHECK(port_image_start(&app, NULL, 0) == PORT_APP_FAILURE);
 	CHECK(app.worker_failed == !fail_primary);
 	CHECK(fegetround() == FE_DOWNWARD);
 	puts("PASS game starts in round to nearest and preserves host rounding");

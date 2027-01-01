@@ -1,12 +1,22 @@
-/* port/graphics/test_looks.h: the tests' own looks into the device, which no game makes: its counts, its
-   pixels past the game's locks, its switches. With a second thread for the drawing (graphics_second.h)
-   such a look from the thread that queues the calls waits until every queued call has run. */
+/* port/graphics/test_looks.h lets tests read device counters and pixels outside the game's locks
+   and change device settings. The game makes none of these calls.
+   When a second thread draws (graphics_second.h), the macros below make the thread that queues
+   calls wait until every queued call has run. Calls without a macro get no such wait here. */
 #ifndef PORT_GRAPHICS_TEST_LOOKS_H
 #define PORT_GRAPHICS_TEST_LOOKS_H
 
 #include "graphics_test_calls.h"
 
-/* (each call is itself, with the wait before it) */
+/* What port_vulkan_pipeline_counts counts, by its places. RELEASED_USED counts drawing table entries given back,
+   including those that use an open pipeline. RELEASED_UNUSED counts pipelines the periodic check releases
+   before a draw takes them.
+   REBUILT counts attempts to record a shape whose hash is already on file in memory for this run.
+   The last two are of the pipelines that are kept,
+   with a draw and without. */
+enum { RELEASED_USED, RELEASED_UNUSED, REBUILT, HELD_USED, HELD_UNUSED, PIPELINE_COUNTS };
+
+/* Each macro waits and then calls the function of the same name. The preprocessor does not expand that name again.
+   A function of graphics_test_calls.h with no line here does not wait. */
 #define port_backend_counts(...) (port_calls_finish(), port_backend_counts(__VA_ARGS__))
 #define port_backend_depth_counts(...) (port_calls_finish(), port_backend_depth_counts(__VA_ARGS__))
 #define port_backend_draw_counts(...) (port_calls_finish(), port_backend_draw_counts(__VA_ARGS__))
@@ -28,6 +38,7 @@
 #define port_passed_totals(...) (port_calls_finish(), port_passed_totals(__VA_ARGS__))
 #define port_passed_unset_of(...) (port_calls_finish(), port_passed_unset_of(__VA_ARGS__))
 #define port_pixel_kind_counts(...) (port_calls_finish(), port_pixel_kind_counts(__VA_ARGS__))
+#define port_pixel_layers_nearer_choose(...) (port_calls_finish(), port_pixel_layers_nearer_choose(__VA_ARGS__))
 #define port_pixel_past_level0_count() (port_calls_finish(), port_pixel_past_level0_count())
 #define port_program_code_counts(...) (port_calls_finish(), port_program_code_counts(__VA_ARGS__))
 #define port_program_four_counts(...) (port_calls_finish(), port_program_four_counts(__VA_ARGS__))
@@ -41,6 +52,8 @@
 #define port_stop_end(...) (port_calls_finish(), port_stop_end(__VA_ARGS__))
 #define port_stream_counts(...) (port_calls_finish(), port_stream_counts(__VA_ARGS__))
 #define port_stream_plan_counts(...) (port_calls_finish(), port_stream_plan_counts(__VA_ARGS__))
+#define port_stream_parts_choose(...) (port_calls_finish(), port_stream_parts_choose(__VA_ARGS__))
+#define port_stream_parts_counts(...) (port_calls_finish(), port_stream_parts_counts(__VA_ARGS__))
 #define port_stream_reuse_counts(...) (port_calls_finish(), port_stream_reuse_counts(__VA_ARGS__))
 #define port_stream_rows_counts(...) (port_calls_finish(), port_stream_rows_counts(__VA_ARGS__))
 #define port_surface_taken(...) (port_calls_finish(), port_surface_taken(__VA_ARGS__))
@@ -63,6 +76,7 @@
 #define port_vulkan_images_dropped(...) (port_calls_finish(), port_vulkan_images_dropped(__VA_ARGS__))
 #define port_vulkan_level_counts(...) (port_calls_finish(), port_vulkan_level_counts(__VA_ARGS__))
 #define port_vulkan_level_handed(...) (port_calls_finish(), port_vulkan_level_handed(__VA_ARGS__))
+#define port_vulkan_lookup_counts(...) (port_calls_finish(), port_vulkan_lookup_counts(__VA_ARGS__))
 #define port_vulkan_loss_counts(...) (port_calls_finish(), port_vulkan_loss_counts(__VA_ARGS__))
 #define port_vulkan_lost(...) (port_calls_finish(), port_vulkan_lost(__VA_ARGS__))
 #define port_vulkan_merge_choose(...) (port_calls_finish(), port_vulkan_merge_choose(__VA_ARGS__))

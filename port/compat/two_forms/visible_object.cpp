@@ -1,9 +1,10 @@
-// Compares the render request for an object without a depth group. Checks the
-// depth group type separately because the console code can leave it unset.
+// Compares the render request for an object without a depth group. A depth group keeps
+// transparent surfaces together in draw order. Checks the depth group type separately
+// because the console code can leave it unset.
 // @part a agree: selected fields of the render request apart from its depth group type
 // @part b differ: the depth group type
 
-#include "../../../src/visible_object_submit.cpp"
+#include "../../../src/rendering/visible_object_submit.cpp"
 #include "numbers.h"
 
 s_render_view_storage g_render_view_storage;
@@ -45,19 +46,19 @@ static void port_test(void)
 	static s_record_pool pool;
 	static s_object_header_datum record;
 	static s_object_common_datum instance;
-	static byte list_memory[sizeof(c_entry_list)];
-	c_entry_list &list = *(c_entry_list *)list_memory;
-	static short flags, markers;
-	static long objects;
+	static byte list_memory[sizeof(c_visible_item_list)];
+	c_visible_item_list &list = *(c_visible_item_list *)list_memory;
+	static short flags, cluster_mask_index;
+	static long object_index;
 	long counter = 0;
 
 	record.object = &instance;
 	pool.data = (byte *)&record;
 	g_object_headers = &pool;
 	list.count = 1;
-	list.entry_flags = &flags;
-	list.item_indices = &objects;
-	list.cluster_mask_indices = &markers;
+	list.item_flags = &flags;
+	list.item_indices = &object_index;
+	list.cluster_mask_indices = &cluster_mask_index;
 	port_query.lists[_visibility_list_objects] = &list;
 	for (unsigned int i = 0; i < sizeof(g_render_view_storage) / sizeof(real); i++)
 		((real *)&g_render_view_storage)[i] = port_between(-2.0f, 2.0f);
@@ -68,7 +69,7 @@ static void port_test(void)
 		instance.bounds_center.z = port_between(-50.0f, 50.0f);
 		instance.bounds_radius = port_between(0.1f, 5.0f);
 		flags = (short)(port_step() >> 16);
-		markers = (short)(port_step() >> 30) - 1;
+		cluster_mask_index = (short)(port_step() >> 30) - 1;
 		port_query.mode = modes[i % NUMBEROF(modes)];
 		port_seen = false;
 		port_dirty((long)port_step());

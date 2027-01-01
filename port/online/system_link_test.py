@@ -13,7 +13,8 @@ Each copy uses 127.0.0.1 and a distinct port base. PORT_ONLINE_LINK_BASES
 lists the other bases its broadcasts reach. Broadcasts stay on loopback
 at 127.255.255.255.
 
-With --windows every copy runs under Wine. With --mixed a POSIX client
+With --windows every copy runs under Wine, even with --mixed.
+With --mixed alone a POSIX client
 discovers a Windows host, the lone client runs under Windows, and a
 Windows client discovers and joins a POSIX host.
 
@@ -36,7 +37,6 @@ and every check of every copy passes.
 """
 import argparse
 import os
-import shutil
 import sys
 import time
 
@@ -76,26 +76,6 @@ def options():
     return ap.parse_args()
 
 
-def build(args, work, step):
-    """Builds the test programs this run needs and returns their paths.
-    The dictionary uses True for Windows and False for Linux. It contains
-    only the requested programs. Returns None if any requested build fails.
-    The build replaces the old work folder even with --reuse."""
-    programs = {}
-    if args.mixed and os.path.exists(work):
-        shutil.rmtree(work)
-    if args.windows or args.mixed:
-        # first: with --mixed its link.py build is the Linux one's too
-        programs[True] = whole_game.build_windows_program(
-            args.tag, args.jobs, args.reuse, SOURCE, os.path.join(work, "windows-build") if args.mixed else work, step,
-            args.windows_library, args.link_arg)
-    if not args.windows and None not in programs.values():
-        programs[False] = whole_game.build_program(
-            args.tag, args.jobs, args.reuse or args.mixed, SOURCE,
-            os.path.join(work, "posix-build") if args.mixed else work, step, args.link_arg)
-    return None if None in programs.values() else programs
-
-
 class Copy:
     """A copy of the game: its name, what it does, and the base of the one its
     broadcasts go to besides itself, if any."""
@@ -107,6 +87,8 @@ class Copy:
         self.on_windows = args.windows or (args.mixed and name not in ("client", "join-host"))
 
     def start(self, programs, wine):
+        """Starts the copy in a new folder of its own. PROGRAMS: what whole_game.build_for_systems returns. WINE: Wine's command and what the
+        child does first (whole_game.wine_command), or None when no copy runs under Wine."""
         os.makedirs(self.folder)
         env = whole_game.copy_environment(self.folder, JOIN_FRAME)
         env.update(PORT_ONLINE_ADDRESS="127.0.0.1", PORT_ONLINE_PORT_BASE=str(self.base))
@@ -114,13 +96,14 @@ class Copy:
             env["PORT_ONLINE_LINK_BASES"] = str(self.other)
         program = programs[self.on_windows]
         if self.on_windows:
+            wine_command, no_randomization = wine
             role, exchange, *extra = self.words
-            command = [wine[0], program, role, whole_game.windows_path(exchange), *extra]
-            env.update(HALO2_PORT_ROOT=whole_game.windows_path(env["HALO2_PORT_ROOT"]), WINEDEBUG="-all",
-                       HALO2_PORT_WINDOWS_SECONDS=str(RUN_SECONDS))
+            command = [wine_command, program, role, whole_game.windows_path(exchange), *extra]
+            whole_game.settings_for_windows(env, RUN_SECONDS)
         else:
             command = [program, *self.words]
-        self.process = whole_game.start_copy(command, self.folder, env, wine[1] if self.on_windows else None)
+            no_randomization = None
+        self.process = whole_game.start_copy(command, self.folder, env, no_randomization)
 
     def end(self, deadline, tell_kind):
         """Waits for the copy, prints the end of its output and returns whether it exited successfully.
@@ -155,15 +138,15 @@ def the_copies(args, work):
 
 def run(args, work, step):
     """Builds the programs and runs the copies: whether every check of every one passes."""
-    programs, wine = build(args, work, step), None
+    programs, wine = whole_game.build_for_systems(args, SOURCE, work, step), None
     if programs is None:
         return False
     if True in programs:
-        command, no_randomisation, why_not = whole_game.wine_command()
+        command, no_randomization, why_not = whole_game.wine_command()
         if not command:
             print("built, not run under Wine: %s" % why_not)
             return False
-        wine = (command, no_randomisation)
+        wine = (command, no_randomization)
     good = True
     for group in the_copies(args, work):
         for copy in group:

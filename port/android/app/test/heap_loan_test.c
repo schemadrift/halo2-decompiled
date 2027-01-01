@@ -22,6 +22,8 @@
 #define MAIN_SPACE PHONE_HEAP_NAME
 #define HEAP_START PHONE_HEAP_START
 #define HEAP_BYTES PHONE_HEAP_BYTES
+/* The part of the heap before the game's memory that has to stay empty while the place is on loan */
+#define WATCHED_START (PORT_GAME_PLACE - HEAP_GUARD_BYTES - HEAP_WATCHED_BYTES)
 
 /* Maps empty pages for the runtime under one of its names. */
 static void *java_space(uintptr_t start, size_t size, const char *name)
@@ -56,7 +58,7 @@ static char *take(void)
 	return text;
 }
 
-/* Takes a free range as the game's library does, and lets it go again. */
+/* Whether the range is free: takes it as the game's library does and lets it go again. */
 static int is_free(uintptr_t start, uintptr_t end)
 {
 	return port_reserve_exact(start, end - start) && !munmap((void *)start, end - start);
@@ -107,13 +109,19 @@ static void lends_on_reported_phone(void)
 	low_map_free(&map);
 }
 
+/* Map the phone's main heap space and borrow the game's addresses from it. */
+static void borrow_from_main_space(void)
+{
+	java_space(HEAP_START, HEAP_BYTES, MAIN_SPACE);
+	free(take());
+}
+
 /* The game's memory keeps its contents while the runtime drops the pages of each region of its heap, lent ones too.
    As in the app, that memory is a shared file mapped at the lent addresses: private pages would come back empty. */
 static void outlives_dropped_pages(void)
 {
 	enum { REGION_BYTES = 256 << 10 };
-	java_space(HEAP_START, HEAP_BYTES, MAIN_SPACE);
-	free(take());
+	borrow_from_main_space();
 	int file = memfd_create("game", MFD_CLOEXEC);
 	size_t size = PORT_GAME_PLACE_END - PORT_GAME_PLACE;
 	CHECK(file >= 0 && !ftruncate(file, (off_t)size));
@@ -130,12 +138,13 @@ static void outlives_dropped_pages(void)
 
 static void lends_both_places_and_heap_end(void)
 {
-	java_space(0x74000000, PORT_GRAPHICS_SECOND_VIEW + 0x10000 - 0x74000000, MAIN_SPACE);
+	const uintptr_t heap_start = 0x74000000, heap_end = PORT_GRAPHICS_SECOND_VIEW + 0x10000;
+	java_space(heap_start, heap_end - heap_start, MAIN_SPACE);
 	char *text = take();
 	CHECK(place_is_free() && is_free(PORT_GRAPHICS_SECOND_VIEW, PORT_GRAPHICS_SECOND_VIEW_END));
 	CHECK(!strstr(text, "not lent"));
 	heap_loan_return();
-	CHECK(!place_is_free() && is_free(PORT_GRAPHICS_SECOND_VIEW + 0x10000, PORT_GRAPHICS_SECOND_VIEW_END));
+	CHECK(!place_is_free() && is_free(heap_end, PORT_GRAPHICS_SECOND_VIEW_END));
 	free(text);
 }
 
@@ -180,11 +189,12 @@ static void refuses_used_page_in_place(void)
 static void refuses_used_page_before_place(void)
 {
 	java_space(HEAP_START, HEAP_BYTES, MAIN_SPACE);
-	*(unsigned *)(PORT_GAME_PLACE - HEAP_GUARD_BYTES - HEAP_WATCHED_BYTES) = 1;
+	*(unsigned *)WATCHED_START = 1;
 	refused("not lent, the Java heap uses it");
 }
 
-/* A runtime for finding faults closes free regions and hands out all of them in turn. */
+/* Checks that a runtime that blocks access to free regions cannot lend them.
+   It does this to catch faults and hands out all the regions in turn. */
 static void refuses_closed_regions(void)
 {
 	java_space(HEAP_START, HEAP_BYTES, MAIN_SPACE);
@@ -235,13 +245,11 @@ static void leaves_large_objects(void)
 
 static void sees_heap_grow(void)
 {
-	java_space(HEAP_START, HEAP_BYTES, MAIN_SPACE);
-	free(take());
-	uintptr_t watched = PORT_GAME_PLACE - HEAP_GUARD_BYTES - HEAP_WATCHED_BYTES;
-	for (uintptr_t at = HEAP_START; at < watched; at += PAGE_BYTES)
+	borrow_from_main_space();
+	for (uintptr_t at = HEAP_START; at < WATCHED_START; at += PAGE_BYTES)
 		*(unsigned *)at = 1;
 	CHECK(!heap_loan_too_near());
-	*(unsigned *)watched = 1;
+	*(unsigned *)WATCHED_START = 1;
 	CHECK(heap_loan_too_near());
 	heap_loan_return();
 	CHECK(!heap_loan_too_near());
@@ -251,16 +259,14 @@ static void sees_heap_grow(void)
 /* An object right before the game's memory ends the process. */
 static void closes_heap_before_place(void)
 {
-	java_space(HEAP_START, HEAP_BYTES, MAIN_SPACE);
-	free(take());
+	borrow_from_main_space();
 	*(volatile unsigned *)(PORT_GAME_PLACE - PAGE_BYTES) = 1;
 }
 
 /* What another part of the process put into the place in the meantime stays there. */
 static void keeps_what_came_between(void)
 {
-	java_space(HEAP_START, HEAP_BYTES, MAIN_SPACE);
-	free(take());
+	borrow_from_main_space();
 	unsigned *other = java_space(0x81000000, MB, "other");
 	*other = 42;
 	heap_loan_return();
@@ -272,7 +278,7 @@ static void keeps_what_came_between(void)
 
 /* ---- the report's words ---- */
 
-/* A list of hundreds of ranges is whole, and it has no path or name of a file that could be the player's. */
+/* A list of 2,000 ranges and a mapped file is whole, and neither it nor the report has the file's path or name. */
 static void lists_everything(void)
 {
 	enum { RANGES = 2000 };

@@ -1,6 +1,11 @@
-"""port/winplay/tests/test_set_backs.py: the game time falls: a set back to the last save, or the next level."""
+"""Test how the player reacts when the game time falls.
 
-from winplay.player import level, steering
+A fall means that the level went back to a checkpoint, called a set back here, that another level began, or
+that a level's opening scene ended. Start with level_set_back for the first and level_next for the others.
+level_pace_learned and level_rest_grows call the level answer by hand. They check the walking speed learned
+again and the rest after a set back."""
+
+from winplay.player import common, level, steering
 from winplay.tests.support import check
 from winplay.tests.worlds import DEFAULT_BOXES, level_report_text
 from winplay.tests.level_worlds import BackWorld, answer_of, play, still_answer
@@ -14,10 +19,11 @@ class NextWorld(BackWorld):
 
     def __init__(self, start, boxes, waits, then, counts, early=0.0, scene=None, **world):
         BackWorld.__init__(self, start, boxes, waits, **world)
-        self.then, self.counts, self.early, self.scene = then, counts, early, scene
+        self.first = list(then)  # BackWorld copies these waits on each drop in game time.
+        self.counts, self.early, self.scene = counts, early, scene
 
     def read(self):
-        at, self.first = self.back_at, list(self.then)
+        at = self.back_at
         BackWorld.read(self)
         if at is not None and not self.backs:
             self.count = self.counts[self.t >= at - self.early]
@@ -28,7 +34,8 @@ class NextWorld(BackWorld):
 
     def values(self):
         v = BackWorld.values(self)
-        if self.scene_end - (self.scene or 0.0) <= self.t < self.scene_end - (self.scene or 0.0) + 1.0:
+        scene_began = self.scene_end - (self.scene or 0.0)
+        if scene_began <= self.t < scene_began + 1.0:
             v[0] = list(self.eye)
         return v
 
@@ -43,7 +50,9 @@ def level_next():
     and the player can revisit structures it left. Check that the player answers the new waits and that
     the report records the level change without a checkpoint return or a death.
 
-    A second drop in time soon afterward, before any wait passes, marks the end of the opening scene.
+    A second drop of more than 50 ticks from the clock's high to 150 ticks or less marks the end of the
+    opening scene if no wait has passed and the estimated walking speed has never reached 0.05 per read
+    in the new level.
     Also check a player that starts during the scene or early enough to read the previous level's clock."""
     told = []
     for counts, early, scene, begins in (((52, 132), 0.0, None, 0.0), ((52, 132), 2.5, None, 0.0), ((52, 132), 0.0, 6.0, 0.0),
@@ -52,27 +61,32 @@ def level_next():
         lv = answer_of(w)
         lv.resumed, lv.structures_left, lv.volume_scripts = not begins, {0: -1, 2: 5}, {41: -1}
         play(w, lv, 300.0, begins=begins, over=lambda: w.passed and w.passed[-1][0] == 12)
-        q = lv.summary()
+        summary = lv.summary()
         assert w.passed and w.passed[-1][0] == 12, (counts, early, w.passed)
-        text = level_report_text(q, lv.rows)
+        text = level_report_text(summary, lv.rows)
         if counts[0] == counts[1]:
-            assert len(q["set back"]) == 1 and not q["levels"] and lv.resumed and lv.structures_left == {0: -1, 2: 5}, q
+            assert len(summary["set back"]) == 1 and not summary["levels"], summary
+            assert lv.resumed and lv.structures_left == {0: -1, 2: 5}, summary
             continue
-        assert not q["set back"] and not lv.deaths, q["set back"]
+        assert not summary["set back"] and not lv.deaths, summary["set back"]
         if begins:
-            assert w.backs == 2 and not q["levels"] and "The level was set back at" not in text, (w.backs, q["levels"], text)
+            assert w.backs == 2 and not summary["levels"] and "The level was set back at" not in text, (
+                w.backs, summary["levels"], text)
             continue
-        assert [n["volumes"] for n in q["levels"]] == [[52, 132]], q["levels"]
+        assert [n["volumes"] for n in summary["levels"]] == [[52, 132]], summary["levels"]
         assert not lv.resumed and not lv.structures_left and 41 not in lv.volume_scripts and lv.back_rest is None
         assert "Another level began at" in text and "The level was set back at" not in text, text
-        assert (scene is not None) == ("play began" in q["levels"][0]) == ("its opening scene over" in text), q["levels"]
-        told.append("%.0f s" % q["levels"][0]["run second"])
+        new_level = summary["levels"][0]
+        assert (scene is not None) == ("play began" in new_level) == ("its opening scene over" in text), summary["levels"]
+        told.append("%.0f s" % new_level["run second"])
     return "another level told at %s (the count read with the time's fall, before it, and with a scene first), its " \
         "volume answered" % ", ".join(told)
 
 
 def back_run(back_at, limit=400.0, late=0.0):
-    """A level set back at the second BACK_AT: the world, the level answer, its summary."""
+    """Play a level for LIMIT seconds that is set back at the second BACK_AT, or never when that is None.
+    For LATE seconds after the set back the watched values stay as they were before it.
+    Return the world, the level answer and its summary."""
     w = BackWorld([0.0, 0.0, 1.6], DEFAULT_BOXES, (9, 12), back_at=back_at, late=late)
     lv = answer_of(w)
     play(w, lv, limit)
@@ -81,30 +95,33 @@ def back_run(back_at, limit=400.0, late=0.0):
 
 @check
 def level_set_back():
-    """--answer-level when the level is set back: the game time read with the script threads falls over 50 ticks (a revert
-    to a checkpoint), the script waits again for a volume already passed, and the answer forgets its passed waits and answers
-    them again; the report says so. A game time that only runs on sets nothing back. A unit found in a box by a read from
-    before the set back, and then at the start, was moved by it and not carried, and the walk goes on."""
-    w, lv, s = back_run(70.0)
-    back, went = s["set back"], [h["index"] for h in s["hops"]]
-    assert w.backs == 1 and [p[0] for p in w.passed] == [9, 9, 12], w.passed
-    assert len(back) == 1 and back[0]["passed"] == 1 and back[0]["game time"][1] < back[0]["game time"][0] - 50, back
-    assert s["passed"] == [[40, 9], [40, 12]] and went[:1] == [9] and went[-2:] == [9, 12], (s["passed"], went)
-    text = level_report_text(s, lv.rows)
+    """Check --answer-level when the level is set back, a revert to a checkpoint. The game time read with the script
+    threads falls by more than 50 ticks and the script waits again for a volume already passed. The answer forgets
+    its passed waits and answers them again, and the report says so. A game time that only runs on sets nothing back.
+    A unit found in a box by a read from before the set back, and then at the start, was moved by it and not carried,
+    and the walk goes on."""
+    w, lv, summary = back_run(70.0)
+    back, went = summary["set back"], [h["index"] for h in summary["hops"]]
+    assert w.backs == 1 and w.passed_waits() == [9, 9, 12], w.passed
+    assert len(back) == 1 and back[0]["passed"] == 1, back
+    before, after = back[0]["game time"]
+    assert after < before - common.REVERT_BACK, back
+    assert summary["passed"] == [[40, 9], [40, 12]] and went[:1] == [9] and went[-2:] == [9, 12], (summary["passed"], went)
+    text = level_report_text(summary, lv.rows)
     assert "The level was set back at" in text and "its waits read again" in text, text
     assert any("the level was set back; the 1 waits passed" in r["what"] for r in lv.rows), lv.rows
-    w2, _, s2 = back_run(None, 200.0)
-    assert not s2["set back"] and [p[0] for p in w2.passed] == [9, 12], w2.passed
+    w2, _, no_reset = back_run(None, 200.0)
+    assert not no_reset["set back"] and w2.passed_waits() == [9, 12], w2.passed
     w3, lv3, _ = back_run(41.0, 300.0, late=8.0)
     said = [r["what"] for r in lv3.rows]
-    assert w3.backs == 1 and [p[0] for p in w3.passed] == [9, 12] and not any("carried out" in x for x in said) and any(
+    assert w3.backs == 1 and w3.passed_waits() == [9, 12] and not any("carried out" in x for x in said) and any(
         "the set back moved the unit, the walk begins again" in x for x in said), (w3.passed, said[-12:])
     return "set back once at %.0f s with 1 wait passed: volumes 9 and 12 answered again (%s)" % (
         back[0]["run second"], ", ".join("%.0f s" % p[1] for p in w.passed))
 
 
 @check
-def level_pace_learnt():
+def level_pace_learned():
     """Check how the player estimates walking speed and learns it again after a return to a checkpoint.
     With at least three samples the estimate is the second-highest recent speed. One unusually fast walk
     cannot set the pace by itself. The faster walks drop out after RATE_KEPT more walks.
@@ -128,7 +145,7 @@ def level_pace_learnt():
 @check
 def level_rest_grows():
     """Check that the player rests longer after each consecutive return to the same checkpoint.
-    The rest lasts at most BACK_REST_MOST seconds. A different checkpoint starts the count over.
+    The scheduled rest lasts at most BACK_REST_MOST seconds. A different checkpoint starts the count over.
     The player remembers structure changes made before the checkpoint and forgets later ones."""
     lv = still_answer()
 

@@ -1,11 +1,14 @@
-/* port/checks/pools_test_host.c: the host's side of port/checks/test.py's
-   small program: its main, the memory that stands for the game state, a
-   piece of the console's memory, and the console's page calls.
+/* port/checks/pools_test_host.c: the host's side of the small program of
+   pools_test.py: its main, the memory that stands for the game state, a
+   piece of the console's memory, and the console's page calls. At the end is
+   what the game's files ask of the port besides: a copy, the time, and the
+   compiler's stack probe.
 
        pools_test CASE
 
-   runs one case of pools_test.cpp and prints its result; what the
-   checkers found is in their own reports. */
+   runs one case of pools_test.cpp and prints its result. The exit status is
+   3 when the result is below 0 (the case could not be played), 2 when no case
+   is named, else 0. What the checkers found is in their own reports. */
 
 #include <stddef.h>
 #include <stdio.h>
@@ -66,7 +69,10 @@ char *port_checks_test_console(long *size)
 /* the console's page calls under the names the game's objects call them
    by. The page allocator here has four blocks of one size and gives the
    lowest free one, so a block given back and taken again is the same
-   memory, as a test of stale marks needs */
+   memory, as a test of stale marks needs. XPhysicalProtect
+   (port_checks_test_new_owner) does nothing here: checks.c stands in
+   front of it and takes each call as word that the piece has a new
+   owner */
 #define PAGE_BLOCKS 4
 #define PAGE_BLOCK_SIZE 0x4000
 static char page_blocks[PAGE_BLOCKS][PAGE_BLOCK_SIZE] __attribute__((aligned(4096)));

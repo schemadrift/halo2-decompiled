@@ -14,7 +14,7 @@ static fake_joypad *g_joypads;
 #define TWO_STICKS (FAKE_HAS_Z | FAKE_HAS_R | FAKE_HAS_DIRECTION)
 
 /* a press that is seen and over before its pad gets a port: longer than the 8 ms between two looks at the pads, shorter
-   than the 150 ms in which a press may still prove to be a copy (gamepad_reports_twice.c) */
+   than the 150 ms in which a press may still prove to be a copy (both in gamepad_windows.c) */
 enum { TAP_BEFORE_CLAIM_MS = 60 };
 
 /* Windows measures clockwise from up in hundredths of a degree. */
@@ -44,6 +44,9 @@ struct joypad_button
 	int analog;
 };
 
+/* Presses each of the pad's buttons alone, and then each of the eight
+   directions. Returns true if the game reads every one as expected and
+   nothing once all are let go. Prints a NOTE for each wrong one. */
 static bool joypad_buttons(HANDLE pad, int id, const joypad_button *buttons, int count)
 {
 	bool right = true;
@@ -199,7 +202,7 @@ static HANDLE check_dualsense_returns()
 static void check_library_pad_comes()
 {
 	g_fake[0].plugged_in = 1;
-	TEST_CHECK("XGetDeviceChanges", "a gamepad of the library's that comes while they play waits for a button", nothing_changes(1800));
+	TEST_CHECK("XGetDeviceChanges", "a gamepad of the library's that comes while they play waits for a button", nothing_changes(PAST_A_SEARCH_MS));
 	set_buttons(0, FAKE_A);
 	Sleep(TAP_BEFORE_CLAIM_MS);
 	set_buttons(0, 0);
@@ -220,7 +223,7 @@ static void check_joypad_comes()
 {
 	joypad_in(7, 0x046d, 0xc216, TWO_STICKS);
 	*g_listed |= FAKE_LIST_TWO_STICKS;
-	const bool waited = nothing_changes(1800);
+	const bool waited = nothing_changes(PAST_A_SEARCH_MS);
 	g_joypads[7].buttons = 2; /* its second one, the game's A */
 	TEST_CHECK("XGetDeviceChanges", "a pad of the other kind waits for a button too", waited && changes_are(8, 0));
 	HANDLE pad = open_port(3);
@@ -239,6 +242,7 @@ static int run_with_joypads(const char *, void *library)
 {
 	if (!joypads_there(library))
 		return 1;
+	test_clock_take(2);
 	const long *anew = (const long *)GetProcAddress(library, "port_fake_anew");
 	joypad_in(3, 0x054c, 0x0ce6, FAKE_HAS_ALL);
 	joypad_in(9, 0x1234, 0x0003, FAKE_HAS_ALL);
@@ -302,7 +306,9 @@ static int run_with_forms(const char *, void *library)
 	g_joypads[6].axis[4] = 65535;
 	for (int i = 1; i < 6; i++)
 		g_joypads[9].axis[i] = 65535; /* the wheel's pedals */
-	/* The report reader sees a Switch before the joystick calls are loaded. */
+	/* Also list a Switch pad that the report reader cannot open. The search
+	   asks about its map before the joystick calls are loaded. That must not
+	   load the system's calls in place of the stand-in's. */
 	if (!reports_can_be_read(library))
 		return 1;
 	*g_listed = FAKE_LIST_OTHER_MAKERS | FAKE_LIST_SWITCH_1;
@@ -321,10 +327,14 @@ static int run_with_forms(const char *, void *library)
 	return test_done();
 }
 
-/* Test joystick 0 with triggers that act as buttons. Each character in
-   the string gives the game control for the next button, starting at 0.
-   A B X Y are the face buttons. W K are white and black, L R the triggers,
-   < > back and start, ( ) the stick presses. A dash means no control. */
+/* Tests joystick 0 with triggers that act as buttons. Returns true if
+   the first port opens and the game reads the buttons, direction pad
+   and both sticks as expected. STICKS gives the joystick axis numbers
+   in the game's stick order.
+   Each character in BUTTONS gives the game control for the next button,
+   starting at 0. A B X Y are the face buttons. W K are white and black,
+   L R the triggers, < > back and start, ( ) the stick presses.
+   A dash means no control. */
 static bool two_sticks_play(const char *buttons, const int sticks[4])
 {
 	static const struct { char letter; unsigned short digital; int analog; } meanings[] = {
@@ -390,8 +400,9 @@ static int run_with_two_sticks(const char *, void *library)
 	return test_done();
 }
 
-/* a press on both, the second a little later, as a program that shows a pad
-   twice hands it on */
+/* Presses and lets go JOYPAD_BUTTON on joystick 3 and BUTTON on the library's
+   gamepad 1. The library's follows a little later each time, as when a
+   program shows one pad twice. */
 static void press_twins(unsigned short button, unsigned long joypad_button)
 {
 	g_joypads[3].buttons = joypad_button;
@@ -452,7 +463,9 @@ static int run_with_twins(const char *, void *library)
 	return test_done();
 }
 
-/* a pad that nobody knows, at joystick 0, by the player's line for it:
+/* Checks a pad that nobody knows, at joystick 0. The other lines for it in
+   JOYPAD_MAPS (windows_tests.py) put A and B on button 2. They must not
+   apply, so button 2 does nothing. This is the line that counts:
    a:b6,b:b1,lefttrigger:+a2,righttrigger:-a2,leftx:a0,lefty:a1~,dpup:-a3,dpdown:+a3,back:h0.1 */
 static void check_own_line(HANDLE pad)
 {
@@ -504,13 +517,59 @@ static void check_line_before_the_ports_own(HANDLE pad)
 		right && sample_and_read(pad) && buttons_are(0, -1, 0));
 }
 
+/* a pad with four buttons where others have the right stick, at joystick 3, by
+   the player's line for it: each button pushes that stick to one side, and the
+   direction pad and the third axis push the left stick as its own axes do:
+   a:b0,leftx:a0,lefty:a1,-leftx:h0.8,+leftx:h0.2,-rightx:b1,+rightx:b2,
+   -righty:b3,+righty:b4,-lefty:+a2 (down is positive in a line) */
+static void check_sides_of_a_stick(HANDLE pad)
+{
+	fake_joypad &one = g_joypads[3];
+	bool right = pad != NULL && sample_and_read(pad) && sticks_are(0, 0, 0, 0);
+	static const struct { int number; short x, y; } sides[] = {{1, -32768, 0}, {2, 32767, 0}, {3, 0, 32767}, {4, 0, -32768}};
+	for (int i = 0; i < 4; i++)
+	{
+		one.buttons = 1 << sides[i].number;
+		right = right && sample_and_read(pad) && sticks_are(0, 0, sides[i].x, sides[i].y);
+	}
+	one.buttons = 0;
+	TEST_CHECK("XInputGetState", "each of four buttons pushes the right stick to its side", right && sample_and_read(pad) && sticks_are(0, 0, 0, 0));
+	one.direction = 6 * JOY_ANGLE_STEP;     /* left */
+	right = sample_and_read(pad) && sticks_are(-32768, 0, 0, 0);
+	one.direction = 2 * JOY_ANGLE_STEP;     /* right */
+	right = right && sample_and_read(pad) && sticks_are(32767, 0, 0, 0);
+	one.direction = JOY_CENTERED;
+	one.axis[0] = 65535;
+	right = right && sample_and_read(pad) && sticks_are(32767, 0, 0, 0);
+	one.axis[0] = 32768;
+	TEST_CHECK("XInputGetState", "the direction pad pushes the left stick, and so does the stick itself", right);
+	one.axis[2] = 65535;
+	right = sample_and_read(pad) && sticks_are(0, 32767, 0, 0);
+	one.axis[2] = 0;
+	TEST_CHECK("XInputGetState", "half an axis pushes it to one side, the other half to none", right && sample_and_read(pad) && sticks_are(0, 0, 0, 0));
+}
+
+/* the same pad: its line has two buttons for one trigger, lefttrigger:b5,lefttrigger:b6 */
+static void check_two_buttons_for_a_trigger(HANDLE pad)
+{
+	fake_joypad &one = g_joypads[3];
+	bool right = pad != NULL;
+	for (int number = 5; number <= 6; number++)
+	{
+		one.buttons = 1 << number;
+		right = right && sample_and_read(pad) && buttons_are(0, 6, 0xff);
+	}
+	one.buttons = 0;
+	TEST_CHECK("XInputGetState", "each of two buttons for one trigger pulls it", right && sample_and_read(pad) && buttons_are(0, -1, 0));
+}
+
 /* "joypads-map": pads by the player's lines (JOYPAD_MAPS in windows_tests.py).
    SDL_GAMECONTROLLER_IGNORE_DEVICES keeps the Switch pad from the game. */
 static int run_with_maps(const char *, void *library)
 {
 	if (!joypads_there(library))
 		return 1;
-	joypad_in(0, 0x1234, 0x0003, FAKE_HAS_Z | FAKE_HAS_R | FAKE_HAS_DIRECTION);
+	joypad_in(0, 0x1234, 0x0003, TWO_STICKS);
 	*g_listed = FAKE_LIST_MIXED;
 	XInitDevices(3, g_device_types);
 	TEST_CHECK("XGetDeviceChanges", "a pad with a line of the player's is in a port", changes_are(1, 0));
@@ -523,6 +582,13 @@ static int run_with_maps(const char *, void *library)
 	TEST_CHECK("XGetDeviceChanges", "a pad that another program keeps for itself is in none", just_these_come(2, 3000));
 	pad = open_port(1);
 	check_line_before_the_ports_own(pad);
+	XInputClose(pad);
+	joypad_in(3, 0x1234, 0x0004, FAKE_HAS_Z | FAKE_HAS_DIRECTION);
+	*g_listed = FAKE_LIST_MIXED | FAKE_LIST_DUALSENSE;
+	TEST_CHECK("XGetDeviceChanges", "a pad with buttons for a stick is in the next port", just_these_come(4, 3000));
+	pad = open_port(2);
+	check_sides_of_a_stick(pad);
+	check_two_buttons_for_a_trigger(pad);
 	XInputClose(pad);
 	port_gamepad_stop_rumble();
 	return test_done();

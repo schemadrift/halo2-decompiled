@@ -7,10 +7,12 @@
 
 #include "vulkan_watch.h"
 
-/* the accesses that ../vulkan_api.h has no name for, as the port itself never uses them */
+/* These masks help the watch check which accesses a pipeline stage supports.
+   ACCESS_MEMORY covers general memory reads and writes. ACCESS_ALL covers every
+   access the watch recognizes. */
 enum
 {
-	ACCESS_INDIRECT_READ = 0x1, ACCESS_INDEX_READ = 0x2, ACCESS_MEMORY = 0x18000, ACCESS_ALL = 0x1ffff
+	ACCESS_INDIRECT_READ = 0x1, ACCESS_MEMORY = 0x18000, ACCESS_ALL = 0x1ffff
 };
 
 char const *const kind_names[] = { "", "image", "view", "buffer", "memory", "framebuffer", "pass", "pipeline", "set",
@@ -58,7 +60,7 @@ struct object *object_make(int kind, uint64_t handle)
 	if (kind == IMAGE || kind == BUFFER)
 	{
 		if ((o->next_followed = objects_followed))
-			objects_followed->last_followed = o;
+			objects_followed->previous_followed = o;
 		objects_followed = o;
 	}
 	if (kind == QUERIES)
@@ -68,7 +70,6 @@ struct object *object_make(int kind, uint64_t handle)
 }
 
 unsigned long submission_recorded = 1, submission_finished;
-int held_back_count;
 
 void object_use(struct object *o) { if (o) o->used = submission_recorded; }
 
@@ -94,12 +95,12 @@ void object_drop(int kind, uint64_t handle)
 	*at = o->next;
 	if (kind == IMAGE || kind == BUFFER)
 	{
-		if (o->last_followed)
-			o->last_followed->next_followed = o->next_followed;
+		if (o->previous_followed)
+			o->previous_followed->next_followed = o->next_followed;
 		else
 			objects_followed = o->next_followed;
 		if (o->next_followed)
-			o->next_followed->last_followed = o->last_followed;
+			o->next_followed->previous_followed = o->previous_followed;
 	}
 	pthread_mutex_unlock(&watch_lock);
 	free(o->list);
@@ -109,9 +110,9 @@ void object_drop(int kind, uint64_t handle)
 
 VkDevice open_device;
 
-/* a call names an object: 1 when it is there (or no object is named); else
-   reported, and the caller does not pass the call on: the host's driver
-   would read memory it has given back */
+/* Return 1 if the object that a call names is there, or if the call names none (handle 0).
+   Otherwise report it and return 0. The caller must then not pass the call on, because the
+   host's driver would read memory it has freed. */
 int check_there(int kind, uint64_t handle, char const *what)
 {
 	if (!handle || object_find(kind, handle))
@@ -127,16 +128,26 @@ struct object *object_still(int kind, uint64_t handle, unsigned long serial)
 	return o && o->serial == serial ? o : NULL;
 }
 
-/* an image or a buffer is used by a command: it lies in a piece of memory,
-   and that piece is the one it was put in */
-void check_in_memory(struct object *o)
+/* Return the allocation currently using the handle, or NULL if there is none.
+   A reused handle still counts as a use, but its serial shows that the original allocation is gone. */
+static inline __attribute__((always_inline)) struct object *find_checked_memory(struct object *o)
 {
+	struct object *memory;
 	if (!o || (o->kind != IMAGE && o->kind != BUFFER))
-		return;
+		return NULL;
+	memory = o->memory ? object_find(MEMORY, o->memory) : NULL;
 	if (!o->memory)
 		report("%s %s used that lies in no memory", A_KIND(o->kind), kind_names[o->kind]);
-	else if (!object_still(MEMORY, o->memory, o->memory_serial))
+	else if (!memory || memory->serial != o->memory_serial)
 		report("%s %s used whose memory is gone", A_KIND(o->kind), kind_names[o->kind]);
+	return memory;
+}
+
+/* Report an image or a buffer that is used without memory, or after the memory it was bound to is gone.
+   NULL and objects of other kinds pass without a report. */
+void check_in_memory(struct object *o)
+{
+	find_checked_memory(o);
 }
 
 void check_feature(int feature, char const *what)
@@ -157,7 +168,7 @@ static uint32_t stage_accesses(uint32_t stages)
 	if (stages & STAGE_DRAW_INDIRECT)
 		a |= ACCESS_INDIRECT_READ;
 	if (stages & VK_PIPELINE_STAGE_VERTEX_INPUT_BIT)
-		a |= ACCESS_INDEX_READ | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
+		a |= VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
 	if (stages & (STAGE_VERTEX_SHADER | STAGE_TESSELLATION_CONTROL | STAGE_TESSELLATION_EVALUATION |
 		STAGE_GEOMETRY_SHADER | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT))
 		a |= VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
@@ -179,9 +190,12 @@ void check_accesses(uint32_t stages, uint32_t access, char const *what)
 {
 	if (!stages)
 		report("%s names no stage", what);
-	else if (access & ~stage_accesses(stages))
-		report("%s names an access its stages never make (%x of stages %x)", what, access & ~stage_accesses(stages),
-			stages);
+	else
+	{
+		uint32_t const unsupported = access & ~stage_accesses(stages);
+		if (unsupported)
+			report("%s names an access its stages never make (%x of stages %x)", what, unsupported, stages);
+	}
 	if ((stages & VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) && families_played && !family_computes[family_open])
 		report("%s names the compute shaders' stage on a queue that runs none", what);
 }
@@ -193,7 +207,8 @@ static uint32_t const graphics_stages[] = { STAGE_DRAW_INDIRECT, VK_PIPELINE_STA
 	VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT };
 enum { GRAPHICS_STAGES = sizeof(graphics_stages) / sizeof(graphics_stages[0]) };
 
-/* a barrier's source stages and all that come before them, except TOP_OF_PIPE on its own */
+/* Return a barrier's source stages and all that come before them. TOP_OF_PIPE adds no stage,
+   so a source of TOP_OF_PIPE alone gives 0 and waits for no access. */
 static uint32_t stages_before(uint32_t s)
 {
 	int i, seen = 0;
@@ -211,7 +226,8 @@ static uint32_t stages_before(uint32_t s)
 	return m;
 }
 
-/* a barrier's destination stages and all that come after them, except BOTTOM_OF_PIPE on its own */
+/* Return a barrier's destination stages and all that come after them. BOTTOM_OF_PIPE adds no stage,
+   so a destination of BOTTOM_OF_PIPE alone gives 0 and no later access waits. */
 static uint32_t stages_after(uint32_t s)
 {
 	int i, seen = 0;
@@ -237,7 +253,7 @@ static uint32_t stages_whole(uint32_t s)
 
 int pass_number, in_pass;
 VkCommandBuffer frame_commands;
-int into_buffer_ahead, pass_of_frame;
+int into_buffer_ahead;
 
 /* Record which images the frame's command buffer uses in this submission.
    Report an image if the second command buffer touches it after the watch records
@@ -258,7 +274,7 @@ struct object *pass_now, *framebuffer_now;
 static char const *stage_name(uint32_t s)
 {
 	return s & VK_PIPELINE_STAGE_TRANSFER_BIT ? "copy" : s & VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT ? "compute" :
-		s & VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT ? "colour output" : s & STAGE_DEPTH_TESTS ? "depth test" :
+		s & VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT ? "color output" : s & STAGE_DEPTH_TESTS ? "depth test" :
 		s & VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT ? "fragment shader" : s & STAGE_VERTEX_SHADER ? "vertex shader" :
 		s & VK_PIPELINE_STAGE_HOST_BIT ? "host" : "?";
 }
@@ -267,7 +283,7 @@ static char const *stage_name(uint32_t s)
 char const *resource_description(struct object const *o)
 {
 	return o->kind == BUFFER ? "buffer" : o->depth ? "depth image" :
-		o->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT ? "colour image" : "texture image";
+		o->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT ? "color image" : "texture image";
 }
 
 /* Record an access. Reuse an identical entry if no barrier has yet extended its chain. */
@@ -303,35 +319,39 @@ static void access_add(struct object *o, uint32_t stage, uint32_t access, int wr
 	snprintf(a->what, sizeof(a->what), "%s", what);
 }
 
+/* Check for a flush of the allocation in the current submission before the card reads a mapped
+   buffer in noncoherent memory.
+   Record card writes so vkFreeMemory can check for invalidation. check_ranges in
+   vulkan_watch_memory.c records both flushes and invalidations. */
+static inline __attribute__((always_inline)) void check_buffer_coherence(struct object *memory, int write)
+{
+	VkFlags const flags = kind_flags(memory->memory_kind);
+	if (!(flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) || (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
+		return;
+	if (write)
+		memory->card_wrote = 1;
+	else if (memory->mapped && memory->flushed != submission_recorded)
+		report("the card reads memory that is not coherent, and what the processor wrote there was not flushed");
+}
+
 /* Check a command's read or write against earlier accesses and record it for later checks.
    A buffer range includes START and excludes END. For a whole image, use START 0 and END ~0. */
 void access_check(struct object *o, uint32_t stage, uint32_t access, int write, uint64_t start, uint64_t end,
 	char const *what)
 {
+	struct object *memory;
 	int i;
 	if (!o)
 		return;
 	/* it is there, and used from now on */
 	object_use(o);
-	check_in_memory(o);
+	memory = find_checked_memory(o);
 	check_ahead_of_frame(o);
-	if (o->memory)
-		object_use(object_find(MEMORY, o->memory));
+	object_use(memory);
 	if (write)
 		o->written = 1;
-	/* memory that the processor sees and that is not coherent has its own two rules (check_ranges) */
-	if (memory_kind_count && o->kind == BUFFER && o->memory && stage != VK_PIPELINE_STAGE_HOST_BIT)
-	{
-		struct object *k = object_find(MEMORY, o->memory);
-		if (k && (kind_flags(k->memory_kind) & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-			VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) == VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
-		{
-			if (write)
-				k->card_wrote = 1;
-			else if (k->mapped && k->flushed != submission_recorded)
-				report("the card reads memory that is not coherent, and what the processor wrote there was not flushed");
-		}
-	}
+	if (memory_kind_count && o->kind == BUFFER && memory && stage != VK_PIPELINE_STAGE_HOST_BIT)
+		check_buffer_coherence(memory, write);
 	/* Check overlapping ranges where either access writes. An earlier write must be available
 	   and visible to the later stage. An earlier read need only finish before a write. */
 	for (i = 0; i < o->count; i++)

@@ -1,18 +1,26 @@
-"""port/winplay/tests/test_games.py: games.py: the taps through the lobby's lists, and the account of each game's end."""
+"""port/winplay/tests/test_games.py checks games.py for two players on a split screen or a host and guests
+over the network.
+The checks cover the taps that set the score to win and the time limit in the lobby, and the account of each game's end.
+LobbyLists is a made-up lobby. StandInPlanner and MenuRun stand in for port/online's planner and its menu_run.py."""
 
 import os
+import subprocess
+import sys
 
 from winplay.paths import load_script
 from winplay.tests.support import HERE, check
 
 
-def games_file():
+def load_games():
+    """Return a fresh copy of the games.py module for one check."""
     return load_script("winplay_games_test", os.path.join(HERE, "games.py"))
 
 
 class LobbyLists:
-    """The lobby's lists, the squad settings, the game options and a setting's values as games.py steers them: a made-up game
-    that moves by the taps it is sent, with games.Lobby's reading of it."""
+    """A made-up game that responds to taps in the lobby and the lists it opens.
+    The lists are the squad settings, the game options and a setting's values. read() gives what games.Lobby's does.
+    Each row of the game options is a setting's number. The score to win has the number of the kind of game. 7 and 9 are
+    two settings that games.py must not open."""
 
     SCORES = [0, 1, 5, 10, 15, 25, 50]
     TIME_LIMITS = [0, 300, 480, 900]
@@ -61,7 +69,7 @@ class LobbyLists:
             self.row = self.rows.index(self.setting) + 1
 
 
-class OtherPlanner:
+class StandInPlanner:
     """In the place of menu_planner.py's Planner: it notes its own steps and hands the taps to the made-up lobby."""
 
     def __init__(self, copy, plan):
@@ -84,7 +92,7 @@ class OtherPlanner:
 
 class MenuRun:
     """A stand-in for the menu planner and its settings."""
-    Planner, LOBBY_SCREEN, SETTLE, MOVE_WAIT = OtherPlanner, "lobby", 1.0, 2.0
+    Planner, LOBBY_SCREEN, SETTLE, MOVE_WAIT = StandInPlanner, "lobby", 1.0, 2.0
 
 
 def planner_for(games, lobby, plan):
@@ -108,7 +116,7 @@ def tap_through(planner, screens):
 def games_options():
     """games.py: the score to win and the time limit set through the lobby's lists, begun from a lobby shown alone or with
     another screen under it."""
-    g = games_file()
+    g = load_games()
     assert g.nearest([0, 1, 5, 25], 5) == 2 and g.nearest([0, 300, 480], 360) == 1
     assert g.nearest([0, 5], 0) == 0 and g.nearest([1, 5], 0) is None and g.nearest([0], 5) is None
     for wanted, screens, got in (((5, 0), ("lobby",), (5, 0)), ((0, 300), ("under", "lobby"), (0, 300)),
@@ -125,14 +133,15 @@ def games_options():
 
 @check
 def games_menu_focus():
-    """games.py: a profile that has been used opens the main menu on the item it chose last, so the focus is read there, once,
-    before the menu planner's own step moves it."""
-    g = games_file()
+    """Check that games.py reads the main menu's focus once, before the menu planner's own step moves it.
+    The menu restores the last item chosen from global preferences. The step waits until the focus can be read."""
+    g = load_games()
     menu = LobbyLists(g)
     menu.main_menu = lambda copy: menu.item
     planner = planner_for(g, menu, [("menu", 2), ("next",)])
     planner.focus = 0
-    for menu.item, passes, focus in ((None, 0, 0), (2, 1, 2), (3, 2, 2)):
+    for item, passes, focus in ((None, 0, 0), (2, 1, 2), (3, 2, 2)):
+        menu.item = item
         planner.step(1.0, ("menu",), [])
         assert (len(planner.passed), planner.focus) == (passes, focus), "the main menu's focus is read once, and first"
     return "waited for until it can be read, then left alone"
@@ -141,7 +150,7 @@ def games_menu_focus():
 @check
 def games_lobby_stuck():
     """games.py: a lobby that takes no press ends the plan after a while."""
-    g = games_file()
+    g = load_games()
     stuck = LobbyLists(g)
     stuck.tap = lambda button: None
     planner = planner_for(g, stuck, [("options", 5, 0), ("next",)])
@@ -153,7 +162,7 @@ def games_lobby_stuck():
 @check
 def games_account():
     """games.py: the plans for each kind of end, and what it makes of a run."""
-    g = games_file()
+    g = load_games()
 
     class Menus:
         TO_MAIN_MENU, TO_SYSTEM_LINK = [("title",)], [("title",), ("link",)]
@@ -171,7 +180,7 @@ def games_account():
         "only the copy that leads sets the options"
     events = [(1, Menus.SESSION_PRE_GAME), (5, Menus.SESSION_IN_GAME), (9, Menus.SESSION_POST_GAME),
               (12, Menus.SESSION_PRE_GAME), (20, Menus.SESSION_IN_GAME), (30, Menus.SESSION_POST_GAME)]
-    assert g.games_seen(events) == [[5, 9, 12], [20, 30, None]]
+    assert g.games_seen(Menus, events) == [[5, 9, 12], [20, 30, None]]
 
     class Plan:
         stopped, index, steps = None, 4, [0] * 4
@@ -179,13 +188,28 @@ def games_account():
     class Copy:
         name, windows, status, fighter, planner = "split", ("i", "m"), 5, None, Plan
         lines, state_log = [], events + [(33, Menus.SESSION_PRE_GAME)]
-    lines, whole = g.verdict(["pause", "pause"], [Copy])
+    lines, whole = g.verdict(Menus, ["pause", "pause"], [Copy])
     assert whole and "results at 9 s, the lobby again at 12 s" in lines[1], lines
-    lines, whole = g.verdict(["pause", "pause", "pause"], [Copy])
+    lines, whole = g.verdict(Menus, ["pause", "pause", "pause"], [Copy])
     assert not whole and "NOT BEGUN" in lines[3], lines
-    Copy.lines = [(40, "port windows: crash: exception 0xc0000005")]
-    lines, whole = g.verdict(["pause", "pause"], [Copy])
-    assert not whole and "crash" in lines[-1], lines
+    for stop in ("port windows: crash: exception 0xc0000005", "port link: missing platform: void example_call(void) [_example]"):
+        Copy.lines = [(39, "a word before it"), (40, stop)]
+        lines, whole = g.verdict(Menus, ["pause", "pause"], [Copy])
+        assert not whole and lines[-1] == "  " + stop, lines
     Copy.lines, Copy.state_log = [], [(5, Menus.SESSION_IN_GAME), (9, Menus.SESSION_POST_GAME)]
-    assert not g.verdict(["pause"], [Copy])[1], "a game whose lobby never came back counts as whole"
+    assert not g.verdict(Menus, ["pause"], [Copy])[1], "a game whose lobby never came back counts as whole"
     return "three ends, two programs or one; four accounts"
+
+
+@check
+def games_guests():
+    """games.py --guests: a program of its own for each guest, all with the guest's plan; and none more on a split screen."""
+    def said(*more):
+        return subprocess.run([sys.executable, os.path.join(HERE, "games.py"), "--dry-run", "--data", HERE, "--xbe", "x", *more],
+                              capture_output=True, text=True)
+    copies = [word for word in said("--players", "network", "--guests", "2").stdout.split() if word.startswith("--copy=")]
+    assert copies == ["--copy=host=winplay-host", "--copy=guest=winplay-guest", "--copy=guest2=winplay-guest"], copies
+    assert "--copy=guest2" not in said("--players", "network").stdout
+    for wrong in (("--guests", "2"), ("--players", "network", "--guests", "0")):
+        assert "--guests" in said(*wrong).stderr, wrong
+    return "one guest, two, and none on a split screen"

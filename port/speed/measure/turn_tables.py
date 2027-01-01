@@ -46,9 +46,10 @@ def mean_error(values):
     return mean, math.sqrt(sum((v - mean) ** 2 for v in values) / (len(values) - 1) / len(values))
 
 
-def summarise(names, turns, processors=None):
-    """Return one row of averages per form. Compare each turn's work with form zero in the same round,
-    then average the fractional savings. With PROCESSORS, estimate the frame rate at full processor use."""
+def summarize(names, turns, processors=None):
+    """Return one row of averages per form. Compare each other form's work with form zero in the same round,
+    then average the fractional savings. Skip comparisons where form zero's work is missing or zero.
+    With PROCESSORS, estimate the frame rate at full processor use."""
     first = {t["round"]: t["work"] for t in turns if t["form"] == 0}
     rows = []
     for number, name in enumerate(names):
@@ -65,6 +66,7 @@ def summarise(names, turns, processors=None):
     return rows
 
 
+# Each column: its heading, the row's key, the number format, and the factor that the value is multiplied by.
 COLUMNS = (("Work a frame, ms of processor time", "work", "%.1f", 1), ("Standard error", "error", "%.1f", 1),
            ("Less than the first by", FRACTION_SAVED, "%.1f%%", 100), ("Standard error", SAVING_ERROR, "%.1f", 100),
            ("Frames a second", "fps", "%.1f", 1), ("Processors got", "got", "%.2f", 1),

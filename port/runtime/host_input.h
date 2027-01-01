@@ -27,8 +27,9 @@ void PORT_HOST_CALL port_gamepad_disconnect(int port);
    with "pad N". */
 int PORT_HOST_CALL port_gamepad_claim(void);
 /* Call this when connecting a real gamepad. Until it disconnects, the
-   runtime samples its buttons at the console's frame rate. A tap entirely
-   between samples is lost. For other sources, such as scripts, the
+   runtime samples its buttons at each read by the game and, if a frame takes
+   longer than the console's, at the console's frame rate in between. A tap
+   entirely between samples is lost. For other sources, such as scripts, the
    runtime checks for presses at every change of state. So a press given to
    the port before this call waits for the game's next read: it is the one
    that brought the gamepad in, and it may be over by now. A real gamepad's
@@ -51,9 +52,11 @@ void PORT_HOST_CALL port_gamepad_set_state(int port, unsigned short buttons, con
    still awaits a read, otherwise 0. The script and the window use this
    to decide when to release a tap or key.
    The runtime can keep two presses of a button between reads. The game
-   sees down, up, down on successive reads. Real gamepads follow the
-   sampling rule in port_gamepad_device. Only the latest stick positions
-   are kept. */
+   sees down, up, down on successive reads. After more than a second
+   without a read, the runtime drops queued presses from real gamepads
+   and keeps at most one per button from other sources. Real gamepads
+   follow the sampling rule in port_gamepad_device. Only the latest
+   stick positions are kept. */
 int PORT_HOST_CALL port_gamepad_state_read(int port);
 /* Tell the runtime when a film starts (1) or ends (0).
    Starting a film clears pending presses on all ports. During a film,
@@ -71,8 +74,9 @@ int PORT_HOST_CALL port_gamepad_state_read(int port);
    this count, as port/window/window_player.c does. */
 void PORT_HOST_CALL port_gamepad_film(int shown);
 unsigned PORT_HOST_CALL port_gamepad_forgotten(void);
-/* Lists the buttons the game sees as held and returns their count, even
-   if the list does not fit in the SIZE bytes of text. An entry looks like
+/* Lists buttons with nonzero readings and returns their count, even
+   if the list does not fit in the SIZE bytes of text. The game may
+   treat an analog button on the list as up because of its threshold. An entry looks like
    "gamepad 1: a (255)". The keyboard and mouse appear as the gamepad
    of their port. Digital buttons use the last read. For each of the eight
    analog buttons, the larger value from the last two reads counts, since
@@ -88,17 +92,20 @@ void PORT_HOST_CALL port_gamepad_rumble(int port, unsigned short *left, unsigned
    port's state, so the game reads the device as it is at that moment (the
    backend calls port_gamepad_set_state, or port_gamepad_disconnect when it
    finds the gamepad gone). XGetDeviceChanges also polls all ports when
-   choosing player one. The runtime calls send_rumble() on a change
-   of focus or a stop. On Windows the worker sends the speeds except
-   at exit. Set these calls before plugging a gamepad in. */
+   choosing player one. The runtime calls send_rumble() when the player
+   leaves the gamepads or comes back (port_gamepad_away) and when every motor
+   is to stop (port_gamepad_stop_rumble). On Android it also calls it each
+   time the game sets the motor speeds. On Windows send_rumble() sends the
+   speeds only at exit. At other times a thread of the backend sends them.
+   Set these calls before plugging a gamepad in. */
 void PORT_HOST_CALL port_gamepad_backend_calls(void (PORT_HOST_CALL *before_read)(int port),
 	void (PORT_HOST_CALL *send_rumble)(void));
-/* A call before a read kept for one port (NULL takes it away), for a
-   source of input that owns that port alone (the window's keyboard and
-   mouse) beside a backend that holds the calls above: the game's
-   XInputGetState of that port makes this call first, then the backend's
-   before_read. port_gamepad_disconnect of the port takes the call away,
-   so a source sets it after plugging its gamepad in. */
+/* Register a function to update one port before the game reads it.
+   Pass NULL to remove it. This lets a source with its own port, such
+   as the window's keyboard and mouse, work alongside the backend.
+   XInputGetState calls this function first, then the backend's
+   before_read. Register it after connecting the gamepad because
+   port_gamepad_disconnect removes it. */
 void PORT_HOST_CALL port_gamepad_port_calls(int port, void (PORT_HOST_CALL *before_read)(int port));
 /* A keyboard and mouse that play in PORT beside its gamepad, for a player
    who has both and is one player: the port is plugged in while either is
@@ -113,23 +120,30 @@ void PORT_HOST_CALL port_gamepad_port_calls(int port, void (PORT_HOST_CALL *befo
 void PORT_HOST_CALL port_gamepad_beside(int port, unsigned short buttons, const unsigned char analog[8],
 	short left_x, short left_y, short right_x, short right_y);
 int PORT_HOST_CALL port_gamepad_beside_there(int port);
-/* The ports (a bit each, port 0's the lowest) whose gamepad the player is
-   away from: another program is in front of the game's window, and what the
-   gamepad does is meant for that one. The game reads such a gamepad as
-   plugged in with nothing held, and its motors stand still. Told again with
-   0 every gamepad is the game's once more; a button still held then counts
-   when it is next pressed, as a key held on the way back does, and a motor
-   runs as the game asks. A gamepad that comes meanwhile is away too. The
-   scripted gamepads are nobody's to be away from and stay as they are, and
-   so does a keyboard beside a gamepad (port_gamepad_beside), whose source
-   sees to it itself. */
+/* On loss of focus, clear held and queued keyboard and mouse input.
+   Leave any gamepad sharing the port alone. */
+void PORT_HOST_CALL port_gamepad_release_keys(int port);
+/* Suspend gamepad input and rumble on the selected ports while another
+   program is in front of the game window and receives the player's input.
+   Each bit selects one port, with port 0 in the lowest bit.
+   The game sees each selected gamepad as connected with nothing held.
+   This also applies to a gamepad that connects while the player is away.
+
+   Pass 0 to resume all gamepads. The motors run as the game requests.
+   The runtime hides a button it sees as held on return until it
+   sees a release. A partial release can restore an analog button's
+   remaining pressure.
+
+   Scripted gamepads keep running. A keyboard that shares a gamepad's
+   port (port_gamepad_beside) handles the change itself. */
 void PORT_HOST_CALL port_gamepad_away(unsigned ports);
-/* The state of a keyboard and mouse that have PORT to themselves, as with
-   port_gamepad_set_state, but lent: while every port is taken,
+/* Set the state of a keyboard and mouse that have PORT to themselves, as
+   port_gamepad_set_state does, and lend the port: while every port is taken,
    port_gamepad_claim gives this one to a gamepad that comes, so a fourth
-   gamepad plays too. 0 as long as none has come. 1: one is in, or was and
-   has gone again; this state was not taken, and from now on the keyboard's
-   state goes beside it (port_gamepad_beside). */
+   gamepad plays too.
+   Return 0 as long as no gamepad has come in. Return 1 when one is in, or
+   was in and has gone again. This state was then not taken, and from now on
+   the keyboard's state goes beside the gamepad (port_gamepad_beside). */
 int PORT_HOST_CALL port_gamepad_lend(int port, unsigned short buttons, const unsigned char analog[8],
 	short left_x, short left_y, short right_x, short right_y);
 /* Return the game's port number (0 to 3) for the claimed port.
@@ -143,13 +157,16 @@ int PORT_HOST_CALL port_gamepad_seat(int port);
 /* How far the view turns with a phone that its player tilts, for mouse_look.cpp:
    the turn that came with the game's last read of the first player's port, in
    radians, right and down positive, given once. PORT is the game's. may_turn
-   is 0 in a pause and while a script holds the view still, which loses the turn;
-   zoomed is 1 while the player looks through a scope. Returns 1 when there is a
-   turn, and 0 with two zeros when there is none, as always on a PC. */
+   is 0 in a pause, in a menu and while a script holds the view still, which
+   loses the turn; zoomed is 1 while the player looks through a scope. Returns
+   1 when there is a turn, and 0 with two zeros when there is none, as always
+   on a PC. On Android may_turn also tells the app whether the first player can
+   look around. So make the call for every picture, even if may_turn is 0 or
+   tilting is off (port/android/host/tilt.c). */
 int PORT_HOST_CALL port_gamepad_tilt(int port, int may_turn, int zoomed, float *right, float *down);
 /* every motor off: zeroes the speeds the game asked for in all four ports
    and at exit has the backend send them before the call returns.
-   On Windows an earlier stop goes through the worker. For the way out
+   On Windows a thread of the backend sends an earlier stop. For the way out
    of the program: a host may leave a gamepad's motors running after the
    program that started them has ended. The runtime calls it itself when
    the program ends through exit (the first XInitDevices registers it with
@@ -170,8 +187,9 @@ void PORT_HOST_CALL port_gamepad_stop_rumble(void);
 
    Without a map, HALO2_PORT_GAMEPAD_SWAP_XY=1 swaps BTN_X and BTN_Y,
    and 0 leaves them alone. The default swaps them on PlayStation and
-   Nintendo pads, whose drivers name buttons by position. A map supplied
-   by the player takes precedence (gamepad_evdev_maps.c).
+   Nintendo pads, whose drivers name buttons by position. With a map of
+   the port's own, 1 still swaps X and Y. A map supplied by the player or
+   a launcher takes precedence (gamepad_evdev_maps.c).
 
    A writable device with FF_RUMBLE receives the motor speeds as a rumble
    effect. The kernel removes the effect when the stream closes, even if
@@ -181,9 +199,12 @@ int PORT_HOST_CALL port_evdev_attach(int fd);
 /* The Windows backend (gamepad_windows.c; built only for Windows). It
    starts with the game's XInitDevices, loads the system's gamepad library
    at run time (HALO2_PORT_GAMEPAD_LIBRARY names another one with
-   XInputGetState and optionally XInputSetState; HALO2_PORT_GAMEPADS=0 turns the backend off), plugs each
-   gamepad the library reports into a free port, polls it every 8 ms
-   and sends the motor speeds the game asks for. PlayStation pads, the
+   XInputGetState and optionally XInputSetState; HALO2_PORT_GAMEPADS=0 turns the backend off) and looks for a free
+   port for each gamepad the library reports. It polls pads that have
+   a port or wait for one every 8 ms. With XInputSetState it sends
+   the requested motor speeds to pads in ports. A new gamepad that
+   may duplicate a mapped gamepad waits for a button press of its own
+   or for the last mapped gamepad to leave. PlayStation pads, the
    Switch Pro Controller and the Joy-Con, which the library does not report,
    are read by their own reports (gamepad_reports.c) unless the player's
    settings give them a map. Mapped pads use the system's joystick calls
@@ -222,8 +243,11 @@ int PORT_HOST_CALL port_gamepad_script_port(void);
 }
 #endif
 
-/* the digits of a map line's GUID that have a pad's maker and model, as the
-   log names them for a player who looks for the line in a list */
+/* A printf format and its arguments for the digits by which a player finds a
+   gamepad's line in a list of gamepad maps (HALO2_PORT_GAMEPAD_MAP,
+   docs/gamepads.md). Such a line starts with 32 hex digits, its GUID. The
+   numbers of the maker and the model are in it, each with its low byte first
+   and two zero bytes between them. */
 #define PORT_MAP_DIGITS "%02x%02x0000%02x%02x"
 #define PORT_MAP_DIGITS_OF(maker, model) \
 	(unsigned)(maker) & 0xff, (unsigned)(maker) >> 8 & 0xff, \

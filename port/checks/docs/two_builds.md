@@ -16,7 +16,7 @@ states part. What the language leaves open, a compiler may answer another way wh
 The first plays the campaign's opening with nothing pressed, up to the second map. In the second two gamepads play, and
 each level of the campaign is won after 3,000 ticks by the game's own function, so that one run goes through them all.
 The menus' presses are a script's, each made as its screen comes: `port/play`'s for one player, one put together from
-the parts in `host/menus.txt` for several, or the one named behind the `--`. `--play 3` or `4` is the port's experiment
+the parts in `host/menus.txt` for several, or the one named after the `--`. `--play 3` or `4` is the port's experiment
 with as many players in a campaign; `--difficulty legendary` chooses another difficulty than normal for two and more.
 
 With `--split-screen` four gamepads play one game of each of the seven types on one screen, each on another map.
@@ -39,7 +39,7 @@ what differs between those two runs is the clock's or the machine's doing and is
 builds alone is named with its first tick, and each level gets a line that says whether the seed and the objects' places
 stayed the same in it. Each run also writes its whole state once, at the tick `--whole` names, and the fields that
 differ there are named by their table, record and place; where a table parts earlier than that, the three are played
-once more with the whole state written at that tick. Those files hold what the game made of the player's data and are
+again with the whole state written at that tick, until none parts before it. Those files hold what the game made of the player's data and are
 deleted. The exit status is 1 when a table's lines differ between the builds alone; the whole state also has addresses
 of code in it, which are others in any two builds. `build/checks/states/` keeps the lines and `summary.txt`.
 
@@ -49,7 +49,7 @@ What the clock would decide is held still in every run (`host/states.cpp` says h
 | --- | --- |
 | a frame is one tick long, and in a level no frame waits for the screen | how many ticks a second there are does not matter to the play, and a run takes less time |
 | the random seeds are set until a map's first tick has ended, and with them the number by which several players get their starting places | the game takes them from the clock |
-| the second seed, for what is only seen and heard, is set again before each tick, for each object and before a tick's shots; and a seed of its own has whatever draws for the play, or as often as there is room for it: a hit on a player, the shaking of a player's camera, the effects, their particles, a sound, a unit's next idle movement, the choice of an animation and of a sound's recording | pictures, particles and sounds draw from it too, as often as the clock lets them, and one draw more moves every draw behind it. But an actor waits for as long as its line of speech lasts, a shot starts where the drawn movement of its weapon has the muzzle, a hit turns the player's view by a drawn angle, the help with the aim measures from the place of the camera, and an actor sees another by a line to its head |
+| the second seed, for what is only seen and heard, is set again before each tick, for each object and before a tick's shots; and each of the following has a seed of its own while it draws, because the play depends on it or because it draws as often as there is room: a hit on a player, the shaking of a player's camera, the effects, their particles, the marks on the ground, a sound, a unit's next idle movement, the choice of an animation and of a sound's recording | pictures, particles and sounds draw from it too, as often as the clock lets them, and one draw more moves every later draw. But an actor waits for as long as its line of speech lasts, a shot starts where the drawn movement of its weapon has the muzzle, a hit turns the player's view by a drawn angle, the help with the aim measures from the place of the camera, and an actor sees another by a line to its head |
 | a voice moves nobody's face or hands | how far it has played is the sound device's time, and its data comes from the disk when it comes. The head goes with the face, and what an actor sees of another is a line to its head |
 | while a frame's gamepads are read the clock says one tick after the last reading | a button held for so many milliseconds takes a weapon or a seat |
 | with `--play`, what each gamepad holds on a tick is worked out from the tick alone (`host/states_play.h`: walks, turns, fire, grenades, blows, jumps, seats, a new choice every 24 ticks) | a person's or a script's press is read a frame earlier or later |
@@ -79,7 +79,7 @@ has been held against the console's results.
 
 One place in the game's source came to light this way: a contact block whose distance nobody set, so that crates which
 settle on each other lay elsewhere in each build. The console's stack holds 0 there, and
-`src/havok_weld_entry_append.cpp` sets it.
+`src/physics_library/compound_contacts/physlib_weld_entry_append.cpp` sets it.
 
 **The Windows program.** `--windows` plays the player's Linux program and the player's Windows program, both at `-O2`
 with the console's roundings, the Windows one under Wine, in the prefix that `port/winplay` keeps. The program is
@@ -97,8 +97,8 @@ machine's doing. In another order that hides what the rewriting changed. Where t
 change at a time and play again. The rounding step (`port/compat/float_unit.py`) is part of each build: a new rule there
 moves objects with no change in the source.
 
-The last but one command compares the usual build with one in which every variable that a function makes and does not
-set is cleared: what differs then was made from whatever the stack held.
+The command with `--flag=-ftrivial-auto-var-init=zero` compares the usual build with one in which every variable that a
+function makes and does not set is cleared: what differs then was made from whatever the stack held.
 
 No two runs agree in the tables of what is only seen and heard (lights, decals, particles, effects, trails, cloth,
 looping sounds, lines of speech): the summary names them in one line, and they never count as a difference between the

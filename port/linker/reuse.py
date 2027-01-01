@@ -12,6 +12,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import source_tree
+
 from .common import ROOT, environment
 from .compiler_errors import ERROR_RE
 from .host import Host, host_file
@@ -47,7 +49,10 @@ def refused_for_source(codes, logs, root=None):
 
 
 def made_before(text):
-    """(a log without its last line that says what the object was made of, that digest or None)."""
+    """Split a compile log at the last occurrence of MADE_LINE.
+    The log normally ends with this marker and the digest of the object's inputs.
+    Return the text before the marker and everything after it with surrounding whitespace removed.
+    Return the original log and None if the marker is absent, does not start a line, or the log lacks a final newline."""
     at = text.rfind(MADE_LINE)
     if at < 0 or (at and text[at - 1] != "\n") or not text.endswith("\n"):
         return text, None
@@ -56,6 +61,7 @@ def made_before(text):
 
 def refused_before(text):
     """Returns the syntax probe's output from an earlier compile log marked as a source failure, or None.
+    Leaves out the probe's command, the first line after PROBE_LINE.
     Takes the log after made_before removes its digest line."""
     if not text.endswith("\n" + REFUSED_LINE + "\n") or PROBE_LINE not in text:
         return None
@@ -76,20 +82,27 @@ def text_state(path):
     return hashlib.sha1(data).hexdigest(), data.decode("utf-8", "replace")
 
 
-def shown_path(path):
-    """A file's path from the tree's root, or whole when it is outside."""
-    rel = os.path.relpath(path, ROOT)
+def shown_path(path, root=ROOT):
+    """Return a path relative to root, keeping the supplied path if the relative one starts with '..'."""
+    rel = os.path.relpath(path, root)
     return str(path) if rel.startswith("..") else rel
 
 
-def included_sources(path, text):
-    """Yield existing files named by quoted includes with a suffix other than .h, in source order."""
-    for match in INCLUDE_NAMED_RE.finditer(text):
-        name = match.group(1)
-        suffix = os.path.splitext(name)[1]
-        source = path.parent / name
-        if suffix and suffix != ".h" and source.is_file():
-            yield source
+def included_sources(path, text, root=ROOT):
+    """Yield the files named by quoted includes with a suffix other than .h, in source order: each beside the file that
+    includes it, or a game file by its name."""
+    for name in INCLUDE_NAMED_RE.findall(text):
+        if os.path.splitext(name)[1] in ("", ".h"):
+            continue
+        if (path.parent / name).is_file():
+            yield path.parent / name
+        elif name in (game_files := source_tree.by_name(root)):
+            yield root / game_files[name]
+
+
+def digest_lines(lines):
+    """Hash the lines in order, with a newline between them and undecodable path bytes preserved."""
+    return hashlib.sha1("\n".join(lines).encode("utf-8", "surrogateescape")).hexdigest()
 
 
 def headers_state(root=None):
@@ -111,8 +124,8 @@ def headers_state(root=None):
         except OSError:
             continue
         made.append("%s\t%s" % (os.path.relpath(p, root), digest))
-        made.extend(str(source_state(q)) for q in included_sources(p, text))
-    STATES[key] = hashlib.sha1("\n".join(made).encode("utf-8", "surrogateescape")).hexdigest()
+        made.extend(str(source_state(q)) for q in included_sources(p, text, root))
+    STATES[key] = digest_lines(made)
     return STATES[key]
 
 
@@ -147,16 +160,16 @@ def source_files(path, own=True):
 def source_state(path, own=True):
     """source_files in one digest; None when a file cannot be read."""
     files = source_files(path, own)
-    return None if files is None else hashlib.sha1("\n".join(
-        "%s\t%s" % (shown_path(f), digest) for f, digest in files).encode("utf-8", "surrogateescape")).hexdigest()
+    if files is None:
+        return None
+    return digest_lines("%s\t%s" % (shown_path(f), digest) for f, digest in files)
 
 
 def made_of(path, own=True):
     """What an object is made of, in one digest: the compilers, headers and source files. own=False omits the source
     itself. None when the source cannot be read, and the object is then never kept."""
     source = source_state(path, own)
-    return None if source is None else \
-        hashlib.sha1("\n".join((tools_state(), headers_state(), source)).encode()).hexdigest()
+    return None if source is None else digest_lines((tools_state(), headers_state(), source))
 
 
 def write_record(path, text, source, own=True):
@@ -190,8 +203,8 @@ TOOL_FILES = []
 
 
 def tool_files():
-    """The files outside the tree that an object or the program is made with: the compilers, what they load and run, and the
-    host's 32-bit libraries and start-up objects, whose packages bring the headers too."""
+    """The files outside the tree that --reuse checks for objects. These include the compilers, selected programs
+    and libraries they use, and the host's 32-bit libraries and start-up objects, whose packages bring the headers too."""
     if not TOOL_FILES:
         found = []
         for name in HOST_COMPILERS:
@@ -215,9 +228,9 @@ COMPILER_SETTINGS = ("CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "LIBRARY_P
 def tools_state():
     """The digest of tool_files, by name, size and times, and of the compilers' settings in the environment."""
     if "tools" not in STATES:
-        STATES["tools"] = hashlib.sha1("\n".join(
-            ["%s\t%s" % (f, READ.setdefault(f, file_mark(f))) for f in tool_files()] +
-            ["%s=%s" % (n, os.environ.get(n, "")) for n in COMPILER_SETTINGS]).encode("utf-8", "surrogateescape")).hexdigest()
+        lines = ["%s\t%s" % (f, READ.setdefault(f, file_mark(f))) for f in tool_files()]
+        lines.extend("%s=%s" % (n, os.environ.get(n, "")) for n in COMPILER_SETTINGS)
+        STATES["tools"] = digest_lines(lines)
     return STATES["tools"]
 
 
@@ -240,7 +253,9 @@ def command_key(words, tag_dir=None):
 
 
 def reuse_record(cmd, tag_dir, kind="", digest="", made=None):
-    """The text of the record beside an object: its command, how it was built, a unit's digest, and what it was made of."""
+    """The text of the record beside an object: its command, how it was built, a digest, and what it was made of.
+    kind says in words how it was built, or is empty. digest is that of the text of a source file the link generates
+    (inline_units.py). It is stored under "text" and is empty for a file of the tree. made is made_of's digest."""
     return json.dumps({"command": command_key(cmd, tag_dir), "kind": kind, "text": digest, "made": made}) + "\n"
 
 

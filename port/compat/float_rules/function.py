@@ -8,9 +8,9 @@ block control comes from."""
 import re
 
 from float_rules.forms import (
-    BINARY, CALL, CALLEE, CHOICE, COMPARE, DOUBLED, EDGE, EDGES, FROM_INTEGER, INTRINSIC, IN_DOUBLE, IN_PLACE, LABEL,
-    LIBRARY, LOW_BYTE, MATHS, MERGED, NARROW, NEGATE, PHI, PLACE, RESULT, RETURN, TOKEN, TO_INTEGER, TURNS, WIDEN, gives_rounded,
-    is_call, is_vector_root, plain)
+    BINARY, BLOCK_END, CALL, CALLEE, CHOICE, COMPARE, DOUBLED, EDGE, EDGES, FIELD, FROM_INTEGER, INTRINSIC, IN_DOUBLE, IN_PLACE,
+    LABEL, LIBRARY, LOW_BYTE, MATHS, MERGED, NARROW, NEGATE, PART, PHI, PLACE, RESULT, RETURN, TOKEN, TO_INTEGER, TURNS, TWO_WAYS,
+    WIDEN, gives_rounded, is_call, is_vector_root, plain)
 
 
 class Function:
@@ -18,7 +18,7 @@ class Function:
 
     def __init__(self, lines, in_place=IN_PLACE, divisors=(), whole=True):
         self.lines = lines
-        self.divisors = divisors     # variables of the source of which one inverse serves several divisions
+        self.divisors = divisors     # divisors marked for possible sharing of an inverse
         self.asked = ()              # and those of which a root or a sine was taken twice
         self.block = []          # by line: the number of its basic block. part() and sink() move single lines to another
         self.labels = {}         # by label: the number of the block that it begins
@@ -46,7 +46,7 @@ class Function:
         self.bypass_paths = {}   # (start, block to avoid) -> whether a path leads past that block
         self.loop_blocks = {}    # (block to avoid, long loops only) -> blocks on those loops
         self.arguments = set(TOKEN.findall(head[head.index("("):])) if "(" in head else set()
-        self.steps = {}          # line -> (kind, match)
+        self.steps = {}          # line -> (kind, match). "from" makes a float of an integer, "to" an integer of a float
         for i, line in enumerate(lines[1:], 1):
             found = TOKEN.findall(line)
             m = RESULT.match(line)
@@ -70,8 +70,8 @@ class Function:
         # by float_returns.txt: whether this function's own result is rounded, and the calls whose result comes back so
         self.rounds_result = gives_rounded(head)
         self.rounded = {i for i, (kind, m) in self.steps.items() if kind == "call" and gives_rounded(lines[i])}
-        # A store that ends both arms of a branch clang moves behind the branch, and writes a phi for what each arm stores:
-        # by the name it gives this one it is told from a variable of the source. It counts as a store in each arm.
+        # When both arms end with a store to the same place, clang moves the store to the join and selects the value
+        # with a phi. Its name distinguishes it from a source variable. It counts as a store in each arm.
         self.merged = {i for i, (kind, m) in self.steps.items() if kind == "phi" and MERGED.search(plain(m.group(1))) and
                        all(re.match("  store float ", lines[u]) for u in self.uses.get(m.group(1), ()))}
 
@@ -104,7 +104,8 @@ class Function:
 
     def part(self):
         """Assign separate block numbers to operations from branches that clang folds into a select.
-        An operation used only by selects gets its own block. Operations used only in that block join it.
+        An arithmetic operation of the source used only by selects gets its own block.
+        Other arithmetic of the source used only in that block joins it.
         This changes the rounding analysis and leaves the LLVM instructions in place."""
         number = self.block_count
         for i in sorted(self.steps, reverse=True):
@@ -149,12 +150,15 @@ class Function:
         """Assign an eligible operation to the block of its only use when the console computes it there.
         For ordinary arithmetic, some path from the original block must bypass the block that uses it.
         Roots, sines and similar operations do not need that path. Clang leaves the call in its original
-        block. The console also calls the functions of LIBRARY in their original block."""
+        block. The console also calls the functions of LIBRARY in their original block. An operation
+        that the source stores in a field stays with its store.
+        An operation that starts from a number in memory also stays if a store, or a call that clears the float unit, lies
+        ahead of its use. No operation moves to a phi, or into a loop that leaves out its original block."""
         for i in sorted(self.defined.values(), reverse=True):
             reads = self.reads(i)
             if len(reads) != 1 or self.block[reads[0]] == self.block[i] or LIBRARY.match(self.lines[i]) or not (
                     MATHS.match(self.lines[i]) or self.steps.get(i, ("call",))[0] not in
-                    ("call", "phi", "choice", "compare", "to", "return")):
+                    ("call", "phi", "choice", "compare", "to", "return") and FIELD not in self.steps[i][1].group(1)):
                 continue
             to = self.block[reads[0]]
             if self.from_memory(i) and any(self.stores[k] or self.lines[k].startswith("  store ") for k in range(i, reads[0])):
@@ -202,7 +206,9 @@ class Function:
         return self.loop_blocks[outside, long]
 
     def predecessors(self):
-        """By basic block: the blocks that branch to it."""
+        """Return, by basic block, the set of blocks that branch to it on the console.
+        A switch also lists targets on its case lines, which begin with four spaces and an integer type.
+        An invoke lists its targets on its second line after "to label". short_cuts adds the branches clang folded."""
         predecessors = [set() for _ in range(self.block_count)]
         for i, line in enumerate(self.lines):
             if re.match(r"  (?:br|switch|indirectbr|invoke) ", line) or line.startswith("    i") or "to label" in line:
@@ -210,7 +216,33 @@ class Function:
                     t = self.labels.get(target.strip('"'))
                     if t is not None:
                         predecessors[t].add(self.block[i])
+        for block, arm in self.short_cuts():
+            predecessors[arm].add(block)
         return predecessors
+
+    def short_cuts(self):
+        """Yields (block, arm) for each part of a condition that decides it alone: of (a || b) the console goes to the arm without
+        a look at b if a holds. clang combines the parts. source_form.branches() ends a block after each one."""
+        for i, line in enumerate(self.lines):
+            if " = fcmp " not in line or not BLOCK_END.match(self.lines[i + 1]):
+                continue
+            name, kind = RESULT.match(line).group(1), None
+            while True:
+                uses = set(self.uses.get(name, ()))
+                if len(uses) != 1:
+                    break
+                user = self.lines[uses.pop()]
+                part = PART.match(user)
+                if not part:
+                    ways = TWO_WAYS.match(user)
+                    arm = self.labels.get(ways.group(kind).strip('"')) if ways and kind else None
+                    if arm is not None:
+                        yield self.block[i], arm
+                    break
+                joined = part.group(2) or ("or" if "i1 true" in user else "and")
+                if kind not in (None, joined):
+                    break
+                name, kind = part.group(1), joined
 
     def live_range(self, i):
         """Where the value of line i is live beyond the basic block that makes it: the blocks it is live into, those it is live
@@ -237,7 +269,8 @@ class Function:
 
     def dropped(self, i):
         """The edges (from, to) on which the value of line i dies: it is live out of the first block and not into the second, so
-        the float unit would have to throw it away there. Not an edge that hands over another value of the same variable."""
+        the float unit would have to throw it away there. Skip edges that give the value to a phi.
+        Also skip edges into blocks that give the same phi a different value."""
         live_in, live_out, given = self.live_range(i)
         predecessors = self.predecessors()
         name = RESULT.match(self.lines[i]).group(1)
@@ -285,13 +318,16 @@ class Function:
             LOW_BYTE.match(self.lines[u]) for u in self.reads(i)))
 
     def operands(self, i):
+        """Return the floats that step i works with, as names or numbers in the order of the text.
+        A choice gives its two values without the condition. A phi, a call, a float made from an integer and a narrowed
+        double give an empty list."""
         kind, m = self.steps[i]
         if kind in ("binary", "compare", "choice"):
             return [m.group(4), m.group(5)]
         if kind == "negate":
             return [m.group(4)]
         if kind == "intrinsic":
-            return [re.sub(r"^float (?:\w+ )*(?=[%s\d.+-])" % "%", "", part.strip()) for part in m.group(5).split(",")]
+            return [re.sub(r"^float (?:\w+ )*(?=[%\d.+-])", "", part.strip()) for part in m.group(5).split(",")]
         if kind in ("widen", "to"):
             return [m.group(3)]
         if kind == "return":

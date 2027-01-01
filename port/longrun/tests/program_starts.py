@@ -1,9 +1,10 @@
-"""Test how trouble.py sets up a run on Linux and Windows.
+"""Test how evening.py, trouble.py and keys.py start the program on Linux and Windows (starts/), and what they put before it.
 
-Start at program_starts(). It builds the stand-ins and runs the checks.
+Start at program_starts(), the last function. It builds the stand-ins and runs the checks.
 Small programs in host/ exercise the stand-in clock and sound card. Temporary drives exercise
-write restrictions and a full disk. The Windows tests check startup files, process selection,
-symbol lookup and the exports of the sound and gamepad libraries without running Wine."""
+write restrictions and a full disk. The Windows checks run without starting Wine. They check the start's settings and
+batch file, which process is the game's, the names in a map file, and what the sound and gamepad libraries export.
+The export checks need 32-bit Windows DLLs in a Wine installation directory."""
 
 import mmap
 import os
@@ -100,12 +101,15 @@ def card(folder):
         p.wait()
         ended = "timed out"
     return bad + check(early is None and ended == -signal.SIGKILL and not ask.exists(),
-                       "a program that is gone in the middle of a save", "%s, then %s" % (early, ended))
+                       "a program that is gone in the middle of a save, and not before",
+                       "before the save it had %s; it ended with %s; its request %s" % (
+                           "not ended" if early is None else "ended with %s" % early, ended,
+                           "is still there" if ask.exists() else "is gone"))
 
 
 def a_start(folder, case):
     """Delete the case's old drives and prepare a Run for CASE with one complete save. Leave the process unstarted."""
-    args = SimpleNamespace(image=pathlib.Path("/bin/sleep"), disk="1m", out=folder, pictures=False)
+    args = SimpleNamespace(image=pathlib.Path("/bin/sleep"), disk="1m", out=folder, pictures=False, graphics="vulkan")
     run = Run(args, case, None, None, folder / case, folder / (case + "-drives"), 1)
     shutil.rmtree(run.drives, ignore_errors=True)
     for part in ("u/a", "z"):
@@ -170,7 +174,8 @@ def closed_folder(folder):
     again = written()
     p.communicate()
     return check((shut, outside, again) == (["0", "0", "1"], True, ["1"] * 3),
-                 "the saves' folder closed for the program alone and open again, the cache's never closed", "%s %s %s" % (shut, outside, again))
+                 "the saves' folder closed for the program alone and open again, the cache's never closed",
+                 "%s %s %s" % (shut, outside, again))
 
 
 def small_disk(folder):
@@ -265,7 +270,7 @@ def windows_process(folder):
         time.sleep(0.2)
         with mock.patch.object(wine, "below", lambda top: [waits.pid, plays.pid]), \
                 mock.patch.object(wine, "image_at", lambda pid, image: 0x400000), mock.patch.object(wine, "Memory", Begun):
-            return check(run.attach().pid == plays.pid and run.game[0] == plays.pid,
+            return check(run.attach().pid == plays.pid and run.game_process == plays.pid,
                          "of two processes of the program the one is taken in which the game has begun")
     finally:
         for p in (waits, plays):
@@ -276,7 +281,7 @@ def windows_process(folder):
 def windows_settings(folder, case):
     """Check the run's Wine prefix, environment, Windows paths and exit status."""
     source_prefix, drive = folder / "wine", "Z:" + str(folder).replace("/", "\\")
-    args = SimpleNamespace(out=folder / "out", data="/games", xbe="/games/one.xbe", pictures=False,
+    args = SimpleNamespace(out=folder / "out", data="/games", xbe="/games/one.xbe", pictures=False, graphics="software",
                            windows=True, wine_prefix=source_prefix,
                            image=folder / "image.exe")
     run_seconds = 100
@@ -285,9 +290,10 @@ def windows_settings(folder, case):
     own_prefix(source_prefix, run.prefix)
     env, batch = run.environment(), (run.folder / "start.bat").read_text()
     paths = {"HALO2_PORT_ROOT": drive + "\\" + case + "-drives", "HALO2_PORT_DRIVE_D": "Z:\\games", "WINEPREFIX": str(run.prefix),
-             "HALO2_PORT_WINDOWS_SECONDS": str(run_seconds + 30)}
+             "HALO2_PORT_WINDOWS_SECONDS": str(run_seconds + 30), "HALO2_PORT_GRAPHICS": args.graphics}
     not_windows = [name for name in env if name.startswith("SDL_") or name in ("DISPLAY", "HALO2_PORT_WINDOW_DRIVER")]
     bad = check(paths.items() <= env.items() and not not_windows and ("LD_PRELOAD" in env) == (case == "sleep-night") and
+                env.get("HALO2_PORT_CAMPAIGN_PLAYERS") == ("4" if case == "level4" else None) and
                 drive + "\\image.exe" in batch,
                 "%s: the settings of the Windows program, its paths as it sees them and a time limit" % case)
     none = run.status()
@@ -319,8 +325,10 @@ def program_starts(folder):
     if not shutil.which("clang"):
         return check(False, "clang builds the stand-ins")
     stand_ins.build(folder)
-    bad = clock(folder) + card(folder) + folders(folder) + closed_folder(folder) + small_disk(folder) + linux_names() + windows_names(folder) + windows_process(folder)
+    bad = clock(folder) + card(folder) + folders(folder) + closed_folder(folder) + small_disk(folder)
+    bad += linux_names() + windows_names(folder) + windows_process(folder)
     (folder / "wine" / "drive_c").mkdir(parents=True)
     for name in ("system.reg", "user.reg", "userdef.reg", ".update-timestamp"):
         (folder / "wine" / name).write_text(name)
-    return bad + windows_settings(folder, "closes-menus") + windows_settings(folder, "sleep-night") + windows_libraries(folder)
+    return bad + windows_settings(folder, "closes-menus") + windows_settings(folder, "sleep-night") + \
+        windows_settings(folder, "level4") + windows_libraries(folder)

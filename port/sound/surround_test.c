@@ -1,9 +1,10 @@
-/* Six sounds at once, each on a speaker of its own, for test_speakers.py.
-   "speakers" makes the device on the real clock with the output and the
-   speakers that the settings name and prints its answer to the game's
-   question for the speakers (SPEAKERS). Then it plays six sounds of one
+/* Plays six sounds at once, each on a speaker bin of its own, for test_speakers.py.
+   The program takes one argument, the word "speakers". It makes the device on
+   the real clock with the output and the speakers that the settings name. The
+   line SPEAKERS has the device's answer to the game's question for the
+   speakers: the call's result and the value. Then it plays six sounds of one
    channel and half a second, each on one speaker's bin at full level: front
-   left 0, front right 1, centre 2, low frequency 3, rear left 4, rear right 5.
+   left 0, front right 1, center 2, low frequency 3, rear left 4, rear right 5.
    It ends with DONE. No sample is zero, and test_speakers.py makes the same
    ones, so it can hold each channel of the output against its own sound. */
 #include "checks.h"
@@ -11,8 +12,8 @@
 #include <string.h>
 
 ENTRY(DirectSoundCreate, 12);
-ENTRY(DirectSoundCreateBuffer, 8);
 ENTRY(DirectSoundDoWork, 0);
+ENTRY(DirectSoundUseLightHRTF4Channel, 0);
 ENTRY(IDirectSound_GetSpeakerConfig, 8);
 ENTRY(IDirectSoundBuffer_SetBufferData, 12);
 ENTRY(IDirectSoundBuffer_Play, 16);
@@ -20,7 +21,7 @@ ENTRY(IDirectSoundBuffer_Release, 4);
 ENTRY(IDirectSound_Release, 4);
 
 enum { rate = sound_output_rate, sound_ms = 500, frames = rate * sound_ms / 1000, sounds = 6,
-       work_interval_ms = 50, wait_ms = sound_ms + 300 };
+       work_interval_ms = 50, spare_ms = 300, wait_ms = sound_ms + spare_ms };
 
 /* Return sample I of sound C. Every sample is negative for odd C and
    positive for even C. No two sounds share a run of samples. */
@@ -42,6 +43,7 @@ static LPDIRECTSOUNDBUFFER play(unsigned c)
     LPDIRECTSOUNDBUFFER b = NULL;
     DirectSoundCreateBuffer(&desc, &b);
     if (b) {
+        IDirectSoundBuffer_SetHeadroom(b, 0);
         IDirectSoundBuffer_SetBufferData(b, sound[c], frames * 2);
         IDirectSoundBuffer_Play(b, 0, 0, 0);
     }
@@ -58,6 +60,8 @@ static int speakers(void)
         printf("FAIL no device\n");
         return 1;
     }
+    /* Selecting the ears must leave these six unplaced voices alone. */
+    DirectSoundUseLightHRTF4Channel();
     DWORD config = 0xffffffff;
     HRESULT answer = IDirectSound_GetSpeakerConfig(device, &config);
     printf("SPEAKERS %ld %lu\n", (long)answer, (unsigned long)config);
@@ -67,7 +71,7 @@ static int speakers(void)
             printf("FAIL no buffer %u\n", c);
             return 1;
         }
-    /* the game's work call every 50 ms, until the sounds are over */
+    /* Keep making the game's work call for spare_ms past the end of the sounds. */
     for (unsigned spent = 0; spent < wait_ms; spent += work_interval_ms) {
         test_pause_ms(work_interval_ms);
         DirectSoundDoWork();

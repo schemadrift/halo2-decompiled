@@ -1,7 +1,8 @@
-"""port/winplay/player/setup.py: the answers a run asks for, made from its options.
+"""port/winplay/player/setup.py: build the automated player from a run's options.
 
-Each answer takes over from the one before: the view answer (the first level's look tests, then a walk), the device answer
-(its control), the volume answer (the way back), and the level answer for every later level."""
+The player is made of "answers". Each plays through one of the game's tests or waits and takes over from the one before:
+the view answer (the first level's look tests, then a walk), the device answer (the control in that level), the volume
+answer (the way back into a trigger volume), and the level answer for every later level."""
 
 import os
 
@@ -48,7 +49,7 @@ def make_volume(columns):
 
 
 def make_level(args, columns, watcher, scripts, map_file, run_dir, keep_saves):
-    cols = dict(columns.camera(), **{"unit centre": columns.names.index(WATCH_ALIASES["player"][0])})
+    cols = columns.with_camera({"unit center": WATCH_ALIASES["player"][0]})
     level = LevelAnswer(cols, scripts, watcher, cell=args.level_cell, fine=args.level_fine, ways=args.ways)
     if args.plan_ways:
         level.planner = WayPlanner(args.plan_ways, map_file, watcher)

@@ -6,7 +6,8 @@
 
    - Use one lane per corner for positions. Compute the area in double precision so the products
      of step differences (each difference below 2^25) and their difference are exact.
-   - The shader computes the texture level at each pixel. For the triangle count, measure the
+   - The shader computes the texture level at each pixel. For the notes (port_pixel_counts.past_level0),
+     count triangles with a flat stage whose triangle level exceeds 0.25. For that count, measure the
      change in texture coordinates in texels across one pixel in x and in y. The larger of the
      two squared lengths is rho. Compare it with a cached threshold to avoid taking a logarithm
      for each triangle.
@@ -16,7 +17,8 @@
    It also handles individual triangles with equal w values, any nonpositive w, a window
    coordinate outside (-32768, 32768), or a NaN in the 1/w or texture planes. */
 
-/* the layout a triangle is read in, in floats */
+/* The four-lane loads of three coordinates also read the next field's first float.
+   Check the layout used by those loads and the overlapping stores in port_vk_corner_z_plane. */
 typedef char port_vk_triangle_layout[offsetof(struct port_triangle, x) == 0 &&
 	offsetof(struct port_triangle, y) == 3 * sizeof(float) && offsetof(struct port_triangle, z) == 6 * sizeof(float) &&
 	offsetof(struct port_triangle, w) == 9 * sizeof(float) &&
@@ -24,7 +26,8 @@ typedef char port_vk_triangle_layout[offsetof(struct port_triangle, x) == 0 &&
 	offsetof(struct port_triangle, specular) == 24 * sizeof(float) &&
 	offsetof(struct port_triangle, texture) == 36 * sizeof(float) &&
 	offsetof(struct port_triangle, fog) == 84 * sizeof(float) ? 1 : -1];
-/* and the one it is written in */
+/* The same check for the places in the buffer that port_vk_wide_corners and port_vk_wide_record
+   write, several of them in one store. */
 typedef char port_vk_record_layout[PORT_PIXEL_CORNER_FLOATS == 32 && PORT_PIXEL_CORNER_W == 3 &&
 	PORT_PIXEL_CORNER_COLOR == 4 && PORT_PIXEL_CORNER_SPECULAR == 8 && PORT_PIXEL_CORNER_TEXTURE == 12 &&
 	PORT_PIXEL_CORNER_FOG == 28 && PORT_PIXEL_CORNER_OVER_W == 29 && PORT_PIXEL_CORNER_X == 30 &&
@@ -74,7 +77,11 @@ static float port_vk_past_from(float const numbers[PORT_LOD_FIELDS], int *never)
 	return kept[slot].from;
 }
 
-enum { PORT_VK_X87_ROUND_MASK = 0x0c00u, PORT_VK_SSE_ROUND_MASK = 0x6000u };
+/* Returns the stages that need planes for a perspective triangle. */
+PORT_VK_INLINE DWORD port_vk_perspective_mask(struct port_vk_record_stages const *stages)
+{
+	return stages->flat_on | stages->needs;
+}
 
 /* Prepares the texture stage masks and resets the triangle counts for one draw.
    Enables the wide writer only if requested and both x87 and SSE round to nearest.
@@ -84,23 +91,16 @@ static void port_vk_recording_begin(struct port_vk_recording *draw, struct port_
 	int shape_depth, int wide)
 {
 	DWORD stage;
-	unsigned short control;
 	draw->pixel = pixel;
 	draw->shape_depth = shape_depth;
 	port_vk_record_stages_of(pixel, &draw->stages);
 	draw->past_level0 = draw->wide_triangles = draw->one_triangles = 0;
 	/* the wide form's conversion to steps is lrintf's where both units
-	   round to the nearest (graphics_planes.c's port_raster_both_nearest,
-	   the start-up's rounding, which the game keeps) */
-#if defined(__i386__) || defined(__x86_64__)
-	__asm__ __volatile__("fnstcw %0" : "=m"(control));
-#else
-	control = port_x87_control_word();   /* port/compat/not_x86 */
-#endif
-	draw->wide = wide && !(control & PORT_VK_X87_ROUND_MASK) && !(_mm_getcsr() & PORT_VK_SSE_ROUND_MASK);
+	   round to the nearest */
+	draw->wide = wide && port_raster_both_nearest();
 	if (!draw->wide)
 		return;
-	draw->make = draw->stages.flat_on | draw->stages.needs;
+	draw->make = port_vk_perspective_mask(&draw->stages);
 	draw->past_always = 0;
 	draw->past_stages = 0;
 	for (stage = 0; stage < PORT_TEXTURE_STAGES; stage++)
@@ -134,13 +134,26 @@ static void port_vk_recording_begin(struct port_vk_recording *draw, struct port_
 #define PORT_VK_WIDE static inline __attribute__((always_inline))
 
 /* Lanes 0 to 2 hold the three corners' x, y, z, w and fog values. Lane 3 is unused.
-   Colours and texture coordinates stay in the source triangle or vertex array.
-   Indexed draws can supply the three vertices directly without building a port_triangle. */
+   Colors and texture coordinates stay in the source triangle or vertex array.
+   The wide writer gathers indexed corners directly from the vertices (port_vulkan_pixel_draw_places).
+   The z-plane calculation and the fallback writer still use a port_triangle. */
 struct port_vk_corners
 {
 	__m128 x, y, z, w, fog;
 	float const *color[3], *specular[3], *texture[3];
 };
+
+/* The fourth lane lands on the next row's first corner. Write the rows in order.
+   port_triangle_z_plane reads only x, y and z, so the last spare lane can land on w. */
+PORT_VK_WIDE void port_vk_corner_z_plane(struct port_vk_corners const *from, struct port_pixel_state const *pixel,
+	float plane[5])
+{
+	struct port_triangle places;
+	_mm_storeu_ps(places.x, from->x);
+	_mm_storeu_ps(places.y, from->y);
+	_mm_storeu_ps(places.z, from->z);
+	port_triangle_z_plane(&places, pixel, plane);
+}
 
 typedef char port_vk_vertex_layout[offsetof(struct port_vertex_out, x) == 0 &&
 	offsetof(struct port_vertex_out, w) == 3 * sizeof(float) &&
@@ -149,25 +162,28 @@ typedef char port_vk_vertex_layout[offsetof(struct port_vertex_out, x) == 0 &&
 	offsetof(struct port_vertex_out, texture) == 12 * sizeof(float) &&
 	offsetof(struct port_vertex_out, fog) == 28 * sizeof(float) ? 1 : -1];
 
+/* Load the three corners into lanes 0 to 2 and point to their colors and texture coordinates. */
 PORT_VK_WIDE void port_vk_corners_of_triangle(struct port_triangle const *triangle,
 	struct port_vk_corners *out)
 {
-	float const *from = (float const *)triangle;
-	__m128 fog = _mm_loadu_ps(from + 83);   /* the last three floats, and the one before them */
+	__m128 fog;
 	int i;
-	out->x = _mm_loadu_ps(from);
-	out->y = _mm_loadu_ps(from + 3);
-	out->z = _mm_loadu_ps(from + 6);
-	out->w = _mm_loadu_ps(from + 9);
+	out->x = _mm_loadu_ps(triangle->x);
+	out->y = _mm_loadu_ps(triangle->y);
+	out->z = _mm_loadu_ps(triangle->z);
+	out->w = _mm_loadu_ps(triangle->w);
+	/* Fog ends the triangle. Start one float early to keep the load inside it. */
+	memcpy(&fog, (unsigned char const *)triangle + offsetof(struct port_triangle, fog) - sizeof(float), sizeof(fog));
 	out->fog = _mm_shuffle_ps(fog, fog, _MM_SHUFFLE(3, 3, 2, 1));
 	for (i = 0; i < 3; i++)
 	{
-		out->color[i] = from + 12 + 4 * i;
-		out->specular[i] = from + 24 + 4 * i;
-		out->texture[i] = from + 36 + 16 * i;
+		out->color[i] = triangle->color[i];
+		out->specular[i] = triangle->specular[i];
+		out->texture[i] = triangle->texture[i][0];
 	}
 }
 
+/* Gather the same inputs from the three vertices named by the draw. */
 PORT_VK_WIDE void port_vk_corners_of_places(struct port_vertex_out const *vertices,
 	unsigned const place[3], struct port_vk_corners *out)
 {
@@ -205,9 +221,8 @@ PORT_VK_WIDE void port_vk_copy_colors_and_texcoords(struct port_vk_corners const
 /* what the steps below share of a triangle, a lane a corner */
 struct port_vk_wide
 {
-	__m128 x, y;                  /* the corners' places; the fourth lane is 0 */
-	__m128 fx, fy;                /* and less a half, as the planes take them */
-	__m128i step_x, step_y;       /* the same in the rasteriser's steps */
+	__m128 fx, fy;                /* corner positions less a half, as the planes take them */
+	__m128i step_x, step_y;       /* the same in the rasterizer's steps */
 	__m128 over;                  /* one over each w, and over the size of the area in steps */
 	float area_sign;
 	float corners_z;              /* the corners' z on the card (port_vk_one_corners_z) */
@@ -224,14 +239,14 @@ PORT_VK_WIDE int port_vk_all_corners(__m128 comparison)
 	return (_mm_movemask_ps(comparison) & PORT_VK_ALL_CORNERS) == PORT_VK_ALL_CORNERS;
 }
 
-/* Comparing corners 0 with 1 and 1 with 2 suffices to tell if all three w values are equal. */
+/* Tells whether all three corners have the same w. Corner 0 against 1 and 1 against 2 is enough for that. */
 PORT_VK_WIDE int port_vk_equal_w(__m128 w)
 {
 	__m128 const next = _mm_shuffle_ps(w, w, _MM_SHUFFLE(3, 0, 2, 1));
 	return (_mm_movemask_ps(_mm_cmpeq_ps(w, next)) & PORT_VK_ADJACENT_PAIRS) == PORT_VK_ADJACENT_PAIRS;
 }
 
-/* whether every w is above 0, not all three the same (port_vk_perspective), and every place within
+/* whether every w is above 0, not all three the same (port_triangle_perspective), and every place within
    port_vk_from_step's reach */
 PORT_VK_WIDE int port_vk_wide_fits(struct port_vk_corners const *from)
 {
@@ -242,19 +257,20 @@ PORT_VK_WIDE int port_vk_wide_fits(struct port_vk_corners const *from)
 	return port_vk_all_corners(_mm_and_ps(_mm_cmpgt_ps(w, _mm_setzero_ps()), near)) && !port_vk_equal_w(w);
 }
 
-/* the corners' places in steps (port_raster_snap_corners), and one over each w and over the area's size in those
-   steps, (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0), in one division */
+/* Works out the corners' places in steps (port_raster_snap_corners), and one over each w and over the area's size in
+   those steps, in one division. The area is (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0).
+   across and down hold each corner's steps less the first corner's. products holds the area's two products, one a lane.
+   last holds the third w and the area's size. The division's four lanes are w0, w1, w2 and the area's size. */
 PORT_VK_WIDE void port_vk_wide_steps(struct port_vk_corners const *from, struct port_vk_wide *t)
 {
 	__m128 const half = _mm_set1_ps(0.5f), step = _mm_set1_ps((float)PORT_RASTER_STEP), w = from->w;
 	__m128 const three = _mm_castsi128_ps(_mm_setr_epi32(-1, -1, -1, 0));
+	__m128 const x = _mm_and_ps(from->x, three), y = _mm_and_ps(from->y, three);
 	__m128i across, down;
 	__m128d products, area;
 	__m128 last;
-	t->x = _mm_and_ps(from->x, three);
-	t->y = _mm_and_ps(from->y, three);
-	t->fx = _mm_and_ps(_mm_sub_ps(t->x, half), three);
-	t->fy = _mm_and_ps(_mm_sub_ps(t->y, half), three);
+	t->fx = _mm_and_ps(_mm_sub_ps(x, half), three);
+	t->fy = _mm_and_ps(_mm_sub_ps(y, half), three);
 	t->step_x = _mm_cvtps_epi32(_mm_mul_ps(t->fx, step));
 	t->step_y = _mm_cvtps_epi32(_mm_mul_ps(t->fy, step));
 	across = _mm_sub_epi32(t->step_x, _mm_shuffle_epi32(t->step_x, _MM_SHUFFLE(0, 0, 0, 0)));
@@ -339,12 +355,8 @@ PORT_VK_WIDE int port_vk_wide_record(struct port_vk_recording const *draw, struc
 	}
 	if (draw->pixel->depth != PORT_VK_DEPTH_W && draw->shape_depth == PORT_VK_DEPTH_Z)
 	{
-		struct port_triangle places;      /* (the call reads the corners' x, y and z alone) */
 		float z_plane[5];
-		_mm_storeu_ps(places.x, t->x);
-		_mm_storeu_ps(places.y, t->y);
-		_mm_storeu_ps(places.z, from->z);
-		port_triangle_z_plane(&places, draw->pixel, z_plane);
+		port_vk_corner_z_plane(from, draw->pixel, z_plane);
 		z_place = _mm_and_ps(_mm_loadu_ps(z_plane), _mm_castsi128_ps(_mm_setr_epi32(-1, -1, -1, 0)));
 		if (!draw->make)
 		{
@@ -392,8 +404,9 @@ PORT_VK_WIDE int port_vk_wide_past(struct port_vk_recording const *draw, struct 
 	return is_past;
 }
 
-/* the three corners: the place on the rasteriser's step times w, then what they carry, then the fog factor, one over
-   w and the place in steps */
+/* Writes the three corners to the buffer. For the card, convert x and y from rasterizer steps to window
+   coordinates, divide by half the viewport size and multiply by w. Multiply the corner depth by w too.
+   Each corner also carries its colors, texture coordinates, fog factor, 1/w and position in steps. */
 PORT_VK_WIDE void port_vk_wide_corners(struct port_vk_corners const *from, struct port_vk_wide const *t, float *out)
 {
 	__m128 const half = _mm_set1_ps(0.5f), step = _mm_set1_ps(1.0f / (float)PORT_RASTER_STEP), w = from->w;
@@ -438,9 +451,9 @@ PORT_VK_WIDE int port_vk_record_wide(struct port_vk_recording const *draw, struc
 	return 1;
 }
 
-/* how many triangles ahead of the one written the buffer's lines are asked for (3 to 12 took the
-   same time; past the draw's end they are the next draw's, past the buffer's nothing) */
-#define PORT_VK_RECORD_AHEAD 6
+/* Prefetch one 64-byte cache line at a time. Distances of 3 to 12 triangles took
+   the same time. Beyond this draw the lines belong to the next draw or fall outside the buffer. */
+enum { PORT_VK_RECORD_AHEAD = 6, PORT_VK_CACHE_LINE_FLOATS = 64 / sizeof(float) };
 
 /* Write count triangles at corners, 160 floats each. first_float is the offset
    of corners in floats from the start of this ring part. If triangles is NULL,
@@ -452,28 +465,36 @@ PORT_VK_WIDE void port_vk_record_each(struct port_vk_recording *draw,
 	unsigned t, pasts = 0, wide = 0;
 	for (t = 0; t < count; t++, corners += PORT_PIXEL_TRIANGLE_FLOATS)
 	{
-		float first_corner = (float)(first_float + (size_t)t * PORT_PIXEL_TRIANGLE_FLOATS);
-		struct port_vk_corners from;
-		int is_past = 0, line;
-		for (line = 0; line < PORT_PIXEL_TRIANGLE_FLOATS; line += 16)
+		float const first_corner = (float)(first_float + (size_t)t * PORT_PIXEL_TRIANGLE_FLOATS);
+		int line, wrote_wide = 0, is_past = 0;
+		for (line = 0; line < PORT_PIXEL_TRIANGLE_FLOATS; line += PORT_VK_CACHE_LINE_FLOATS)
 			_mm_prefetch((char const *)(corners + PORT_VK_RECORD_AHEAD * PORT_PIXEL_TRIANGLE_FLOATS + line), _MM_HINT_T0);
-		if (triangles)
-			port_vk_corners_of_triangle(&triangles[t], &from);
-		else
-			port_vk_corners_of_places(vertices, places[t], &from);
-		if (draw->wide && port_vk_record_wide(draw, &from, corners, first_corner, &is_past))
+		if (draw->wide)
+		{
+			struct port_vk_corners from;
+			if (triangles)
+				port_vk_corners_of_triangle(triangles, &from);
+			else
+				port_vk_corners_of_places(vertices, *places, &from);
+			wrote_wide = port_vk_record_wide(draw, &from, corners, first_corner, &is_past);
+		}
+		if (wrote_wide)
 		{
 			wide++;
 			pasts += (unsigned)is_past;
 		}
 		else if (triangles)
-			port_vk_record_one(draw, &triangles[t], corners, first_corner);
+			port_vk_record_one(draw, triangles, corners, first_corner);
 		else
 		{
 			struct port_triangle written;
-			port_triangle_of_places(&written, vertices, places[t]);
+			port_triangle_of_places(&written, vertices, *places);
 			port_vk_record_one(draw, &written, corners, first_corner);
 		}
+		if (triangles)
+			triangles++;
+		else
+			places++;
 	}
 	draw->past_level0 += pasts;
 	draw->wide_triangles += wide;
@@ -494,7 +515,7 @@ static __attribute__((noinline)) void port_vk_record_places(struct port_vk_recor
 }
 
 /* Records a draw for host/wide_test.c. A zero wide forces port_vk_record_one.
-   counts[0] counts triangles that read past level 0.
+   counts[0] counts triangles with a flat stage whose triangle level exceeds 0.25.
    counts[1] counts triangles written by port_vk_record_wide.
    counts[2] counts triangles written by port_vk_record_one.
    counts[3..4] are the active stage mask and the plane mask for perspective triangles. */
@@ -513,5 +534,5 @@ void port_vulkan_record_test(struct port_pixel_state const *pixel, int wide, str
 	counts[1] = draw.wide_triangles;
 	counts[2] = draw.one_triangles;
 	counts[3] = draw.stages.on;
-	counts[4] = draw.stages.flat_on | draw.stages.needs;
+	counts[4] = port_vk_perspective_mask(&draw.stages);
 }

@@ -12,7 +12,7 @@
 #include "gamepad_evdev.h"
 #include "monotonic.h"
 
-#define PORT_EVDEV_EFFECT_LENGTH_MS 0xffff /* the longest that the effect's field takes */
+#define PORT_EVDEV_EFFECT_LENGTH_MS 32767  /* linux/input.h leaves longer durations unspecified */
 #define PORT_EVDEV_RUMBLE_REFRESH_MS 30000 /* a speed held so long is sent again, before the effect ends */
 #define PORT_EVDEV_RUMBLE_REFUSALS 3       /* so many in a row, and the gamepad is left without rumble */
 
@@ -67,7 +67,9 @@ static int port_evdev_effect(struct port_evdev_pad *pad, unsigned short left, un
 
 /* Sends each gamepad that takes rumble the motor speeds the game requests
    when they change or need refreshing before the effect ends. The backend's
-   thread calls it, as does input.c to stop every motor (port_gamepad_stop_rumble). */
+   thread calls it. So does input.c, to stop every motor
+   (port_gamepad_stop_rumble), and when the player goes to another program or
+   comes back (port_gamepad_away). */
 void PORT_HOST_CALL port_evdev_send_rumble(void)
 {
 	long long now = port_monotonic_ms();

@@ -1,4 +1,5 @@
-/* Test texture stages, queued draws and copies, and the state report.
+/* Test texture stages, queued draws and copies, and the report of the states
+   that the device passes over (graphics_passed.c).
    Start with main for the checks on saved pixel inputs, texture levels,
    bitmap and picture headers, depth ramps, memory ranges and rounding.
    bitmap_headers builds the bitmap tag and its entries in device memory.
@@ -19,7 +20,22 @@ static void put_word(BYTE *at, DWORD value)
 	memcpy(at, &value, sizeof(value));
 }
 
-/* Exercise both layouts, the special 32-bit formats and the search for another precision. */
+/* Expected two-dimensional headers, with one level. Swizzled headers store the
+   log2 of each side (32 texels) in the format word. Linear ones use the size word. */
+enum
+{
+	HEADER_2D_ONE_LEVEL = PORT_FORMAT_BASE | (2 << 4) | (1 << 16),
+	HEADER_SWIZZLED_32 = HEADER_2D_ONE_LEVEL | (5 << 20) | (5 << 24),
+	HEADER_OVERRIDE_SWIZZLED = HEADER_SWIZZLED_32 | (0x33 << 8),
+	HEADER_OVERRIDE_LINEAR = HEADER_2D_ONE_LEVEL | (0x36 << 8),
+	HEADER_PICTURE_SWIZZLED = HEADER_SWIZZLED_32 | (D3DFMT_A8R8G8B8 << 8),
+	HEADER_PICTURE_LINEAR = HEADER_2D_ONE_LEVEL | (0x12 << 8)
+};
+
+/* Check the texture headers that port_level_bitmap makes from a bitmap tag, and port_level_other's search for a
+   bitmap of another channel precision. Cover both layouts and the special 32-bit formats.
+   A header stands for all textures of one shader shape, so its sides are fixed: 32 texels when swizzled, 64 when
+   linear with sides that are powers of two. port_level_bitmap returns 2 if the caller must also try a single level. */
 static void bitmap_headers(void)
 {
 	/* The tag table points to a bitmap tag, whose last two words describe the bitmap entries. */
@@ -54,18 +70,23 @@ static void bitmap_headers(void)
 		first[BITMAP_FORMAT] = (BYTE)bitmap;
 		first[BITMAP_FLAGS] = FORMAT_OVERRIDE;
 		test_check("swizzled format override", port_level_bitmap(0, 0, &format, &size) == 1 &&
-			format == 0x05513329 && size == 0);
+			format == HEADER_OVERRIDE_SWIZZLED && size == 0);
 		first[BITMAP_FLAGS] = FORMAT_OVERRIDE | LINEAR_LAYOUT;
 		test_check("linear format override", port_level_bitmap(0, 0, &format, &size) == 1 &&
-			format == 0x13629 && size == port_linear_size_word(64, 64, 256));
+			format == HEADER_OVERRIDE_LINEAR && size == port_linear_size_word(64, 64, 256));
 	}
+	first[BITMAP_HEIGHT] = 31;
+	test_check("a linear bitmap with one irregular side uses the 60 by 60 header",
+		port_level_bitmap(0, 0, &format, &size) == 1 && size == port_linear_size_word(60, 60, 256));
+	first[BITMAP_FLAGS] = 0;
+	first[BITMAP_SMALLER_LEVELS] = 2;
+	test_check("one non-power-of-two side rules out smaller levels",
+		port_level_bitmap(0, 0, &format, &size) == 1 && ((format >> 16) & 15) == 1);
 	test_check("the second bitmap changes precision", port_level_other(0, 0) == 1);
 	second[BITMAP_FORMAT] = BITMAP_COLOR_8;
 	test_check("the same precision needs no other shape", port_level_other(0, 0) == PORT_LEVEL_NONE);
 	/* A 4 by 4 block is already the smallest compressed level. */
 	first[BITMAP_WIDTH] = first[BITMAP_HEIGHT] = 4;
-	first[BITMAP_FLAGS] = 0;
-	first[BITMAP_SMALLER_LEVELS] = 2;
 	for (bitmap = BITMAP_DXT1; bitmap <= BITMAP_DXT5; bitmap++)
 	{
 		first[BITMAP_FORMAT] = (BYTE)bitmap;
@@ -88,16 +109,19 @@ static void bitmap_headers(void)
 	port_video_free(tags);
 }
 
-/* A picture may use either layout. Trails must also clear the three unused stages. */
+/* Check the headers of an interface picture in rows and swizzled, then the states of a trail.
+   A trail must put its texture on stage zero and clear the three unused stages. */
 static void picture_headers(void)
 {
 	DWORD format = 0, size = 0;
 	struct D3DBaseTexture headers[PORT_TEXTURE_STAGES];
 	struct port_level_trail trail = {0};
-	test_check("interface picture in rows", port_level_own(16, PORT_LEVEL_LIKELIEST, &format, &size) == 1 &&
-		format == 0x11229 && size == port_linear_size_word(60, 60, 256));
-	test_check("swizzled interface picture", port_level_own(16, PORT_LEVEL_PICTURE_SWIZZLED, &format, &size) == 1 &&
-		format == 0x05510629 && size == 0);
+	test_check("interface picture in rows",
+		port_level_own(PORT_LEVEL_INTERFACE_PICTURE, PORT_LEVEL_LIKELIEST, &format, &size) == 1 &&
+		format == HEADER_PICTURE_LINEAR && size == port_linear_size_word(60, 60, 256));
+	test_check("swizzled interface picture",
+		port_level_own(PORT_LEVEL_INTERFACE_PICTURE, PORT_LEVEL_PICTURE_SWIZZLED, &format, &size) == 1 &&
+		format == HEADER_PICTURE_SWIZZLED && size == 0);
 	trail.format = format;
 	trail.size = size;
 	memset(headers, 0xff, sizeof(headers));
@@ -116,12 +140,15 @@ struct ramp_counts
 };
 
 /* Count depth ramps, errors in their stages and level settings, and doublings
-   at the first and last steps. Each ramp reads depth on stage zero. Only
+   at the first and last steps. A depth ramp is a pixel program that turns
+   the depth into a ramp between two distances. The steeper the ramp, the more
+   often it doubles the depth. Each ramp reads depth on stage zero. Only
    patches read a second surface. Return 1 to visit the next pass. */
 static int check_ramp(struct port_level_pass const *pass, void *context)
 {
 	/* Identify the four kinds of depth ramp by the words graphics_own.c puts in their combiners. */
 	enum {
+		STAGE_ZERO_ONLY = 1u << 0, STAGES_ZERO_AND_ONE = STAGE_ZERO_ONLY | (1u << 1),
 		RAMP_COMBINERS = 0x11108, RAMP_DEPTH_INPUT = 0x08010802,
 		PATCHES_INPUT = 0x39111912, SPRITE_ALPHA_INPUT = 0x19140000,
 		AIR_MODES = 1, WEATHER_MODES = 0x8421,
@@ -139,7 +166,8 @@ static int check_ramp(struct port_level_pass const *pass, void *context)
 		DWORD const first = air || weather ? p->PSAlphaInputs[4] : p->PSRGBInputs[4];
 		DWORD const last = p->PSAlphaOutputs[sprite ? 7 : 6];
 		counts->ramps++;
-		counts->wrong_stages += pass->surfaces != (patches ? 3u : 1u) || pass->one_level != (air || patches);
+		counts->wrong_stages += pass->surfaces != (patches ? STAGES_ZERO_AND_ONE : STAGE_ZERO_ONLY) ||
+			pass->one_level != (air || patches);
 		counts->first_doubled += first == FIRST_DOUBLING;
 		counts->last_doubled += last == LAST_DOUBLING;
 		if (sprite || patches)
@@ -151,8 +179,9 @@ static int check_ramp(struct port_level_pass const *pass, void *context)
 	return 1;
 }
 
-/* Both directions of a copy must match a draw to the same swizzled target. */
-static void scheduled_formats(void)
+/* Check the memory ranges and format tags that port_pipe_ranges_of gives a draw and the copies of a swizzled target.
+   Both directions of a copy must have the same format tag as a draw to that target. */
+static void queued_copy_ranges(void)
 {
 	struct port_raster_queued q = {0};
 	struct port_pipe_draw draw = {0};
@@ -189,7 +218,9 @@ static void scheduled_formats(void)
 	test_check("linear format unchanged", draw.writes[0].format == D3DFMT_A8R8G8B8);
 }
 
-/* Two triangles in one screen band read separate texture bands. A varying divisor rules out that shortcut. */
+/* Check the list of texture bands that each screen band reads (draw.sources). Two triangles in screen band zero read
+   texture bands zero and two. With a divisor that varies over a triangle, the rows cannot be bounded in advance, so
+   the stage must have no list. */
 static void source_bands(void)
 {
 	struct port_raster_queued q = {0};
@@ -232,7 +263,7 @@ static void source_bands(void)
 PORT_GFX_CALL(D3DDevice_SetVertexDataColor);
 PORT_GFX_CALL(D3DDevice_SetVertexData4ub);
 
-/* A packed colour and its separate bytes must agree even when a draw rounds down. */
+/* A packed color and its separate bytes must agree even when a draw rounds down. */
 static void vertex_color(void)
 {
 	int const saved = fegetround();
@@ -240,11 +271,13 @@ static void vertex_color(void)
 	port_D3DDevice_SetVertexDataColor(9, 0x04010203);
 	port_D3DDevice_SetVertexData4ub(10, 1, 2, 3, 4);
 	fesetround(saved);
-	test_check("packed vertex colour follows the draw's rounding mode",
+	test_check("packed vertex color follows the draw's rounding mode",
 		!memcmp(port_graphics.vertex_registers[9], port_graphics.vertex_registers[10], 4 * sizeof(float)));
 }
 
-/* At half a byte the dot mapping rounds up and the alpha test rounds to even. */
+/* Check how alpha rounds halfway between byte values 0 and 1.
+   Dot mapping 4 packs alpha above red in 16 bits and rounds alpha up to 1.
+   The alpha test rounds to the even value, 0. */
 static void channel_rounding(void)
 {
 	struct port_pixel_state state = {0};
@@ -259,26 +292,107 @@ static void channel_rounding(void)
 	test_check("distance uses the same alpha byte", port_pixel_alpha_close(&state, color) == PORT_CLOSE_ALPHA_FOUR);
 }
 
-/* Classify each five-bit mode by where the sampler gets its coordinates. */
+/* Check each color sign independently, including channels that share a byte in a pair.
+   The same bytes repeated make an ARGB word with the same four channel values. */
+static void check_channel_signs(void)
+{
+	static BYTE const bytes[4] = { 128, 255, 128, 255 };
+	static unsigned const rgba_bits[4] = { 2, 4, 8, 1 };
+	struct port_sampler sampler = {0};
+	unsigned signs;
+	int c, correct = 1;
+	sampler.bits = bytes;
+	for (signs = 0; signs < 16; signs++)
+	{
+		float pair[4], word[4];
+		sampler.kind = PORT_TEXEL_PAIR + (int)signs;
+		sampler.signs = 0;
+		port_texel(&sampler, 0, 0, pair);
+		sampler.kind = PORT_TEXEL_ARGB8888;
+		sampler.signs = signs;
+		port_texel(&sampler, 0, 0, word);
+		for (c = 0; c < 4; c++)
+		{
+			int value = bytes[c];
+			if (signs & rgba_bits[c])
+				value = 2 * (value - 256);
+			if (pair[c] != (float)value / 255.0f || word[c] != pair[c])
+				correct = 0;
+		}
+	}
+	test_check("all 16 color signs select the same RGBA channels in a pair and a word", correct);
+}
+
+/* Say of each five-bit mode whether it reads a texel, and whether the lookup determines the level. */
 static void texture_modes(void)
 {
-	enum { NO_READ, DIRECT, PER_PIXEL };
+	enum { NO_READ, LEVEL_OF_STAGE, LEVEL_PER_PIXEL };
 	static BYTE const expected[32] = {
-		[1] = DIRECT, [2] = DIRECT, [3] = PER_PIXEL, [6] = DIRECT,
-		[9] = PER_PIXEL, [11] = PER_PIXEL, [12] = PER_PIXEL
+		[PORT_MODE_FLAT] = LEVEL_OF_STAGE, [PORT_MODE_VOLUME] = LEVEL_OF_STAGE, [PORT_MODE_CUBE] = LEVEL_PER_PIXEL,
+		[PORT_MODE_BUMP] = LEVEL_OF_STAGE, [PORT_MODE_DOT_FLAT] = LEVEL_PER_PIXEL, [PORT_MODE_DOT_CUBE] = LEVEL_PER_PIXEL,
+		[PORT_MODE_REFLECTION] = LEVEL_PER_PIXEL
 	};
 	DWORD mode;
-	int reads = 1, lookups = 1;
+	int reads = 1, levels = 1;
 	for (mode = 0; mode < sizeof(expected) / sizeof(expected[0]); mode++)
 	{
 		reads &= port_pixel_mode_reads(mode) == (expected[mode] != NO_READ);
-		lookups &= port_pixel_mode_looks_up(mode) == (expected[mode] == PER_PIXEL);
+		levels &= port_pixel_mode_uses_lookup_lod(mode) == (expected[mode] == LEVEL_PER_PIXEL);
 	}
 	test_check("only texture sampling modes read texels", reads && !port_pixel_mode_reads(~0u));
-	test_check("cube and dot product reads compute positions at each pixel", lookups && !port_pixel_mode_looks_up(~0u));
+	test_check("cube and dot product reads have a level at each pixel", levels && !port_pixel_mode_uses_lookup_lod(~0u));
 }
 
-/* At a tie, both the position and the change in texels must use the X face. */
+/* Both stage 2 lookups need stage 1's dot product. Only the cube also needs stage 3. */
+static void check_lookup_modes(void)
+{
+	enum { MODE_STAGE_1 = 5, MODE_STAGE_2 = 10, MODE_STAGE_3 = 15 };
+	struct port_pixel_state state;
+	DWORD *modes = &port_graphics.pixel_shader_program.PSTextureModes;
+	DWORD const saved = *modes;
+	int const program = port_graphics.has_pixel_shader_program;
+	port_graphics.has_pixel_shader_program = 1;
+	*modes = PORT_MODE_DOT_FLAT << MODE_STAGE_2;
+	port_pixel_begin_ahead(&state);
+	test_check("flat lookup without the first dot product is disabled", !state.texture_modes[2]);
+	*modes |= PORT_MODE_DOT << MODE_STAGE_1;
+	port_pixel_begin_ahead(&state);
+	test_check("flat lookup needs only two products", state.texture_modes[2] == PORT_MODE_DOT_FLAT);
+	*modes = PORT_MODE_DOT_CUBE << MODE_STAGE_2 | PORT_MODE_REFLECTION << MODE_STAGE_3;
+	port_pixel_begin_ahead(&state);
+	test_check("cube lookup without the first dot product is disabled", !state.texture_modes[2]);
+	*modes |= PORT_MODE_DOT << MODE_STAGE_1;
+	port_pixel_begin_ahead(&state);
+	test_check("cube lookup with all three products", state.texture_modes[2] == PORT_MODE_DOT_CUBE);
+	*modes = PORT_MODE_DOT << MODE_STAGE_1 | PORT_MODE_DOT_CUBE << MODE_STAGE_2;
+	port_pixel_begin_ahead(&state);
+	test_check("cube lookup without the third product is disabled", !state.texture_modes[2]);
+	*modes = saved;
+	port_graphics.has_pixel_shader_program = program;
+}
+
+/* Give AB a component product and CD a dot product with a different pair of inputs. */
+static void check_combiner_products(void)
+{
+	enum { DOT_PRODUCT_CD = 0x1000 };
+	struct port_pixel_state state = {0};
+	float registers[16][4] = {
+		[PORT_REG_V0] = {1, 0.5f, 0.25f, 1},
+		[PORT_REG_V1] = {0.5f, 0.25f, 0.5f, 1}
+	};
+	float out[4];
+	state.definition.PSCombinerCount = 1;
+	state.definition.PSRGBInputs[0] = PORT_REG_V0 << 24 | PORT_REG_V1 << 16 | PORT_REG_V1 << 8 | PORT_REG_V1;
+	state.definition.PSRGBOutputs[0] = DOT_PRODUCT_CD | PORT_REG_R0 << 4 | PORT_REG_R1;
+	port_combine(&state, registers, out);
+	test_check("AB multiplies each channel", registers[PORT_REG_R0][0] == 0.5f &&
+		registers[PORT_REG_R0][1] == 0.125f && registers[PORT_REG_R0][2] == 0.125f);
+	test_check("CD repeats the RGB dot product without alpha", registers[PORT_REG_R1][0] == 0.5625f &&
+		registers[PORT_REG_R1][1] == 0.5625f && registers[PORT_REG_R1][2] == 0.5625f);
+}
+
+/* Where X and Y tie for the largest part of a direction, both the place on the cube and the change in texels take the X face.
+   A direction of zero has a finite place and no change. */
 static void cube_projection(void)
 {
 	float const direction[3][3] = {{2, 2, -1}, {1, 0, 0}, {0, 0, 0}};
@@ -287,11 +401,31 @@ static void cube_projection(void)
 	int valid;
 	port_lodc_cube_place(direction[0], &face, &u, &v, &valid);
 	test_check("equal X and Y select positive X", valid && face == 0 && u == 0.75f && v == 0);
-	/* Changing the divisor moves the lookup one texel across and two down. */
+	/* Changing the divisor moves the lookup one texel across and two down. The squared change is 1 + 4. */
 	test_check("the cube level uses the same face", port_lodc_cube_rho(direction, 8, 8) == 5);
 	port_lodc_cube_place(zero[0], &face, &u, &v, &valid);
 	test_check("zero direction is invalid with finite coordinates and distance",
 		!valid && u == 0.5f && v == 0.5f && port_lodc_cube_rho(zero, 8, 8) == 0);
+}
+
+/* The first coordinate is 4 + 2x - y. Both edges slope, so each derivative
+   needs both edge differences. The level calculation also divides by w. */
+static void texture_slopes(void)
+{
+	struct port_triangle triangle = { .x = {0, 3, 1}, .y = {0, 1, 3}, .w = {2, 2, 2} };
+	struct port_pixel_state state = {0};
+	struct port_lod_planes planes;
+	float dx[4][4], dy[4][4];
+	triangle.texture[0][0][0] = 4;
+	triangle.texture[1][0][0] = 9;
+	triangle.texture[2][0][0] = 3;
+	port_triangle_texture_planes(&triangle, dx, dy);
+	test_check("texture slopes on a triangle with two sloping edges", dx[0][0] == 2 && dy[0][0] == -1);
+	state.samplers[0].on = 1;
+	state.texture_modes[0] = PORT_MODE_CUBE;
+	test_check("cube level slopes include the division by w",
+		port_triangle_lod_planes(&triangle, &state, &planes) &&
+		planes.p[0][0][1] == 1 && planes.p[0][0][2] == -0.5f);
 }
 
 /* Flat reads use the larger change in texels, both for triangles and at a pixel. */
@@ -317,7 +451,8 @@ static void texture_levels(void)
 	test_check("perspective changes by eight texels horizontally", lods[0] == 3);
 }
 
-/* Both accessors must report zero for a missing row even after counting starts. */
+/* Returns true if both accessors report zero for this state. A stage below zero means a render state.
+   They must report zero for a missing row even after counting starts. */
 static int empty_row(int stage, DWORD state)
 {
 	unsigned long counts[5] = {1, 1, 1, 1, 1};
@@ -355,7 +490,9 @@ static void saved_span(void)
 	}
 }
 
-/* Only the flat stage crosses the minification threshold as its slope grows. */
+/* Check the mask of stages that port_pixel_plan_near lets read level 0 all over a box of pixels, here columns -2 to 3
+   and rows -1 to 4. Stage 0 is flat and stage 1 is a cube map.
+   Only the flat stage crosses the minification threshold as its slope grows. */
 static void stage_bounds(void)
 {
 	static struct port_pixel_plan plan;
@@ -392,16 +529,27 @@ int main(void)
 	picture_headers();
 	port_own_passes(PORT_OWN_LEVELS, 1, check_ramp, &counts);
 	test_check("depth ramp surfaces and mip levels", counts.ramps == 118 && !counts.wrong_stages);
-	/* 68 ramps need more than three doublings. Only eight need none. */
+	/* Count the passes in port_own_ramps in graphics_own.c. Air uses 0 to 6 doublings
+	   and weather uses 0 to 7. Patches use 0 to 7 in the ordinary form and 1 to 7
+	   in the near form, each with and without saved coverage. Sprites use 5 to 9
+	   in the ordinary form and 1 to 9 in the near form.
+	   Each case runs with the depth test on and off. That gives 118 passes.
+	   Of these, 68 need more than three doublings and only eight need none. */
 	test_check("first and final ramp doublings", counts.first_doubled == 68 && counts.last_doubled == 110);
-	/* Stage 5 shifts twice from six doublings on and adds a copy from seven on. */
+	/* Stage 5 shifts twice from six doublings on and adds a copy from seven on.
+	   Before counting both depth settings, 8 patch and 8 sprite cases shift twice.
+	   Of those, 4 patch and 6 sprite cases also add a copy. */
 	test_check("sprite and patch alpha at stage 5", counts.shifted_twice == 32 && counts.added == 20);
-	scheduled_formats();
+	queued_copy_ranges();
 	source_bands();
 	vertex_color();
 	channel_rounding();
+	check_channel_signs();
 	texture_modes();
+	check_lookup_modes();
+	check_combiner_products();
 	cube_projection();
+	texture_slopes();
 	texture_levels();
 	test_check("no report yet", empty_row(0, D3DTSS_ADDRESSU));
 	setenv("HALO2_PORT_PASSED_OVER", "1", 1);

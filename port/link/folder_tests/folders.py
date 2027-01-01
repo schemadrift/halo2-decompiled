@@ -1,5 +1,6 @@
 """The folders and the archives: what is in them and what must not be, two builds with the same bytes, what the command
-refuses, the libraries that the Linux program needs, and the build's name and settings in the start files."""
+refuses, the libraries that the Linux program needs, the build's name in the start files and the settings in play.sh
+and the Windows program. Start at check_folders."""
 
 import io
 import json
@@ -11,7 +12,9 @@ import types
 import zipfile
 from pathlib import Path
 
-from .common import COMMIT, LINUX_FILES, ROOT, SYSTEMS, WINDOWS_FILES, first, linux_program, maker, refused, script, windows_program
+from test_discs import make_folder
+
+from .common import COMMIT, LINUX_FILES, ROOT, SYSTEMS, WINDOWS_FILES, first, linux_program, maker, marks, refused, script, windows_programs
 
 
 def written_folders(base):
@@ -22,7 +25,7 @@ def written_folders(base):
     (base / "make-report.cmd").write_bytes(b"@rem a line\r\n")
     for turn in (1, 2):
         # another time of the linker's, another folder of the machine's
-        files = {"windows": maker.windows_files(windows_program(turn), windows_program(turn + 5), b"list\r\n", COMMIT, "a command",
+        files = {"windows": maker.windows_files(windows_programs(turn), b"list\r\n", COMMIT, "a command",
                                                 scripts=maker.windows_scripts(maker.windows_start(), base)),
                  "linux": maker.linux_files(linux_program(turn), {}, COMMIT, "a command")}
         for system in files:
@@ -58,7 +61,7 @@ def check_what_is_in(check, made):
         check("%s: the files' dates and marks" % system, all(
             os.stat(folder / n).st_mtime == COMMIT.time and
             bool(os.stat(folder / n).st_mode & 0o111) == n.endswith((".exe", ".sh", "-port")) for n in names))
-        check("%s: the licence" % system, listing["LICENSE.txt"].replace(b"\r\n", b"\n") == (ROOT / "LICENSE").read_bytes() and
+        check("%s: the license" % system, listing["LICENSE.txt"].replace(b"\r\n", b"\n") == (ROOT / "LICENSE").read_bytes() and
               b"GNU GENERAL PUBLIC LICENSE" in listing["LICENSE.txt"][:200])
         check("%s: what it was built from" % system, COMMIT.name.encode() in listing["built-from.txt"] and
               maker.SOURCE.encode() in listing["built-from.txt"] and b"no commit" not in listing["built-from.txt"],
@@ -78,6 +81,15 @@ def check_windows_folder(check, folder, packed, files):
     texts = [n for n in WINDOWS_FILES if not n.endswith((".exe", ".json"))]
     check("windows: line ends", files["make-report.cmd"] == b"@rem a line\r\n" and
           all(files[n].count(b"\n") == files[n].count(b"\r\n") > 0 for n in texts))
+    check("windows: no folders in it, which update.cmd does not put in place", not any("/" in name for name in files), sorted(files))
+    page = " ".join(files[maker.PAGE].decode().split())
+    own = "If you built the program yourself"
+    release = "If you downloaded a release"
+    check("windows: a builder sees which steps to skip before the release instructions",
+          0 < page.find(own) < page.find("Skip the comparison") < page.find(release) < page.find("certutil") and
+          0 < page.rfind(own) < page.find("Leave update.cmd alone") < page.rfind(release) < page.find("Double-click update.cmd"))
+    check("windows: the page on a newer version", "Double-click update.cmd." in page and
+          'choose "Run" when you have the folder from this project\'s releases page, else "Cancel". The file says which' in page)
     # the launcher starts the start file with the folder it puts the copy in and the saves' given, and nobody at a keyboard
     launcher = json.loads(files["recomplauncher.json"])
     begins, drives = launcher["start"], launcher["start"]["env"].get("HALO2_PORT_ROOT", "")
@@ -108,9 +120,9 @@ def check_linux_folder(check, folder, packed, files):
 def check_films(check, decoder, windows, linux):
     """The films' decoder in a Windows folder, and what each page says of the films. windows, linux: the folders' files"""
     names = {"avcodec-1.dll", "avutil-1.dll", "film-decoder-licence.txt", "film-decoder.txt"}
-    first.make_folder(decoder, {name: name.encode() for name in names})
+    make_folder(decoder, {name: name.encode() for name in names})
     films = maker.films_of(maker.demo_module(), str(decoder))
-    whole = maker.windows_files(windows_program(1), windows_program(2), b"list\r\n", COMMIT, "a command", films)
+    whole = maker.windows_files(windows_programs(), b"list\r\n", COMMIT, "a command", films)
     check("windows: the films' decoder", {name: (name.encode(), False) for name in names} == films and names <= set(whole) and
           not maker.films_of(None, None))
     pages = [" ".join(text.decode().split()) for text in (whole[maker.PAGE][0], windows[maker.PAGE], linux[maker.PAGE])]
@@ -124,9 +136,10 @@ def check_films(check, decoder, windows, linux):
 
 
 def check_names(check, unnamed):
-    """The name of a build, and the names of what changed since the commit. unnamed: the files of a Linux folder without one"""
+    """Check the build name and the list of files that differ from the commit.
+    unnamed contains the files of a Linux build with no build name."""
     text = lambda files, name: files[name][0].decode().replace("\r\n", "\n")
-    build = [maker.windows_files(windows_program(1), windows_program(2), b"list\r\n", COMMIT, "a command", None, "test build 7 (a)"),
+    build = [maker.windows_files(windows_programs(), b"list\r\n", COMMIT, "a command", None, "test build 7 (a)"),
              maker.linux_files(linux_program(), {}, COMMIT, "a command", "test build 7 (a)")]
     start = text(build[0], maker.WINDOWS_START)
     check("a build's name",
@@ -147,7 +160,7 @@ def check_machine(check):
     places, names = maker.machine_names()
     check("the machine: its places and names", str(ROOT) in places.values() and str(Path.home()) in places.values() and
           set(names) >= {"the home folder's name"}, sorted(places), sorted(names))
-    files = {"windows": maker.windows_files(windows_program(1), windows_program(2), b"list\r\n", COMMIT, "a command"),
+    files = {"windows": maker.windows_files(windows_programs(), b"list\r\n", COMMIT, "a command"),
              "linux": maker.linux_files(linux_program(), {}, COMMIT, "a command")}
     for system in files:
         check("the machine: none of its names in the %s folder" % system, maker.machine_in(files[system], places, names) == [],
@@ -179,16 +192,23 @@ def check_command(check):
     built = first.OUT / "built"
     tag = built.relative_to(ROOT / "build" / "port").as_posix()
     built.mkdir(parents=True, exist_ok=True)
+    # A real home folder can be called "root" or another word the source itself uses.
+    home = built / ("nobodys" + "word")
+    home.mkdir(exist_ok=True)
 
-    def run(folder):
+    def run(folder, **settings):
         """Ask the folder maker to package the Linux program already built under this tag."""
         command = [sys.executable, "-B", str(ROOT / "port" / "link" / "player_folder.py")]
-        return subprocess.run(command + ["--built", tag, "--linux", str(folder)], cwd=str(ROOT), capture_output=True, text=True)
+        return subprocess.run(command + ["--built", tag, "--linux", str(folder)], cwd=str(ROOT), capture_output=True,
+                              text=True, env=dict(os.environ, HOME=str(home), **settings))
 
+    q = run(first.OUT / "command" / "no-git", PATH=str(home))
+    check("the command: missing Git", q.returncode == 1 and "sudo apt install git" in q.stderr, q)
     for case, code, name, status, words in (
-            ("clean", b"code", "clean", 0, "is ready"), ("the home folder", str(Path.home()).encode() + b"/x.c", "home", 1, "halo2-port has the home folder in it"),
-            ("the user's name", b"\0" + Path.home().name.encode("utf-16-le") + b"\0\0", "user", 1, "halo2-port has the home folder's name in it"),
-            ("a folder called after the user", b"code", "for " + Path.home().name, 1, "has the home folder's name in it")):
+            ("clean", b"code", "clean", 0, "is ready"), ("the home folder", str(home).encode() + b"/x.c", "home", 1, "halo2-port has the home folder in it"),
+            ("folder named like the program", b"/%s/test/file" % b"home", maker.LINUX_PROGRAM, 1, "halo2-port has a user's folder in it"),
+            ("the user's name", b"\0" + home.name.encode("utf-16-le") + b"\0\0", "user", 1, "halo2-port has the home folder's name in it"),
+            ("a folder called after the user", b"code", "for " + home.name, 1, "has the home folder's name in it")):
         (built / "image-run.elf").write_bytes(linux_program(code=code))
         folder = first.OUT / "command" / name
         q = run(folder)
@@ -205,7 +225,7 @@ def check_command(check):
 PCI_DISPLAY_CONTROLLER = "0x030000\n"
 PCI_VENDOR_AMD = "0x1002\n"
 APT = "    sudo dpkg --add-architecture i386\n    sudo apt update\n    sudo apt install "
-# (the C library's packages, then the others', of a PC with an AMD card)
+# {system: (the commands up to the packages' names, the C library's package, the other packages)}, for a PC with an AMD card
 PACKAGES = {
     "Debian": (APT, "libc6:i386", "libsdl2-2.0-0:i386 libvulkan1:i386 mesa-vulkan-drivers:i386 libpulse0:i386 libavcodec61:i386"),
     "Ubuntu": (APT, "libc6:i386", "libsdl2-2.0-0:i386 libvulkan1:i386 mesa-vulkan-drivers:i386 libpulse0:i386 libavcodec60:i386"),
@@ -255,16 +275,16 @@ def check_needs(check):
 
 
 def check_starts(check):
-    """the start files as the folders have them"""
+    """Check the start files without the extra defaults that the Linux folder adds."""
     windows, linux = maker.windows_start(), maker.linux_start({})
-    goes = {x.split("goto ")[1].split()[0].lower() for x in windows.split("\n") if "goto " in x and not x.startswith(("rem", "echo"))}
-    marks = {x[1:].lower() for x in windows.split("\n") if x.startswith(":")}
-    check("play.cmd: plain letters, and every mark is gone to", windows.isascii() and goes == marks, goes ^ marks)
+    gone_to, there = marks(windows)
+    check("play.cmd: plain letters, and every mark is gone to", windows.isascii() and gone_to == there, gone_to ^ there)
     named = [maker.windows_start("test build 5"), maker.linux_start({}, "test build 5")]
     check("the start files: the build's name", '=port build: test build 5"\n' in named[0] and "\nbuild='test build 5'\n" in named[1] and
           "test build" not in windows and "build='" not in linux, named)
     check("a build's name that is none", all(refused(lambda name=name: maker.build_name_of(name), "--build-name is up to 40 letters")
           for name in ("", "a'b", "x" * 41, " five", 'a"b')) and maker.build_name_of(None) is None)
+    # of play.sh only the function choose and the folder's settings run here, and env then lists what they have set
     text = maker.linux_start({"HALO2_PORT_VULKAN_DEVICE": "50% Card (2)"})
     part = "choose()" + text.split("\nchoose()")[1].split("\n}\n")[0] + "\n}\n"
     part += text.split("# the settings this folder was made with\n")[1].split("\n\n")[0]

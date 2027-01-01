@@ -50,8 +50,8 @@ def host_symbols(libraries, *options):
 
 
 class Host:
-    """Names the host's 32-bit runtime (shared libraries) and the compiler's support files (static libraries, start-up
-    objects) define."""
+    """The names that the PC's 32-bit files define. runtime holds those of the shared libraries. helper holds those of
+    the compiler's support files, which are static libraries and start-up objects."""
 
     SHARED = HOST_SHARED
     STATIC = ("libgcc.a", "libgcc_eh.a", "libc_nonshared.a", "crt1.o", "crti.o",
@@ -66,7 +66,7 @@ class Host:
         for library, kind, name in host_symbols(self.STATIC):
             if kind in HOST_DEFINITION_TYPES:
                 self.add_definition(self.helper, library, kind, name)
-        # undefined.Grouping uses C names to recognise declarations with C++ linkage.
+        # undefined.Grouping uses C names to recognize declarations with C++ linkage.
         self.runtime_names = {name for name in self.runtime if not name.startswith("_Z")}
 
     def add_definition(self, definitions, library, kind, name):

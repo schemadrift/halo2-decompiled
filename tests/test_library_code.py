@@ -1,7 +1,9 @@
-"""Test how the checker tells library functions apart by their code (tools/library_code.py).
+"""Test LibraryCode in tools/library_code.py and the entries in config/library_versions.csv.
 
-The first test compares single functions. The tests of checked show what a
-call into a library, or an address in its data, does to the caller's report.
+Start at test_the_same_library_function_is_verified_by_its_code for single
+functions. The tests using checked show how library calls and data references
+affect a caller's report. Start at version_rows for checks of the table's
+addresses, reasons and names.
 
 The library is made up. Its entries only load the client and jump on, as those
 of the online library do, so two of them differ in nothing but the jump. Our
@@ -14,6 +16,7 @@ import re
 
 import pytest
 
+import source_tree
 from check import check_function
 from check_targets import Identity, Targets, function_targets, settle_statuses
 from image_samples import HI, LO, FakeImage, call, image
@@ -45,18 +48,26 @@ OUR_DATA, DISC_DATA = 0x402000, 0x50000
 CALLER = Marked('src/a.cpp', DISC_BASE, 'caller', 'void', [])
 CONNECT, CLOSE, CONNECT_BODY, CLOSE_BODY, TICKS, NOTHING, LONG_CONNECT, LONG_CLOSE = (
     0x40, 0x50, 0x60, 0x90, 0xc0, 0xd0, 0xe0, 0x120)
+KE_TICK_COUNT_ORDINAL = 0x8000009C  # Bit 31 marks an Xbox kernel import by ordinal.
 LONG_CODE = b'\x40' * 40  # inc eax, at the start of the two long functions
 
 
 def entry(base, data, at, body):
-    """mov ecx, [client]; jmp body: an entry of the library, 11 bytes with three to compare."""
+    """Return an 11-byte library entry that loads the client into ECX and jumps to body.
+
+    The client address and jump displacement take four bytes each,
+    leaving three instruction bytes to compare.
+    """
     jump = call(base + at + 6, base + body)
     return b'\x8b\x0d' + data.to_bytes(4, 'little') + b'\xe9' + jump[1:]
 
 
 def library(base, data, close=b'\x33', connect=b'\x31'):
-    """The made-up library, linked at base with its variables at data. close and connect are one byte of
-    CNet::Close's and of CNet::Connect's own code."""
+    """Return the sample library linked at base with its variables at data.
+
+    close and connect set the first opcode in CNet::Close and CNet::Connect
+    respectively. Each function repeats that instruction ten times.
+    """
     return {
         base + CONNECT: entry(base, data, CONNECT, CONNECT_BODY),
         base + CLOSE: entry(base, data, CLOSE, CLOSE_BODY),
@@ -66,7 +77,7 @@ def library(base, data, close=b'\x33', connect=b'\x31'):
         base + NOTHING: b'\x33\xc0\xc3',
         base + LONG_CONNECT: LONG_CODE + call(base + LONG_CONNECT + len(LONG_CODE), base + CONNECT_BODY) + b'\xc3',
         base + LONG_CLOSE: LONG_CODE + call(base + LONG_CLOSE + len(LONG_CODE), base + CLOSE_BODY) + b'\xc3',
-        data + 8: (0x8000009C).to_bytes(4, 'little'),
+        data + 8: KE_TICK_COUNT_ORDINAL.to_bytes(4, 'little'),
     }
 
 
@@ -75,7 +86,7 @@ JUMPS = [CONNECT + 7, CLOSE + 7, LONG_CONNECT + len(LONG_CODE) + 1, LONG_CLOSE +
 
 
 def our_image(caller=b'', absolute=(), relative=(), text=MAP):
-    """Our image with the library and the caller's code at its start."""
+    """Build the linked image with the caller first and the sample library after it."""
     fixups, last = 'FIXUPS:', 0
     for at in sorted(JUMPS + list(relative)):
         fixups += f' {OUR_BASE + at - 0x400000 - last:x}'
@@ -96,14 +107,18 @@ def compared(ours=None, disc=None, rows=None, markers=(CALLER,), versions=None):
 
 
 def learned(code, *functions):
-    """code after the game's calls to these functions, each (offset in our library, offset in the disc's) or one for both."""
+    """Record the game's call targets in code and return the same comparison object.
+
+    Give each target as a pair of library offsets, ours first and the disc's
+    second. A single offset applies to both libraries.
+    """
     pairs = [f if isinstance(f, tuple) else (f, f) for f in functions]
     code.learn([(OUR_BASE + ours, DISC_BASE + disc) for ours, disc in pairs])
     return code
 
 
 def verdict(code, ours, disc):
-    """The verdict on a call to our function at ours and to the disc's at disc, both offsets into the library."""
+    """Return the verdict for a call given its target offset in each library."""
     return code.verdict(code.ours.linkmap.symbol_at(OUR_BASE + ours), DISC_BASE + disc)
 
 
@@ -113,7 +128,7 @@ def test_the_same_library_function_is_verified_by_its_code(function):
 
 
 def test_entries_that_only_jump_on_are_told_apart_by_where_they_jump():
-    # as when a source connects where the disc closes the connection: the two entries have the same 3 bytes
+    # Both entries have the same three fixed bytes. Only the jump distinguishes connect from close.
     assert verdict(compared(), CONNECT, CLOSE) == ('differs', None, 'NetConnect > CNet::Connect at 0x1090')
 
 
@@ -158,7 +173,7 @@ def test_a_version_without_a_name_counts_only_where_a_library_function_calls_it(
     inside = compared(disc=disc_image(close=b'\x2b'), versions={DISC_BASE + CLOSE_BODY: ''})
     learned(inside, CLOSE, LONG_CLOSE)
     assert verdict(inside, LONG_CLOSE, LONG_CLOSE) == ('verified', None, None)
-    # an entry that only jumps there has nothing of its own to compare
+    # an entry that jumps there has only three bytes of its own to compare
     assert verdict(inside, CLOSE, CLOSE) == ('unverified', 'too little library code', None)
     # the game's own call to the address still shows
     learned(inside, CLOSE_BODY)
@@ -214,8 +229,8 @@ def test_one_name_stands_for_one_address():
     (b'\x33\xd2', 0xd2),              # fall through to it
 ])
 def test_a_label_in_assembly_is_compared_with_the_code_behind_it(first, label):
-    # the map names the label as a function of its own, and the assembler knew the distance to it, so the jump and
-    # the call have no field for the linker
+    # The map lists the label as a separate function. The assembler knew the
+    # distance to it, so neither the jump nor the call needs a linker fixup.
     text = MAP.replace('_Nothing@0 ', '__CIpow    ').replace(
         ' 0001:000000e0', f' 0001:{label:08x}       __powhlp                   {OUR_BASE + label:08x} f   net:net.obj\n'
         ' 0001:000000e0', 1)
@@ -227,7 +242,7 @@ def test_a_label_in_assembly_is_compared_with_the_code_behind_it(first, label):
 
 
 def test_code_behind_the_end_of_a_function_does_not_count():
-    # the map leaves out a static function right behind CNet::Close, with a call of its own
+    # The map omits a static function immediately after CNet::Close. The extra call belongs to that function.
     hidden = OUR_BASE + CLOSE_BODY + 21
     ours = our_image(relative=[CLOSE_BODY + 22])
     ours.image.code[hidden] = call(hidden, OUR_BASE + CONNECT_BODY) + b'\xc3'
@@ -249,7 +264,7 @@ def test_marked_functions_are_left_to_their_markers():
 
 
 def checked(caller_code, disc_code, absolute=(), relative=(), globals_table=None, versions=None, **library_changes):
-    """The report entry of the marked caller, settled with the library's code."""
+    """Return the marked caller's report entry after checking its library references."""
     ours, disc = our_image(caller_code, absolute, relative), disc_image(disc_code, **library_changes)
     code = compared(ours, disc, versions=versions)
     code.learn([(OUR_BASE + at, DISC_BASE + at) for at in (CONNECT, CLOSE)])
@@ -299,13 +314,22 @@ def test_a_field_behind_the_part_of_a_library_variable_that_its_code_reads_stays
 
 
 def test_a_global_of_the_game_cannot_stand_where_the_library_has_a_variable():
-    # config/globals.csv says that g_options is at the address of the library's g_net
+    # the test's globals table puts g_options at the address of the library's g_net
     wrong = checked(reading(OUR_DATA + 4), reading(DISC_DATA), [1], globals_table={'g_options': DISC_DATA})
     assert wrong['status'] == 'near'
     assert wrong['targets']['differing'][0]['ours'] == "g_options, not the library's g_net"
     assert checked(reading(OUR_DATA + 4), reading(DISC_DATA), [1])['status'] == 'near'  # without a row in the table, too
     assert checked(reading(OUR_DATA + 4), reading(DISC_DATA + 4), [1],
                    globals_table={'g_options': DISC_DATA + 4})['status'] == 'matched'
+
+
+def test_a_listed_stand_in_for_a_library_variable_counts_only_at_its_address():
+    code = reading(OUR_DATA + 4), reading(DISC_DATA)
+    table = {'g_options': DISC_DATA}
+    listed = checked(*code, [1], globals_table=table, versions={DISC_DATA: 'g_options'})
+    assert listed['status'] == 'matched' and listed['targets']['verified'] == 1
+    for versions in ({DISC_DATA: 'g_other'}, {DISC_DATA: ''}, {DISC_DATA + 0xc: 'g_options'}):
+        assert checked(*code, [1], globals_table=table, versions=versions)['status'] == 'near'
 
 
 def version_rows():
@@ -322,12 +346,11 @@ def test_every_listed_version_has_a_reason_in_plain_words():
         assert not re.search(r'::|\w_\w|[a-z][A-Z]|[A-Z]{2,}[a-z]', row['reason']), row
 
 
-def test_the_version_table_names_only_functions_that_the_source_names():
+def test_the_source_has_every_name_of_the_version_table():
     missing = {row['name'] for row in version_rows()} - {'', *SPECIAL_NAMES.values()}
-    for folder in ('src', 'include'):
-        for name in os.listdir(os.path.join(ROOT, folder)):
-            if missing and name.endswith(('.cpp', '.h')):
-                with open(os.path.join(ROOT, folder, name), encoding='utf-8') as f:
-                    text = f.read()
-                missing = {m for m in missing if not re.search(rf'\b{re.escape(m)}\b', text)}
+    for path in source_tree.sources() + source_tree.headers():
+        if missing:
+            with open(os.path.join(ROOT, path), encoding='utf-8') as f:
+                text = f.read()
+            missing = {m for m in missing if not re.search(rf'\b{re.escape(m)}\b', text)}
     assert not missing

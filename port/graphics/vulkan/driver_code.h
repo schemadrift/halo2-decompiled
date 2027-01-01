@@ -10,14 +10,17 @@
    So a second start may wait less for the compiler.
 
    A separate thread reads and saves the cache because the driver may take a while
-   to return several megabytes. It normally waits a few seconds after a pipeline
-   is made. At device close it tries to save pending changes immediately unless
+   to return several megabytes. It normally waits 20 seconds after the first
+   unsaved pipeline. At device close it tries to save pending changes immediately unless
    the device is lost or hung.
-   After each of the first PORT_VK_CODE_TRIES pipelines, the backend checks whether
-   the cache holds more than its header. The first such result starts the thread.
+   The backend checks for data beyond the cache header after each of the first
+   PORT_VK_CODE_TRIES graphics pipelines it successfully creates with the cache,
+   until it finds some. It then tries once to start the writer, even if the attempt fails.
    The driver that draws on the processor keeps its code in a folder of its own
    and puts nothing in the cache (port_code_folder). In that case the backend
    starts no writer and writes no file. */
+#include "../../runtime/monotonic.h"
+
 #ifndef PORT_VK_CODE_REST                /* (a test's build has shorter ones) */
 #define PORT_VK_CODE_REST 20000          /* milliseconds from the first pipeline not written yet to the writing */
 #endif
@@ -33,7 +36,7 @@ static int port_vk_code_alive;           /* the thread has not ended yet */
 static int port_vk_gone;                 /* the open device was lost, also where it is not opened again (port_vk_broke) */
 /* pipelines made, and how many there were when the thread last began to write (also where the writing failed) */
 static unsigned long port_vk_code_made, port_vk_code_taken;
-static size_t port_vk_code_size;         /* the object's bytes when they were last asked for (the thread's) */
+static size_t port_vk_code_size;         /* the last size loaded, saved or discarded (the thread's) */
 /* for the notes: the bytes this cache began with, those written last, how often */
 static unsigned long port_vk_code_counts[3];
 
@@ -44,6 +47,13 @@ void port_vulkan_code_counts(unsigned long counts[3])
 	pthread_mutex_unlock(&port_vk_code_lock);
 }
 
+struct port_vk_shape_record;
+#ifdef __APPLE__
+#include "cache_macos.h"
+#else
+#include "cache_default.h"
+#endif
+
 /* the object of a device just opened, with the bytes kept of its card and driver
    where there are any */
 static void port_vk_code_open(void)
@@ -53,19 +63,8 @@ static void port_vk_code_open(void)
 	void *bytes;
 	size_t size;
 	port_vk_code = VK_NULL_HANDLE;
-	if (!port_code_wanted())
+	if (!port_vk_cache_wanted())
 		return;
-#ifdef __APPLE__
-	/* On a Mac, only HALO2_PORT_DRIVER_CODE=1 enables driver-code.bin.
-	   MoltenVK caches Metal source here. Metal keeps the compiled code separately.
-	   MoltenVK holds the cache lock through translation and compilation and
-	   recompiles saved sources one at a time when it opens the cache. */
-	{
-		char const *v = getenv("HALO2_PORT_DRIVER_CODE");
-		if (!v || v[0] != '1' || v[1])
-			return;
-	}
-#endif
 	memset(&properties, 0, sizeof(properties));
 	vkGetPhysicalDeviceProperties(port_vk_physical, &properties);
 	port_vk_code_card.vendor = properties.vendorID;
@@ -84,6 +83,8 @@ static void port_vk_code_open(void)
 		info.pInitialData = NULL;
 		if (vkCreatePipelineCache(port_vk_device, &info, NULL, &port_vk_code) != VK_SUCCESS)
 			port_vk_code = VK_NULL_HANDLE;
+		else if (bytes)
+			port_code_forget();
 	}
 	free(bytes);
 	port_vk_code_counts[0] = (unsigned long)size;
@@ -97,31 +98,40 @@ static void port_vk_code_open(void)
    If a cache loaded from disk exceeds PORT_CODE_BYTES, delete the file so the
    next run starts with an empty cache. If a cache that starts empty exceeds
    the same limit, save as much as fits. Vulkan guarantees that the driver can
-   use the partial data too. */
-static void port_vk_code_write(void)
+   use the partial data too.
+   Both calls of vkGetPipelineCacheData get the device and the cache as they were when this
+   function began. A driver that hangs may hold the first call for so long that the game's thread
+   gives up the card meanwhile and clears port_vk_code (port_vk_code_close) and port_vk_device
+   (port_vk_release_device). A device that hung is never destroyed, so the old handles still count. */
+static void port_vk_code_write(VkDevice device, VkPipelineCache code)
 {
-	size_t size = 0;
+	size_t requested = 0, size;
 	void *bytes;
 	VkResult got;
-	if (vkGetPipelineCacheData(port_vk_device, port_vk_code, &size, NULL) != VK_SUCCESS || !size)
+	if (vkGetPipelineCacheData(device, code, &requested, NULL) != VK_SUCCESS || !requested)
 		return;
 	/* Use a change in cache size as the signal to write. */
-	if (size == port_vk_code_size)
+	if (requested == port_vk_code_size)
 		return;
-	port_vk_code_size = size;
-	if (size > PORT_CODE_BYTES && port_vk_code_counts[0])
+	if (requested > PORT_CODE_BYTES && port_vk_code_counts[0])
 	{
+		port_vk_code_size = requested;
 		port_code_forget();
 		return;
 	}
 	/* (some room more: another thread may be adding to it) */
-	size = size + size / 16 < PORT_CODE_BYTES ? size + size / 16 : PORT_CODE_BYTES;
-	bytes = malloc(size);
+	size = requested < PORT_CODE_BYTES ? requested + requested / 16 : PORT_CODE_BYTES;
+	if (size > PORT_CODE_BYTES)
+		size = PORT_CODE_BYTES;
+	size_t const capacity = size;
+	bytes = malloc(capacity);
 	if (!bytes)
 		return;
-	got = vkGetPipelineCacheData(port_vk_device, port_vk_code, &size, bytes);
-	if ((got == VK_SUCCESS || got == VK_INCOMPLETE) && port_code_write(&port_vk_code_card, bytes, size))
+	got = vkGetPipelineCacheData(device, code, &size, bytes);
+	if ((got == VK_SUCCESS || got == VK_INCOMPLETE) && size <= capacity && port_code_write(&port_vk_code_card, bytes, size))
 	{
+		/* Only a successful save can suppress a later attempt of the same size. */
+		port_vk_code_size = requested;
 		pthread_mutex_lock(&port_vk_code_lock);
 		port_vk_code_counts[1] = (unsigned long)size;
 		port_vk_code_counts[2]++;
@@ -143,11 +153,16 @@ static void port_vk_add_milliseconds(struct timespec *until, long milliseconds)
 }
 
 #ifdef PORT_ANDROID_APP
-/* A paused app can disappear without a normal device close. Ask the
-   writer for everything made so far before acknowledging the pause.
+/* port_android_keep_programs asks the writer to save everything made so
+   far and waits for that before the app acknowledges a pause. A paused
+   app can disappear without a normal device close.
    The writer waits for the driver, and one that does not answer would
    keep the app from pausing. After PORT_APP_PAUSE_MS the pause goes
-   on without it, and the app leaves its screen alone until it answers. */
+   on without it, and the app leaves its screen alone until it answers.
+   port_vk_code_requested: a pause asks for a write that has not begun.
+   port_vk_code_writing: the writer is writing.
+   port_vk_code_late: a pause goes on without the writer, which has not
+   yet signaled completion. */
 static int port_vk_code_requested, port_vk_code_writing, port_vk_code_late;
 
 void port_android_keep_programs(void)
@@ -184,6 +199,40 @@ static void port_vk_code_answered(void)
 	pthread_cond_broadcast(&port_vk_code_signal);
 }
 
+/* The writer holds port_vk_code_lock when it checks or answers a pause.
+   Shorten the first wait and any wait while the app prepares a picture.
+   Keep the fractional part of the configured delay. */
+static long port_vk_code_delay(void)
+{
+	if (!port_vk_code_counts[2] || port_android_preparing())
+		return 1000 + PORT_VK_CODE_REST % 1000;
+	return PORT_VK_CODE_REST;
+}
+
+static void port_vk_code_begin_write(void)
+{
+	port_vk_code_requested = 0;
+	port_vk_code_writing = 1;
+}
+
+static void port_vk_code_end_write(void)
+{
+	port_vk_code_writing = 0;
+	port_vk_code_answered();
+}
+
+static void port_vk_code_cancel_request(void)
+{
+	/* A pause may still be waiting for a write after device loss. */
+	port_vk_code_requested = 0;
+	port_vk_code_answered();
+}
+#else
+enum { port_vk_code_requested = 0 };
+static long port_vk_code_delay(void) { return PORT_VK_CODE_REST; }
+static void port_vk_code_begin_write(void) {}
+static void port_vk_code_end_write(void) {}
+static void port_vk_code_cancel_request(void) {}
 #endif
 
 /* Saves the pipeline cache in batches on a separate thread. After the first
@@ -198,53 +247,36 @@ static void *port_vk_code_main(void *unused)
 	for (;;)
 	{
 		struct timespec until;
-		long delay = PORT_VK_CODE_REST;
 		while (!port_vk_code_ends && port_vk_code_made == port_vk_code_taken)
 			pthread_cond_wait(&port_vk_code_signal, &port_vk_code_lock);
 		clock_gettime(CLOCK_MONOTONIC, &until);
-#ifdef PORT_ANDROID_APP
-		/* The first frame can hold up a pause. Shorten the wait to one second
-		   plus any fractional second in the configured delay. */
-		if (!port_vk_code_counts[2] || port_android_preparing())
-			delay = 1000 + PORT_VK_CODE_REST % 1000;
-#endif
-		port_vk_add_milliseconds(&until, delay);
-		while (!port_vk_code_ends &&
-#ifdef PORT_ANDROID_APP
-			!port_vk_code_requested &&
-#endif
+		port_vk_add_milliseconds(&until, port_vk_code_delay());
+		while (!port_vk_code_ends && !port_vk_code_requested &&
 			pthread_cond_clockwait(&port_vk_code_signal, &port_vk_code_lock, CLOCK_MONOTONIC, &until) == 0)
 		{
 		}
 		if (port_vk_code_ends == 2 || port_vk_code_made == port_vk_code_taken)
 			break;
 		port_vk_code_taken = port_vk_code_made;
-#ifdef PORT_ANDROID_APP
-		port_vk_code_requested = 0;
-		port_vk_code_writing = 1;
-#endif
+		VkDevice const device = port_vk_device;
+		VkPipelineCache const code = port_vk_code;
+		port_vk_code_begin_write();
 		pthread_mutex_unlock(&port_vk_code_lock);
-		port_vk_code_write();
+		port_vk_code_write(device, code);
 		pthread_mutex_lock(&port_vk_code_lock);
-#ifdef PORT_ANDROID_APP
-		port_vk_code_writing = 0;
-		port_vk_code_answered();
-#endif
+		port_vk_code_end_write();
 	}
-#ifdef PORT_ANDROID_APP
-	/* (a pause may wait for words that a lost device will not give) */
-	port_vk_code_requested = 0;
-	port_vk_code_answered();
-#endif
-	pthread_mutex_unlock(&port_vk_code_lock);
+	port_vk_code_cancel_request();
 	__atomic_store_n(&port_vk_code_alive, 0, __ATOMIC_RELEASE);
+	pthread_cond_broadcast(&port_vk_code_signal);
+	pthread_mutex_unlock(&port_vk_code_lock);
 	return NULL;
 }
 
 /* Counts a new pipeline and starts or wakes the cache writer as needed.
    Any thread can call this after it makes a pipeline with the cache.
-   For the first PORT_VK_CODE_TRIES pipelines, it checks an idle cache
-   for data beyond the header. It tries to start the writer only once. */
+   For the first PORT_VK_CODE_TRIES pipelines, it checks the cache for data
+   beyond the header until it finds some. It tries to start the writer only once. */
 static void port_vk_code_more(void)
 {
 	size_t size = 0;
@@ -267,26 +299,33 @@ static void port_vk_code_more(void)
 	pthread_mutex_unlock(&port_vk_code_lock);
 }
 
-/* Allow up to two seconds for the cache writer or the device probe (lost_card.h) to leave the driver. */
+/* Allow up to two seconds for the device probe (lost_card.h) to leave the driver. */
 enum { PORT_VK_STOP_POLLS = 400 };
 static struct timespec const port_vk_stop_interval = { 0, 5000000 };
 
-/* Stops the pipeline cache writer and releases the cache when the device closes.
-   The writer tries to save pending changes unless the device was lost or hangs. A hung driver may hold the
-   thread, so after two seconds it is detached like the threads that make shapes (port_vk_shapes_stop). */
+/* Stops the pipeline cache writer when the device closes. It releases the cache unless the device is hung.
+   The writer tries to save pending changes unless the device is marked lost or hung.
+   If the writer is still running after two seconds, leave the device and its cache
+   with that thread, just as for a hung device (port_vk_shapes_stop). */
 static void port_vk_code_close(void)
 {
 	pthread_mutex_lock(&port_vk_code_lock);
 	port_vk_code_ends = port_vk_lost || port_vk_gone || port_vk_hung ? 2 : 1;
 	pthread_cond_broadcast(&port_vk_code_signal);
-	pthread_mutex_unlock(&port_vk_code_lock);
 	if (port_vk_code_runs == 1)
 	{
-		int i;
-		for (i = 0; port_vk_hung && __atomic_load_n(&port_vk_code_alive, __ATOMIC_ACQUIRE) && i < PORT_VK_STOP_POLLS; i++)
-			nanosleep(&port_vk_stop_interval, NULL);
-		if (port_vk_hung && __atomic_load_n(&port_vk_code_alive, __ATOMIC_ACQUIRE))
+		struct timespec const until = port_monotonic_deadline(2000);
+		while (port_vk_code_alive && !pthread_cond_clockwait(&port_vk_code_signal, &port_vk_code_lock,
+			CLOCK_MONOTONIC, &until))
 		{
+		}
+		if (port_vk_code_alive)
+		{
+#ifdef PORT_VK_LET_GO_CALLS
+			if (!port_vk_hung)
+				port_vk_leave_hung();
+#endif
+			port_vk_code_ends = 2;   /* no second batch on a device that has gone */
 			port_vk_hung = 2;
 			pthread_detach(port_vk_code_thread);
 		}
@@ -294,26 +333,8 @@ static void port_vk_code_close(void)
 			pthread_join(port_vk_code_thread, NULL);
 	}
 	port_vk_code_runs = 0;
-	if (port_vk_code)
+	pthread_mutex_unlock(&port_vk_code_lock);
+	if (port_vk_code && !port_vk_hung)
 		vkDestroyPipelineCache(port_vk_device, port_vk_code, NULL);
 	port_vk_code = VK_NULL_HANDLE;
 }
-
-#ifdef __APPLE__
-/* With the MoltenVK cache enabled, workers first build each pipeline
-   without it. They can compile in parallel and populate Metal's cache.
-   The second build records the source for the file and can reuse Metal's
-   compiled code while holding the MoltenVK lock.
-   HALO2_PORT_MAC_WARM=0 skips the first build. */
-static __thread int port_vk_code_none;
-static int port_vk_mac_warm(void)
-{
-	static int wanted = -1;
-	if (wanted < 0)
-	{
-		char const *v = getenv("HALO2_PORT_MAC_WARM");
-		wanted = !(v && v[0] == '0' && !v[1]);
-	}
-	return wanted;
-}
-#endif

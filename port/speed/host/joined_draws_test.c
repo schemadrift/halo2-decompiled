@@ -7,13 +7,14 @@
    triangles, over two targets, two textures and one depth buffer. Between two
    draws, now and then, one thing changes: the target, the rectangle, the
    mask, a texture or its filter, the blend, the depth test, the fog or its
-   colour, the stipple pattern, the alpha test, alpha kill, a constant,
+   color, the stipple pattern, the alpha test, alpha kill, a constant,
    the processor's rounding; or something comes
    between: a clear, a copy, a wait for the texture's memory and new texels in
    it, a wait for other memory, a large draw, a draw that reads the other
    target, a wait for everything. The first run keeps every draw separate.
-   The second joins small draws and gives each draw a one-in-two chance of
-   using vertex indices for its corners. Both targets, the depth buffer and
+   The second enables joining small draws and gives each draw a one-in-two
+   chance of using vertex indices for its corners. No draws join with the
+   queue off or its check on. Both targets, the depth buffer and
    the copies must match the first run to the last bit.
 
    Prints "joined_draws: <scenes> scenes, <draws> draws, <joined> of them
@@ -32,7 +33,7 @@
 #define TEST_WORDS (TEST_SIDE * TEST_SIDE)
 #define TEST_TEXELS 64
 #define TEST_DRAWS 400
-#define TEST_LARGE 40
+#define TEST_LARGE 40       /* the triangles of a large draw: more than PORT_RASTER_JOIN_COUNT, so it never joins */
 #define TEST_COPIES 8
 
 /* all the memory of a scene: two targets, the depth, two textures, copies */
@@ -88,7 +89,7 @@ static struct port_triangle_list test_by_corners(struct port_triangle const *lis
 {
 	static struct port_vertex_out vertices[3 * TEST_LARGE];
 	static unsigned corners[TEST_LARGE][3];
-	struct port_triangle_list const out = { NULL, vertices, (unsigned const (*)[3])corners, count };
+	struct port_triangle_list const out = { NULL, vertices, (unsigned const (*)[3])corners, count, 3 * count };
 	unsigned t, i;
 	for (t = 0; t < count; t++)
 		for (i = 0; i < 3; i++)
@@ -106,8 +107,9 @@ static struct port_triangle_list test_by_corners(struct port_triangle const *lis
 	return out;
 }
 
-/* a program: the first colour times stage 0's texel, and a constant; or,
-   with fog, the texel weighed against the fog's colour */
+/* a program: the first color times stage 0's texel, and a constant; or,
+   with fog, the texel weighed against the fog's color. test_weighing_program
+   in test_twice.h explains the words of a color program. */
 static void test_program(struct port_pixel_state *p)
 {
 	p->on = p->program = 1;
@@ -148,7 +150,7 @@ static DWORD test_stipple[32];
 enum test_event
 {
 	TEST_TARGET, TEST_TEXTURE, TEST_BOX, TEST_MASK, TEST_FILTER, TEST_DESTINATION_FACTOR,
-	TEST_BLEND, TEST_DEPTH, TEST_FOG, TEST_FOG_COLOUR, TEST_STIPPLE, TEST_STIPPLE_ROW,
+	TEST_BLEND, TEST_DEPTH, TEST_FOG, TEST_FOG_COLOR, TEST_STIPPLE, TEST_STIPPLE_ROW,
 	TEST_ALPHA_TEST, TEST_CONSTANT, TEST_ROUNDING, TEST_ALPHA_KILL,
 	TEST_CLEAR, TEST_CLEAR_AGAIN, TEST_COPY, TEST_WRITE_TEXELS, TEST_WRITE_TEXELS_AGAIN,
 	TEST_WAIT_OTHER, TEST_LARGE_DRAW, TEST_FINISH, TEST_WRITE_TARGET,
@@ -241,7 +243,7 @@ static void test_change(struct test_common *c, enum test_event what, DWORD numbe
 		p->fog = number & 1;
 		test_program(p);
 		break;
-	case TEST_FOG_COLOUR: D3D__RenderState[D3DRS_FOGCOLOR] = number; break;
+	case TEST_FOG_COLOR: D3D__RenderState[D3DRS_FOGCOLOR] = number; break;
 	case TEST_STIPPLE:
 		D3D__RenderState[D3DRS_STIPPLEENABLE] = number & 1;
 		port_graphics.stipple = test_stipple;
@@ -300,6 +302,8 @@ static void test_scene(int join_and_index, struct test_memory *m, unsigned long 
 			test_texture(&drawn.samplers[0], m->targets[c.at], TEST_SIDE);
 		else
 			test_texture(&drawn.samplers[0], m->texels[c.texture], TEST_TEXELS);
+		/* test_square gives the coordinates as fractions of the texture. A texture in rows is read by texels, so
+		   they are multiplied by its side. */
 		for (k = 0; k < count; k++)
 			for (i = 0; i < 3; i++)
 			{
@@ -317,6 +321,8 @@ static void test_scene(int join_and_index, struct test_memory *m, unsigned long 
 		else
 			port_raster(&target, list, count, c.box[0], c.box[1], c.box[2], c.box[3], c.mask, &drawn);
 		fesetround(FE_TONEAREST);
+		/* The device moves the epoch on by one after each draw. Any further step tells the queue that the memory
+		   may have changed, and then the next draw does not join. */
 		port_memory_epoch++;
 	}
 	port_raster_finish();

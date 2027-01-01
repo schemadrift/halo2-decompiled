@@ -5,6 +5,19 @@
 
 #include "output.h"
 
+/* Tells where the sound goes from now on, with printf's arguments. The message goes to standard error or, in an app, to
+   port_app_keep. The app keeps the latest such line in the report regardless of how many log entries follow. */
+#ifdef PORT_APP
+#define sound_tell_where(...) \
+    do { \
+        char line[400]; \
+        snprintf(line, sizeof(line), __VA_ARGS__); \
+        port_app_keep(PORT_KEPT_SOUND, line); \
+    } while (0)
+#else
+#define sound_tell_where(...) fprintf(stderr, __VA_ARGS__)
+#endif
+
 /* What an output gives the queue, which calls all of it on its own thread. */
 struct sound_host {
     const char *name;
@@ -13,14 +26,15 @@ struct sound_host {
        1 when the host took every frame, 0 when it failed: the queue then closes
        the output, and opens it again where it can be. */
     int (*play)(const int16_t *samples, unsigned frames);
-    /* Releases the host, once for each open. With PLAYED set it first lets the
-       host play what it holds. */
+    /* Releases the host, once for each open. PLAYED asks the output to let
+       the host play what it holds first. Android closes without waiting. */
     void (*finish)(int played);
-    /* Zero for an output that counts its own underruns (sound_host_underrun).
-       Otherwise the same as RESERVE, and the queue counts them. */
-    unsigned held;
-    /* The most frames the host keeps ahead of what it plays: a queue with
-       nothing to give for longer than that has let the host run dry. */
+    /* An underrun means the host ran out of sound. Set to 1 for the queue to
+       count them after it has sent at least RESERVE frames. With 0 the output
+       reports them itself through sound_host_underrun. */
+    int queue_counts_underruns;
+    /* The target buffer size in frames. The queue uses it to estimate
+       when the host runs dry. The actual playback delay can be longer. */
     unsigned reserve;
     /* How many frames the host has taken and not played yet, or
        sound_host_unknown. The queue follows the card's own clock with it
@@ -32,7 +46,8 @@ struct sound_host {
 /* PERIOD is the most sound one write carries, 10 ms. The write itself
    may take longer. RESERVE is the 100 ms of buffer each output asks
    its host for. This equals the default lead, so the host can hold
-   almost all of it. Frames still in the queue cannot help while the
+   almost all of it. The lead is how far the queue lets the host play
+   behind the mixer. Frames still in the queue cannot help while the
    writer thread is held up. On a PC where all processors draw, that
    sometimes lasts 50 to 145 ms. */
 enum { sound_host_period = sound_output_rate / 100, sound_host_reserve = sound_output_rate / 10 };
@@ -81,9 +96,12 @@ unsigned sound_host_first_writes(void);
 /* Called from play when the host reports that its device ran dry. */
 void sound_host_underrun(void);
 
-/* Six speakers on a device that takes only two: the front pair, with each of
-   the others as loud on its side as in the stereo mix (routing.c). And the
-   line that says so, once a process. */
+/* sound_fold_down mixes FRAMES frames of six channels from SIX down to two in
+   PAIR, for a device that takes only two. Each side gets about 0.707 of
+   the center and its rear speaker, and half the low-frequency channel.
+   Native stereo routing can use other rear gains (routing.c). sound_tell_folded prints
+   the line that says so for the output named OUTPUT, once a process. Both are
+   in output.c. */
 void sound_fold_down(int16_t *pair, const int16_t *six, unsigned frames);
 void sound_tell_folded(const char *output);
 
@@ -104,15 +122,19 @@ int sound_alsa_open(void);
 int sound_windows_open(void);
 
 /* Each function asks the host which speakers its default device offers.
-   It returns 6 for a front pair, a center speaker, a low-frequency speaker
-   and a rear or side pair. It returns 2 for other layouts and 0 if the
-   library or host gives no answer. With HALO2_PORT_SOUND_CHANNELS unset
+   ALSA asks the named device if one is set. PulseAudio and Windows return
+   6 for a front pair, a center speaker, a low-frequency speaker and a rear
+   or side pair. ALSA returns 6 for a minimum of six channels. Otherwise
+   it requires a minimum above one, a maximum of at least six and a map
+   of the six speakers. The functions return 2 for other layouts.
+   PulseAudio returns sound_host_silent on timeout. Other query failures
+   return 0. With HALO2_PORT_SOUND_CHANNELS unset
    or set to auto, output.c uses stereo for an answer of 0.
    Each function loads its library at run time, plays nothing and prints
    nothing. On Linux the open that follows uses the same library load.
    The sound server gets about a second to answer. sound_host_silent means
-   it accepts the connection but gives no answer in that time. Opening it
-   could take half a minute or wait forever.
+   the time runs out while connecting or waiting for the speaker list.
+   Opening the output could take half a minute or wait forever.
    When automatic output selection has several outputs to try, it asks
    even with a fixed channel count so it can skip a silent server. */
 #define sound_host_silent (~0u)

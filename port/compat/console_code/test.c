@@ -1,5 +1,5 @@
 /* Compare console and port functions on identical generated inputs. Count differences
-   in their return values and the memory they change.
+   in their return values and the memory they change. Ignore pointer return values.
    console_code_test.py generates functions.h and loads this library into the port.
    Start at the constructor start for setup and differences for one comparison.
    Each function runs in its own process. The constructor exits before the game starts. */
@@ -31,9 +31,14 @@
 struct part { unsigned address, offset, size, writable; };
 #include "functions.h"
 
-enum { AT_ONCE = 6, SECONDS = 5, SHOWN = 3, NUMBERS_SHOWN = 12, MOST_LOOKS = 60 };
+/* How many processes work at once, and the seconds that each has for a function: of the processor's time, and by the clock. */
+enum { AT_ONCE = 6, SECONDS = 5, SECONDS_BY_THE_CLOCK = 120 };
+/* With details asked for: the inputs with a difference that are told of, and the numbers that are told for each. */
+enum { INPUTS_SHOWN = 3, NUMBERS_SHOWN = 12 };
+/* how often a function's differences may be searched for a byte that is a bool */
+enum { MOST_BOOL_SEARCHES = 60 };
 /* what a line says instead of a count of differences (console_code_test.py, WHY_NOT) */
-enum { NO_WAY = -1, SEVERAL_WAYS = -2, NOT_LEARNT = -3, NO_TIME = -4 };
+enum { NO_WAY = -1, SEVERAL_WAYS = -2, NOT_LEARNED = -3, NO_TIME = -4 };
 
 static void tell_shape(struct function const *f)
 {
@@ -50,7 +55,7 @@ static void tell_shape(struct function const *f)
 	for (i = 0; i < shape.blocks * WORDS_PER_BLOCK; i++)
 		if (shape.kind[i] != NUMBER || shape.truths[i])
 		{
-			tell_block_position(i);
+			tell_block_position("# ", i);
 			printf(shape.kind[i] == POINTER ? "points to block %d\n" : shape.kind[i] == WHOLE ? "a small number\n" :
 				"has truths\n", shape.to[i] + 1);
 		}
@@ -69,23 +74,26 @@ static void tell_causes(struct function const *f, struct trial *input)
 			continue;
 		input->words[i] = shape.kind[i] == WHOLE ? !word : word ^ sign_and_two_fraction_bits;
 		if (compare_with_best_way(f, input) == SAME)
-			printf("#     by block %d, +0x%x: %08x (%.9g)\n",
-				i / WORDS_PER_BLOCK + 1, i % WORDS_PER_BLOCK * 4, word, *(float const *)&word);
+		{
+			tell_block_position("#     by ", i);
+			printf("%08x (%.9g)\n", word, *(float const *)&word);
+		}
 		input->words[i] = word;
 	}
 }
 
-/* Retry this input as we identify bool bytes. Return 1 for a remaining difference, 0 even if a call fails.
-   The function shares a budget of MOST_LOOKS searches across all its inputs. */
+/* Compare the two functions on the numbered input, which is made in *input. Return 1 if they differ,
+   or 0 if they agree or a call fails. After a difference, look for a byte that is a bool, limit it to 0 or 1
+   and compare again. The function shares a budget of MOST_BOOL_SEARCHES across all its inputs. */
 static int difference_of(struct function const *f, unsigned number, struct trial *input)
 {
-	static int looked;
+	static int searches;
 	int apart;
 	do
 	{
 		make_input(f, number, input);
 		apart = compare_with_best_way(f, input);
-	} while ((apart == NEAR || apart == OTHERWISE) && looked++ < MOST_LOOKS && learn_truth(f, input));
+	} while ((apart == NEAR || apart == OTHERWISE) && searches++ < MOST_BOOL_SEARCHES && learn_truth(f, input));
 	return apart == NEAR || apart == OTHERWISE;
 }
 
@@ -96,11 +104,11 @@ static int is_doubtful(void)
 	return best.next == best.score || (best.far && best.next * 100 >= best.score * DOUBTFUL_RUNNER_UP_PERCENT);
 }
 
-/* Counts fresh inputs on which the port and console functions differ after learning the layout and calling convention.
-   Leaves in *tried how many there were time for.
-   Returns a negative reason code if learning fails, no calling convention scores above zero, the search for one leaves
-   no time for a fresh input, or the functions differ and the convention is doubtful. Prints details when told is set
-   and a convention scores above zero. */
+/* Count fresh inputs on which the port and console functions differ after learning the layout and calling convention.
+   If learning fails or no calling convention scores above zero, return a negative reason code and leave *tried unchanged.
+   Otherwise, set *tried to the number of fresh inputs tried. Print details when told is set.
+   Return a negative reason code if there is no time for a fresh input or if the functions differ and the convention
+   is doubtful. */
 static int differences(struct function const *f, unsigned many, int told, unsigned *tried)
 {
 	static struct trial input;
@@ -108,7 +116,7 @@ static int differences(struct function const *f, unsigned many, int told, unsign
 	int differ = 0;
 	find_port_way(f);
 	if (!learn(f))
-		return NOT_LEARNT;
+		return NOT_LEARNED;
 
 	/* If no calling convention scores above zero, try again with possible bool bytes limited to 0 and 1. */
 	for (only_truths = 0; best.score <= 0 && only_truths < 2; only_truths++)
@@ -117,7 +125,7 @@ static int differences(struct function const *f, unsigned many, int told, unsign
 	if (best.score <= 0)
 		return NO_WAY;
 	for (i = 0; i < many && clock() < (SECONDS - 1) * CLOCKS_PER_SEC; i++)
-		if (difference_of(f, TRIES + i, &input) && ++differ <= SHOWN && told)
+		if (difference_of(f, TRIES + i, &input) && ++differ <= INPUTS_SHOWN && told)
 		{
 			show = NUMBERS_SHOWN;
 			compare_with_best_way(f, &input);
@@ -151,6 +159,8 @@ static void __attribute__((noreturn)) test_one(struct function const *f, unsigne
 	broken = COMPARISON_BROKEN;
 	if (setrlimit(RLIMIT_CPU, &limit) || setitimer(ITIMER_VIRTUAL, &clock, NULL))
 		give_up("the time limits of a comparison");
+	/* A function that wrote over a lock may then wait for it for ever, which takes no time of the processor. */
+	alarm(SECONDS_BY_THE_CLOCK);
 	unsigned tried = 0;
 	const int differ = differences(f, many, told, &tried);
 	printf("%s\t%d\t%d\t%u\n", f->name, best.variety, differ, tried);
@@ -159,7 +169,7 @@ static void __attribute__((noreturn)) test_one(struct function const *f, unsigne
 	_exit(0);
 }
 
-/* Reap one child. A signal, WRITTEN_OVER or a function that ends the program leaves the function untested.
+/* Reap one child. One that a signal ends, or that call.h ends with WRITTEN_OVER, leaves its function untested.
    Return 0 if the comparison itself broke so the parent stops launching tests. */
 static int wait_for_one(void)
 {

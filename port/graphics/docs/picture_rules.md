@@ -5,9 +5,10 @@ The tests compare their results pixel for pixel. See [The lighter way](shaders.m
 for the shaders that leave more of this work to the card.
 
 **The vertex programs.** The device has room for 136 instructions and 192 constant
-registers. Temporary register 12 is also the position output. When both a scalar and
-a vector result go to temporary registers, the scalar goes to register 1.
-Multiplication by zero gives zero even if the other operand is infinite.
+registers. Temporary register 12 is also the position output. One instruction can have a
+vector operation and a scalar one. When it has both, a scalar result for a temporary
+register goes to register 1.
+Multiplication by zero gives zero even if the other operand is infinite or NaN.
 A fog factor of positive infinity becomes 1. Negative infinity and NaN become 0.
 
 When a program needs only the exponent parts of a power of two or a logarithm,
@@ -15,43 +16,70 @@ When a program needs only the exponent parts of a power of two or a logarithm,
 It falls back to the C library where that would give a different result.
 
 **Coverage.** Both paths round each corner to the nearest 1/256 of a pixel.
-A triangle covers a pixel if its centre lies inside. A centre exactly on an edge
+A triangle covers a pixel if its center lies inside. A center exactly on an edge
 counts only if that edge is the triangle's top or left edge. Two triangles sharing
 an edge therefore draw each pixel along it once.
 
 **Cuts.** Each is made once, before either path draws, with the new corner always worked
 from the same end of an edge, so that triangles that share an edge still meet along it:
 
-- *the near plane*, for draws with the depth on w; a pixel is then tested a 1024th
-  before the plane, since a pixel on the cut can come out a last step short of it;
-- *the depth range*, for draws with the depth on z when the game asks for it (its light
-  passes): without it casters behind the light are drawn through infinity and fill the
-  shadow map;
+- *the near plane*, for draws that use w as depth. The triangle is cut at the
+  near plane. The pixel test uses 1023/1024 of that plane's distance from the
+  eye, since rounding can put a pixel on the cut just short of the plane;
+- *the depth range*, for draws with the depth on z. Without this cut, casters behind a light
+  are drawn through infinity and fill the shadow map. It is not made where the game asks to
+  hold a depth at the range's end, as it does for the shadow of an object;
 - *the eye's plane* (`PORT_EYE_NEAR`), for draws with no depth test; a triangle with a
   corner that is no finite number is left out;
 - *the guard lines*, 2,047 pixels out: a card cuts there in its own way, and the
   software path's steps cannot hold corners much further out.
 
-**Weighing.** When the three corners have different values of w, the device uses
-1/w to correct colours, texture coordinates and fog for perspective. With equal w
+**Weighing.** When the three corners have different values of w, all above 0, the device
+uses 1/w to correct colors, texture coordinates and fog for perspective. Otherwise
 it interpolates them evenly across the screen. For ordinary flat texture reads,
 the first case needs a level of detail at each pixel and the second needs only
-one per triangle and stage. Cube maps and dot-product reads use a level at each pixel.
+one per triangle and stage. Cube maps, dot-product reads and several reads along a
+slant use a level at each pixel.
 
 **Depth.** The word holds 24 bits of depth above 8 of stencil. The game's 3D draws test
 w itself (it scales its projection so that w is in depth steps); its light passes test
-z. Both paths work out one depth plane per triangle in the same order, including
-the depth bias. For a z test the device adds the depth offset to the plane.
-For a w test it adds the offset to each pixel's w, as for a mark on a wall.
+z. Both paths work out one depth plane per triangle in the same order.
+For a z test the device adds the polygon offset to the plane. For a w test
+it adds the offset to each pixel's w, as for a mark on a wall.
+
+**Depth bias.** The game sets `D3DRS_ZBIAS` to 1 for small plants and marks
+on the ground and to 8 in `immediate_draw_begin_world`. Each unit brings
+the triangle nearer by one depth step plus a quarter of its slope. The slope
+is the larger of the absolute changes in depth over one pixel across or down.
+This keeps a mark visible on its surface even when the two use different
+triangles. A full pixel's slope can bring the mark through a post in front of it.
+
+[`port_target_bias`](../graphics_target_draw.c) moves the corners before either
+path draws. It keeps z at or above zero. For w the plane gives the slope of
+1/w, so the device multiplies that slope by w² at each corner. It leaves
+a corner in place if the move would take it past the near plane or to the eye.
+
+This is one place where the port leaves the console's picture on purpose. On
+the console the bias and the polygon offset are one thing in the graphics chip,
+and the last write counts. In the shadow map the game sets the offset and then,
+with a new material, a bias of 0, which ends it. About 3 in 100 draws into that
+map lose their offset this way, and such a surface has fine stripes of its own
+shadow. The port keeps the two apart, so the stripes are missing.
+
+**Layers.** Some cards miss pixels when a later layer tests for the same
+depth as the first. The automatic correction in
+[`port_pixel_begin_layer`](../graphics_pixel.c) skips draws with a nonzero
+`D3DRS_ZBIAS` so they do not move twice.
 
 **Textures.** The formats of the game's own table, swizzled and in rows, palettes and
 compressed blocks, cube maps, volumes, the depth buffer and the shadow maps read as
-textures, and pairs of signed bytes for the water. The colour sign holds for every
-format but a depth: each part it names is its byte as a signed number, twice the value
-over 255, also a part the format does not hold (which is 255, so -1 over 127.5;
-`port_sampler_signs`), as public tests on the console's hardware read it. The game sets
-it for the water's ripples, a pair, and for the compressed texture in their place while
-a level is new and its picture still black. A texture of the wrong kind for a stage's mode is
+textures, and pairs of signed bytes for the water. The color sign selects which
+channels to read as signed bytes (`port_sampler_setup_format`). For each selected channel
+the device divides the signed byte by 127.5, as public tests on the console's
+hardware show. A missing channel has byte value 255, so it gives -1/127.5.
+Depth textures ignore the color sign. The game sets it for the two channels
+of the water's ripples and for the compressed texture that takes their place
+while a level loads and the picture is still black. A texture of the wrong kind for a stage's mode is
 still read: a cube map where a flat texture is asked for gives its first face, a flat
 one on a cube stage is every face, a volume gives its first slice.
 
@@ -61,7 +89,8 @@ greater shrink, blurs it. For flat textures with its smoothest filter the game a
 up to four reads per pixel. Measure how far the texture coordinates move across one
 pixel horizontally and vertically. If neither distance exceeds one texel, one read
 suffices. Otherwise divide the longer distance by the shorter and round up, stopping
-at the allowed number of reads. Space them evenly along the longer direction and
+at the allowed number of reads. If the shorter distance is zero, use the
+allowed number. Space the reads evenly along the longer direction and
 average the results. The level of detail uses the shorter distance or the longer
 divided by the allowed number of reads, whichever is greater (`port_spread_of`).
 
@@ -69,8 +98,34 @@ divided by the allowed number of reads, whichever is greater (`port_spread_of`).
 final one. Constants come from the program's own record or from render states set after
 it, and the later wins; the game uses both ways.
 
-**Points and lines** become two triangles each, never culled. **The two sides of a
-triangle** may have colours of their own, as the game's plants do.
+**Points and lines** normally become two triangles each and skip face culling.
+For rain the game gives the line width in pixels. The device rounds it to
+the nearest eighth, rounding ties up, and stops at 511 eighths (63.875 pixels).
+A width of zero draws nothing. A positive width below 1/16 pixel rounds to zero too.
+
+The two sides of a triangle may have colors of their own, as the game's plants do.
+
+## A wireframe of the level
+
+The port assumes solid fill. [passed_test.cpp](../passed_test.cpp) checks that it ignores a
+request for wireframe. For a scratch build, send lines from
+[render_queue.cpp](../../../src/rendering/render_queue.cpp) instead.
+
+1. In `visible_part_draw_record`, pass `entry->tag == NONE` to `geometry_part_draw_triangles`
+   as an extra flag. [`visible_entry_geometry`](../../../include/rendering/visible_geometry_frustums.h)
+   uses this test to distinguish level clusters and instances from object models.
+2. For level parts only, convert each run just before the indexed draw call.
+   Keep the visibility mask and start each strip afresh where the game does.
+   Take three indices at a time for a list. For a strip, slide forward one index at a time.
+   Skip triples with repeated indices.
+3. For each triangle `a b c`, send `a b b c c a` as six indices of a list of lines.
+   [`port_line_triangles`](../graphics_triangles.c) expands the edges for both paths.
+   This shows the mesh, including shared edges and diagonals. Without filled faces,
+   edges behind a wall can show through.
+
+In a copy of [`draw_two_streams`](../draw_test.cpp), apply the same conversion to the two triangles
+of the rectangle. Look for four sides and one diagonal. The rest of the rectangle keeps the clear color,
+so the test's usual check for a filled rectangle will fail.
 
 ## The stipple pattern: which bit goes with which pixel
 
@@ -78,15 +133,20 @@ The game fades an object in or out through a pattern of 32 words, not with a
 blend. For a pixel at a column and a row of the target, counted from the
 target's first pixel in memory whatever the viewport is:
 
-    drawn = (pattern[row & 31] << (column & 31)) & 0x80000000
+    drawn = pattern[31 - (row & 31)] >> ((column & 31) ^ 7) & 1
 
 A hole is left out before the alpha, stencil and depth tests, so it changes no
 stencil and counts in no visibility test. The pattern is the one set when the
 draw is made.
 
-The game's code says that words are rows and a 1 is drawn (`stipple_patterns_build`,
-`opacity_mask_for_value`), not which end is column 0: open drivers for related chips
-put the leftmost column at the highest bit.
+So the first word is the lowest row, the lowest byte of a word its leftmost
+eight pixels, and the highest bit of a byte the leftmost of these. The game's code
+says only that words are rows and a 1 is drawn (`stipple_patterns_build`,
+`stipple_pattern_for_opacity`). The rest comes from
+[pictures of a console](https://github.com/abaire/nxdk_pgraph_tests_golden_results/tree/main/results/Stipple_tests)
+that draws [five patterns](https://github.com/abaire/nxdk_pgraph_tests/blob/main/src/tests/stipple_tests.cpp):
+all 24,000 pixels of their triangles, strips, fans and polygons follow this rule. Points and lines
+are drawn whole there. The port puts the pattern on them too.
 
 ## The visibility tests
 
@@ -102,44 +162,49 @@ draws it. A read normally waits only for that test's work to finish.
 Both paths follow the same choice.
 
 - A quad is two triangles over its first corner's diagonal.
-- A line is a rectangle, its ends square to it, as wide as the width times
-  (long + short / 2) / length, for its extents along its longer and shorter axis:
-  the rule public pictures of the console's lines follow (`port_line_triangles`)
-  but for one or two pixels in a thousand. A width finer than an eighth
-  of a pixel is kept as it is. A point is a square, 63.875 pixels at most, with
-  the pixels whose centres lie on its edges when it is larger than a pixel (one
-  of a pixel: on the top and left ones), as the console's are.
-- A colour byte exactly half-way between two goes to the lower.
+- `port_line_triangles` rounds each end's coordinates down to a sixteenth of
+  a pixel. If the ends coincide, it draws nothing. Otherwise it draws a
+  rectangle with ends square to the line. Let `long` and `short` be the larger
+  and smaller of the horizontal and vertical distances between the ends.
+  The rectangle's width is the rounded width times `(long + short / 2) / length`,
+  where `length` is the distance along the line. The device uses a width of one pixel
+  for an unset state, a negative width or NaN.
+  A pixel center on the right edge counts and one on the left does not. The top edge counts as usual. This matches public pictures
+  of the console's lines but for one or two pixels in a thousand.
+- A point with a nonpositive size or NaN disappears. Otherwise it is a square at most
+  63.875 pixels wide. For a square wider than one
+  pixel, a pixel center on any edge counts. Otherwise only the top and left
+  edges count (`port_point_triangles`), as on the console.
+- A color halfway between two byte values rounds down.
 - The depth offset is the offset plus the slope times the depth's largest
   change across a pixel, in steps of the depth word; on w the offset alone.
-- The pass that draws a light's depth map sets the multisample mode to 2
-  (`shadow_map_states_begin`). That mode counts for the back buffer only, and the map is
-  already the target, so the map gets one sample a texel, on the console too.
+- `shadow_map_states_begin` sets the multisample mode to 2 (four samples per
+  pixel) when `g_render_shadow_multisample_enabled` is on, as it is by default.
+  Otherwise it sets 0. The setting affects only the back buffer. The light's
+  depth map is already the target, so it gets one sample per texel either way.
 - The flicker filter and the soft display filter the game sets are taken for the
   television signal's, not the picture's: they are kept and not drawn.
 - Frame buffers of an old size live until the device goes or a buffer of that
   size is made again, as the game keeps views of them.
-- Nothing is ever busy for the game, fences are a growing number, and a
-  callback runs at once.
+- `D3DResource_IsBusy` waits for the resource's memory and returns false.
+  Each fence gets the next number. A callback between draws runs on the
+  calling thread after the [wait for earlier draws](device.md#a-frames-way-to-the-screen).
 - Visibility test indices run from 0 to 2,047. The device refuses 2,048 and above.
 - A shadow map's compare gives 1, lit, where nothing stands before the place.
 - The vector a dot-product mode reads from an earlier stage's texel is taken as
-  the same at the pixel's neighbours when the texture's size is chosen
+  the same at the pixel's neighbors when the texture's size is chosen
   (`graphics_lod.h`).
-- Texture mode 6 pushes the coordinates by the pair of bytes of the stage before
-  it through the stage's two by two matrix, a signed byte over 128 as public tests
-  on the console's hardware read it. That the water uses it is taken from the shape
-  of the matrix, not proved. Here the byte is signed only under the colour sign,
-  which the game sets on every such pair; on the console always.
-- The depth bias: the game sets it for what it lays on a surface already
-  drawn (a mark on a wall): 1, and 8 in one place. A step of it moves a
-  triangle towards the eye by one step of the depth word and by the change of
-  its depth across one pixel. The two surfaces are cut into other triangles,
-  and their planes differ by about that much: with less, parts of the mark are
-  hidden by the wall it lies on.
-- The depth clip control's lowest bit cuts at the depth range. Its value 0x10 holds a depth
-  outside the range at the range's end; 0 and 1 leave such a pixel out. The sky needs the first: its
-  model lies far past the far plane.
+- In texture mode 6 the program names an earlier stage that supplies two bytes.
+  The device multiplies the pair by the current stage's two by two matrix and
+  adds the result to the texture coordinates. Public tests on the console's
+  hardware give each byte as a signed number divided by 128, always signed.
+  The port treats a byte as signed only when the color sign selects it, and
+  the game sets that sign for every such pair. The matrix suggests that the
+  water uses this mode, but the game's code does not prove it.
+- The depth clip control's value 0x10 holds a depth outside the range at the range's end. With
+  the depth on w it does so past the far plane alone, since the triangles are cut at the near
+  plane. 0, 1 and 0x11 leave such a pixel out. The sky needs 0x10: its model lies far past the
+  far plane.
 - If a texture coordinate is infinite or NaN at any corner, `port_fix_stage_coordinates`
   replaces that component at all three corners. It uses a position far before
   the first texel, or 1 if the bad component is the divisor. The texture's

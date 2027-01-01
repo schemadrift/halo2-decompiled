@@ -20,8 +20,8 @@ value, empty and absent. The Linux build needs clang and a 32-bit host C library
 
 With --windows the same three programs are built as Windows programs, each
 once for each Windows C library the port links with, and run under Wine: the
-routines are then the ones a Windows object holds. Needs what the probe's
-Windows link needs (lld-link and the LLVM tools, a Wine installation for the
+routines are then the ones a Windows object holds. Needs what port/probe.py
+needs for its Windows link (lld-link and the LLVM tools, a Wine installation for the
 libraries' export lists and an up-to-date prefix); where a part is missing the
 exit status is 2. The exit status is 0 when every check passes."""
 
@@ -39,7 +39,7 @@ TABLE_ON, TABLE_OFF = 7, 3
 ASKS = """extern int port_reciprocal_by_table;
 int main(void) { return port_reciprocal_by_table ? %d : %d; }
 """ % (TABLE_ON, TABLE_OFF)
-# the three programs: the optimiser's level and the source (None: ASKS); the first alone needs no runtime
+# the three programs: the optimizer's level and the source (None: ASKS); the first alone needs no runtime
 PROGRAMS = {"table": ("-O2", "reciprocal_test.c"), "asks": ("-O1", None), "blocks": ("-O1", "reciprocal_block_test.c")}
 
 
@@ -48,7 +48,8 @@ def run(command):
 
 
 def made(what, command):
-    """whether a part of the programs was built; what went wrong is printed"""
+    """Run a build command and return True if it succeeds. If it fails, print its output and a message.
+    what names the part in that message."""
     done = run(command)
     if done.returncode:
         print(done.stdout + done.stderr)
@@ -57,15 +58,15 @@ def made(what, command):
 
 
 def built(folder, compiler, headers, runtime):
-    """{part: its object} of the programs and of the runtime, or None. runtime: a function that returns the command
-    to make the object it is given."""
+    """Compile the runtime and the three programs. Return {part: its object}, or None if one does not compile.
+    runtime is a function that takes the path of the runtime's object and returns the command to make it."""
     (folder / "asks.c").write_text(ASKS)
     objects = {part: folder / (part + ".obj") for part in ["runtime", *PROGRAMS]}
     if not made("the runtime", runtime(objects["runtime"])):
         return None
-    for part, (optimise, source) in PROGRAMS.items():
+    for part, (optimize, source) in PROGRAMS.items():
         source = COMPAT / source if source else folder / "asks.c"
-        if not made("the program %s" % part, compiler + [optimise, "-I", COMPAT, "-c", source, "-o", objects[part]] + headers):
+        if not made("the program %s" % part, compiler + [optimize, "-I", COMPAT, "-c", source, "-o", objects[part]] + headers):
             return None
     return objects
 
@@ -82,7 +83,8 @@ def without_setting():
 
 
 def setting_read(command):
-    """runs the program that asks the runtime, with the setting and without: whether every answer is right"""
+    """Run the program that asks the runtime, with several values of the setting and without it.
+    Return True if every answer is right."""
     clean = without_setting()
     wrong = 0
     for value, expected in ((None, TABLE_OFF), ("table", TABLE_ON), ("1", TABLE_OFF), ("", TABLE_OFF)):
@@ -107,7 +109,8 @@ def checks(command_prefix, programs, table_arguments):
 
 
 def linux(folder, table_arguments):
-    """the three programs as Linux programs: the exit status"""
+    """Build and run the three Linux programs.
+    Return 0 if all checks pass or 1 if a build or check fails."""
     compiler = ["clang", "--target=i686-linux-gnu", "-msse2", "-mfpmath=sse", "-mstackrealign"]
     objects = built(folder, compiler, [], lambda made_object: compiler + [
         "-std=c99", "-O1", "-c", COMPAT / "msvc_runtime.c", "-o", made_object])
@@ -122,9 +125,13 @@ def linux(folder, table_arguments):
 
 
 def windows(folder, table_arguments):
-    """the three programs as Windows programs, with each C library: the exit status"""
+    """Build the three Windows programs with each C library and run them under Wine.
+    Return 0 if all checks pass. Return 2 if the required link tools, Wine or the DLL folder are unavailable,
+    or if a Windows C library is missing from the import libraries built.
+    Return 1 for other build or check failures."""
     sys.path.insert(0, str(ROOT / "port"))
     import probe
+    from game_tests import BuildError, WindowsLink
 
     tools, dll_dir = probe.windows_tools(), probe.windows_dll_dir(None)
     wine, why_not = probe.wine_ready()
@@ -139,22 +146,21 @@ def windows(folder, table_arguments):
                     lambda made_object: probe.windows_runtime_command(probe.settings(compat=str(COMPAT)), made_object))
     if not objects:
         return 1
-    start, bad = probe.windows_start_objects(folder, run)
-    if not start:
-        print("FAIL: the start-up's %s was not built" % bad)
+    try:
+        link = WindowsLink(probe, tools, dll_dir, folder, run)
+    except BuildError as error:
+        print("FAIL: %s" % error)
         return 1
-    libraries = probe.windows_import_libraries(tools, dll_dir, folder, run)
-    system = probe.windows_decorated_libraries(tools, dll_dir, folder, run, list(start.values()))[0]
     good = True
+    # This test requires both C libraries. msvc_runtime_test.py tests each available one.
     for library in probe.WINDOWS_C_LIBRARIES:
-        if library not in libraries:
+        if library not in link.libraries:
             print("not run: no %s.dll in %s" % (library, dll_dir))
             return 2
         programs = {part: folder / ("%s-%s.exe" % (part, library)) for part in PROGRAMS}
         for part, program in programs.items():
-            if not made("the program %s with %s" % (part, library), [tools["lld"]] + probe.WINDOWS_LINK_FLAGS +
-                        ["/ENTRY:" + probe.WINDOWS_ENTRY, "/OUT:%s" % program] + parts_of(part, objects) +
-                        [start["start"], start[library], libraries[library][0]] + system):
+            command = link.command(library, program, parts_of(part, objects))
+            if not made("the program %s with %s" % (part, library), command):
                 return 1
         print("with %s.dll:" % library)
         good = checks([wine], programs, table_arguments) and good

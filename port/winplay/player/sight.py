@@ -7,7 +7,7 @@ when a script waits for a squad to die."""
 
 import math
 
-from winplay.geometry import bearing, flat, off
+from winplay.geometry import angle_change, bearing, flat
 from winplay.player.common import LEVEL_FIGHT_LEAST, PLAN_WAIT
 from winplay.player.riding import OBJECT_BIPED
 
@@ -16,23 +16,26 @@ FIGHT_HIGH = 1.6                # maximum height difference for an enemy to coun
 # FIGHT_SEEN and at most FIGHT_STEEP times the horizontal distance.
 FIGHT_SEEN, FIGHT_STEEP = 5.0, 1.5
 FIGHT_WIDE = 0.3                # half the width of a unit
-FIGHT_LINE = 8.0                # degrees either side of the line of fire a unit at peace is kept out of
+SIGHT_MIN_DISTANCE = 0.2        # minimum range for the line of fire and angular width calculations
+FIGHT_LINE = 8.0                # a unit at peace within at least this many degrees of the line of fire counts as in it
 RIDER_NEAR = 5.0                # a rider further off is let be: what is fired at it goes into the vehicle
-SIGHT_EVERY = 0.4               # seconds between two questions,
-SIGHT_FAR, SIGHT_MOST = 12.0, 8     # about so many of the enemies this near,
-SIGHT_HEAD = 0.25               # each by its middle, and by a point this much over it
-SIGHT_NEAR, SIGHT_LEVEL = 1.5, 0.6  # one this near, and no more than this higher or lower, counts as seen anyway,
-SIGHT_KEPT = 1.0                # and so does one seen in the last so many seconds;
-SIGHT_OLD = 5.0                 # an older answer than this says nothing
+SIGHT_EVERY = 0.4               # seconds between two questions to the planner
+SIGHT_FAR, SIGHT_MOST = 12.0, 8     # a question names enemies this near, and so many at most
+SIGHT_HEAD = 0.25               # it asks for each enemy's middle and for a point this much over it
+SIGHT_NEAR, SIGHT_LEVEL = 1.5, 0.6  # an enemy this near and no more than this higher or lower counts as seen
+SIGHT_KEPT = 1.0                # an enemy seen in the last so many seconds still counts as seen
+SIGHT_OLD = 5.0                 # seconds after which an answer no longer says that an enemy is hidden
+SIGHT_QUESTIONS, SIGHT_SEEN, SIGHT_HIDDEN = range(3)   # order of the counts in the report
 
 
 class Sight:
     """The enemies, and what the planner says of each one's being in sight."""
 
     def fresh(self):
-        self.sight = {}                             # by an enemy's index: whether it is seen, and when it last was
+        self.sight = {}                             # by an enemy's index: "sees", whether the last answer had it in
+                                                    # sight; "at", when that was asked; "seen", when it last was
         self.sight_ask, self.sight_at = None, 0.0   # the question that is out; when the last was asked
-        self.sights = [0, 0, 0]                     # questions asked, enemies seen, and not
+        self.sight_counts = [0, 0, 0]               # questions asked, enemies seen, enemies hidden
 
     def enemy(self, o):
         """Whether the fight may take on the unit O by all but its height."""
@@ -56,8 +59,8 @@ class Sight:
 
     def in_sight(self, o):
         """Whether the enemy O counts as seen. One close by at nearly the same height always does.
-        On board with a working planner, others must have been seen recently. Elsewhere a recent sighting or no
-        current report of hiding is enough."""
+        On board a moving object (deck.py) with a working planner, others must have been seen recently. Elsewhere a
+        recent sighting or no current report of hiding is enough."""
         got = self.sight.get(o["index"])
         if o["distance"] <= SIGHT_NEAR and abs(o["height"]) <= SIGHT_LEVEL:
             return True
@@ -72,17 +75,17 @@ class Sight:
             return
         if self.sight_ask is not None and not self.take_sight(p, second):
             return
-        if self.sights[0] and second - self.sight_at < SIGHT_EVERY:
+        if self.sight_counts[SIGHT_QUESTIONS] and second - self.sight_at < SIGHT_EVERY:
             return
         near = [o for o in self.others if self.enemy(o) and abs(o["height"]) <= FIGHT_SEEN and
                 o["distance"] <= SIGHT_FAR][:SIGHT_MOST]
         if not near:
             return
         at = [q for o in near for q in (list(o["at"]), o["at"][:2] + [o["at"][2] + SIGHT_HEAD])]
-        number = p.ask(dict({"eye": list(r["point"]), "at": at}, **self.carrier_asked(r)))
+        number = p.ask(dict({"eye": list(r["point"]), "at": at}, **self.deck_surfaces_asked(r)))
         if number is not None:
             self.sight_ask = {"number": number, "who": [o["index"] for o in near], "at": second}
-            self.sights[0] += 1
+            self.sight_counts[SIGHT_QUESTIONS] += 1
             self.sight_at = second
 
     def take_sight(self, planner, second):
@@ -100,15 +103,15 @@ class Sight:
             for k, index in enumerate(ask["who"]):
                 seen, before = sees[2 * k] or sees[2 * k + 1], self.sight.get(index, {})
                 self.sight[index] = {"sees": seen, "at": ask["at"], "seen": ask["at"] if seen else before.get("seen", -1e9)}
-                self.sights[1 if seen else 2] += 1
+                self.sight_counts[SIGHT_SEEN if seen else SIGHT_HIDDEN] += 1
         return True
 
     def ally_between(self, p, o):
         """Whether a unit at peace stands in the line of fire from the point P, nearer than the enemy O."""
-        away, line = max(flat(p, o["at"]), 0.2), bearing(p, o["at"])
+        away, line = max(flat(p, o["at"]), SIGHT_MIN_DISTANCE), bearing(p, o["at"])
         for a in self.others:
-            d = max(flat(p, a["at"]), 0.2)
+            d = max(flat(p, a["at"]), SIGHT_MIN_DISTANCE)
             wide = max(FIGHT_LINE, math.degrees(math.atan2(FIGHT_WIDE, d)))
-            if a["peace"] and d < away and abs(off(line, bearing(p, a["at"]))) <= wide:
+            if a["peace"] and d < away and abs(angle_change(line, bearing(p, a["at"]))) <= wide:
                 return True
         return False

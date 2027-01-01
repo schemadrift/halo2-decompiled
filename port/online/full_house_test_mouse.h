@@ -2,9 +2,10 @@
    (port/window/docs/mouse_aim.md, "Aiming with the mouse itself").
    full_house_test.cpp includes this file and nothing else does.
 
-   The mouse test gives a copy the settings of a PC whose first
-   player has the mouse: a window of the library's off-screen driver, which
-   nobody sees. The test shows that window an empty picture each frame and
+   full_house_test.py --mouse gives a copy the settings of a PC whose first
+   player has the mouse, and a window that nobody sees: the library's
+   off-screen driver has it, or Wine without a display for a Windows copy.
+   The test shows that window an empty picture each frame and
    moves its mouse; the port turns the view by that motion, and the game gives
    that player no help with the aim. Whether the other copies give none either
    is what the meetings of full_house_test_hits.h show. */
@@ -17,7 +18,8 @@
 extern "C" void PORT_WINDOW_CALL port_window_on_focus(int gained);
 extern "C" void PORT_WINDOW_CALL port_window_on_motion(int right, int down);
 
-static const real MOUSE_STEP = 0.05f * 3.14159265f / 180.0f;	/* what one step of the mouse turns the view by, at the speed it has unless set */
+/* Radians per step at default sensitivity, before zoom and stun */
+static const real MOUSE_STEP = 0.05f * 3.14159265f / 180.0f;
 
 /* Presents a black picture each frame in the map when a window is requested.
    The first picture opens the window. The test gives it focus and checks
@@ -29,7 +31,7 @@ static void mouse_frame(void)
 	static bool open;
 	if (!port_window_wanted())
 		return;
-	bool shown = port_window_present(black, WIDTH, HEIGHT, WIDTH * sizeof(black[0]), PORT_WINDOW_FORMAT_LINEAR_A) != 0;
+	bool shown = port_window_present(black, WIDTH, HEIGHT, WIDTH * sizeof(black[0]), PORT_WINDOW_FORMAT_LINEAR_ARGB8888) != 0;
 	if (open)
 		return;
 	open = true;

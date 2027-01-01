@@ -31,7 +31,7 @@ def harness_command():
         "--graphics software", "--data /data", "--env A=1", "HALO2_PORT_FRAME_FILE=/r/frame.bmp")), said)
     check("port/play's command: its own words as they are given", said.endswith("--drive --difficulty=easy"), said)
     quiet = command("--graphics", "quiet", "--game-opt", "0")
-    check("port/play's command: the game's files optimised as a player's build, or not; the quiet card a Vulkan run",
+    check("port/play's command: the game's files optimized as a player's build, or not; the quiet card a Vulkan run",
           "--link-arg=--game-opt=2" in said and "--game-opt" not in quiet and "--graphics vulkan" in quiet, quiet)
 
 
@@ -131,7 +131,8 @@ def by_time():
 
 
 def threads_busy():
-    """Each thread's busy share from the sampler's thread rows, over a part of the run, and by group."""
+    """Each thread's busy share from the sampler's thread rows, over a part of the run, and by group.
+    A row is (milliseconds of the run, processor ticks so far, milliseconds waited for a processor so far or None)."""
     def made(*records):
         return {thread: {"name": name, "rows": readings} for thread, name, *readings in records}
 
@@ -176,14 +177,14 @@ def drawing_checks():
     found in the drawing's files."""
     folder = made_run("checks", log=(
         "graphics: raster wide check: 65536 bands drawn both ways, 0 different, 1000 pixels written\n"
-        "graphics: raster wide check: band 3 of 64, 2 triangles, differs in colour\n"
+        "graphics: raster wide check: band 3 of 64, 2 triangles, differs in color\n"
         "graphics: raster wide check: at the end, 70000 bands drawn both ways, 1 different, 5000000000 pixels written\n"
         "raster pipe check: draw 7, stage 1: the bytes it reads changed while it was drawn\n"
         "other output\n"))
     found = drawing_log.read_checks(folder)
     check("the checks: the last counts, and the differences described", found == {
         "raster wide check": ["70000 bands drawn both ways, 1 different, 5000000000 pixels written", 1,
-                              "band 3 of 64, 2 triangles, differs in colour"],
+                              "band 3 of 64, 2 triangles, differs in color"],
         "raster pipe check": ["none yet", 1, "draw 7, stage 1: the bytes it reads changed while it was drawn"]}, found)
     lines = "\n".join(drawing_log.check_lines(found))
     check("the checks: a row for each", "\n| raster wide check | 70000 bands" in lines and "| 1, the first: draw 7" in lines, lines)
@@ -247,7 +248,8 @@ def queue_notes():
 
 
 def census():
-    """The draws' census: two shapes and a line cut short."""
+    """The census, which counts the draws by their shape: two shapes and a line cut short.
+    drawing_log.CENSUS_FIELDS names the columns."""
     folder = made_run("census")
     folders.write(os.path.join(folder, drawing_log.CENSUS_FILE), (
         "# draws' census: header\n"

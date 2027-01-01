@@ -4,7 +4,7 @@
    A separate pass can cost a phone another load and store of the whole target (state.h).
    Record the clear in the open pass when it fits. Otherwise save it for the start of the
    next pass on the image (port_vk_pass_on). A change of layout applies any pending clear
-   first (port_vk_layout). Clears of selected colour channels use a draw (channel_clear.h). */
+   first (port_vk_layout). Clears of selected color channels use a draw (channel_clear.h). */
 
 /* Converts the game's ARGB word to RGBA for clears and draw constants.
    Each byte divided by 255 comes back as that byte when the card writes the image. */
@@ -77,8 +77,8 @@ static int port_vk_clear_stencils(struct port_vulkan_image *image, DWORD x, DWOR
 static void port_vk_clear_rectangle(struct port_vulkan_image *image, VkClearAttachment const *clear, DWORD x, DWORD y,
 	DWORD width, DWORD height)
 {
-	/* the open pass has the size of its colour image, or of its depth buffer where it has no colour */
-	struct port_vulkan_image const *const size = port_vk_open_colour ? port_vk_open_colour : port_vk_open_depth;
+	/* the open pass has the size of its color image, or of its depth buffer where it has no color */
+	struct port_vulkan_image const *const size = port_vk_open_color ? port_vk_open_color : port_vk_open_depth;
 	VkClearRect cleared;
 	int open;
 	memset(&cleared, 0, sizeof(cleared));
@@ -91,7 +91,7 @@ static void port_vk_clear_rectangle(struct port_vulkan_image *image, VkClearAtta
 		VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 	if (!image->shadow)
 		image->image_newer = 1;
-	open = image == port_vk_open_colour || image == port_vk_open_depth;
+	open = image == port_vk_open_color || image == port_vk_open_depth;
 	/* (a depth buffer may be larger than the pass it is open in) */
 	if (open && !port_vk_rect_within(&cleared.rect, size->width, size->height))
 	{
@@ -108,6 +108,7 @@ static void port_vk_clear_rectangle(struct port_vulkan_image *image, VkClearAtta
 	{
 		port_vk_held_give();
 		vkCmdClearAttachments(port_vk_commands, 1, clear, 1, &cleared);
+		port_vk_open_cleared |= clear->aspectMask;
 		return;
 	}
 	image->clear = *clear;
@@ -115,7 +116,8 @@ static void port_vk_clear_rectangle(struct port_vulkan_image *image, VkClearAtta
 	image->clear_waits = 1;
 }
 
-/* Both calls return 0 if the caller must clear in software, 1 if the backend
+/* Clears a rectangle of a color target to color, in all four channels.
+   Returns 0 if the caller must clear in software, 1 if the backend
    handles the clear, or 2 if the caller must also clear memory for the check. */
 
 int port_vulkan_clear(struct port_target const *target, DWORD x, DWORD y, DWORD width, DWORD height, D3DCOLOR color)
@@ -142,9 +144,9 @@ int port_vulkan_clear(struct port_target const *target, DWORD x, DWORD y, DWORD 
 	return done;
 }
 
-/* The game's aspect bits differ from Vulkan's image aspect bits. */
-enum { PORT_VK_CLEAR_DEPTH = 1, PORT_VK_CLEAR_STENCIL = 2 };
-
+/* Clears the depth, the stencil or both in a rectangle of a depth target. aspects has the
+   PORT_VK_CLEAR_ bits of the parts to clear. The other part is kept. word holds the depth in
+   its upper 24 bits and the stencil in its low byte. Returns 0, 1 or 2 as port_vulkan_clear does. */
 int port_vulkan_clear_depth(struct port_target const *target, DWORD x, DWORD y, DWORD width, DWORD height,
 	DWORD aspects, DWORD word)
 {

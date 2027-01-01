@@ -1,7 +1,7 @@
 /* Tests the five routines that stand for reciprocal instructions in the game's assembly blocks
    (runtime/reciprocal_blocks.h). reciprocal_test.py builds and runs this.
    Start at test_routine. It calls each routine and an empty one from the assembly in harness, with the same state of the
-   processor. Behind the calls only the result may differ, and the x87 unit's pointers. The result has to be the
+   processor. After the calls, only the result and the x87 unit's pointers may differ. The result has to be the
    processor's or the table's, as port_reciprocal_by_table says. A mark below the stack shows whether a routine went
    through the table, also where both give the same. */
 
@@ -21,24 +21,26 @@ void port_rcpss_xmm0_from(void);
    (A Windows object would put an underscore before a C name.) */
 #define NAMED(name) __asm__(#name)
 
-/* The empty routines: one without an argument, and one that takes its argument off the stack as a FROM routine does */
+/* The empty routines: one without an argument, and one that takes its argument off the stack, as the routines whose
+   names end in _from do */
 void nothing(void) NAMED(nothing);
 void nothing_from(void) NAMED(nothing_from);
 
-/* The state of the processor before or behind a call */
+/* The state of the processor before and after a call */
 struct registers
 {
 	unsigned int general[7]; /* eax ecx edx ebx esi edi ebp */
 	unsigned int stack;
 	unsigned int flags;
 	unsigned int control;    /* the control word of the vector unit */
-	unsigned int pushed;     /* the argument of a FROM routine */
+	unsigned int pushed;     /* the argument of a routine whose name ends in _from */
 	unsigned int mark;       /* the word at STACK_MARK_OFFSET below the caller */
 	unsigned int xmm[8][4];
 	unsigned char unit[112]; /* the float unit as fnsave writes it, in 108 bytes */
 };
 
-/* Where the assembly finds these. A register's own number is a multiple of 4 or of 16 behind the first one's. */
+/* Where the assembly finds these, in bytes. To a register's place it adds the register's number times 4, or times 16 for a
+   vector register. */
 #define AT_GENERAL 0
 #define AT_STACK 28
 #define AT_FLAGS 32
@@ -88,7 +90,8 @@ __asm__(
 	"\tpushl %ebx\n"
 	"\tpushl %esi\n"
 	"\tpushl %edi\n"
-	/* Behind the four pushes and the return address the arguments begin at 20(%esp). in stays in eax. */
+	/* The first argument is at 20(%esp), after four saved registers and the return address. eax has in until the
+	   registers of the test are loaded, its own last. */
 	"\tmovl 20(%esp), %eax\n"
 	"\tmovl 24(%esp), %ecx\n"
 	"\tmovl %ecx, harness_out\n"
@@ -223,11 +226,12 @@ static const struct routine
 };
 #define ROUTINES ((int)(sizeof(routines) / sizeof(routines[0])))
 
-/* changed counts calls expected to change the destination register.
-   table_words counts table calls where lane 0 differs from the CPU result. */
-static unsigned long long changed, table_words;
+/* Count expected changes even when the routine gives a wrong result.
+   For table calls, compare only lane 0 with the processor's instruction. */
+static unsigned long long expected_changes, table_lane_differences;
 
-/* what a routine gives for one real */
+/* Return the expected result bits for one float without calling the routine.
+   Use the table when table is set and the processor instruction otherwise. */
 static unsigned int word_for(const struct routine *routine, int table, unsigned int argument)
 {
 	if (!table)
@@ -278,8 +282,10 @@ static void fill(struct registers *in, unsigned int arguments[4], const struct r
 	}
 }
 
-/* Compare the general registers, stack pointer, flags, SSE control word
-   and x87 state with the empty call. test_routine checks xmm and the mark. */
+/* Return true if the general registers, stack pointer, flags, SSE control word
+   and x87 state except its pointers match the empty call.
+   The empty call must also preserve the stack mark, input flags and SSE control word.
+   test_routine checks the XMM registers and the real call's stack mark. */
 static int leaves_the_rest(const struct registers *in, const struct registers *none, const struct registers *real)
 {
 	return none->mark == UNUSED_STACK && none->flags == in->flags && none->control == in->control &&
@@ -293,7 +299,7 @@ static int leaves_the_rest(const struct registers *in, const struct registers *n
 static int test_routine(const struct routine *routine, int table)
 {
 	static struct registers in, none, real;
-	int wrong = 0, wrong_result = 0, below = 0, good;
+	int wrong = 0, wrong_result = 0, calls_overwriting_mark = 0, good;
 	for (int call = 0; call < CALLS; call++)
 	{
 		unsigned int arguments[4], expected[8][4];
@@ -308,17 +314,17 @@ static int test_routine(const struct routine *routine, int table)
 		memcpy(expected, none.xmm, sizeof(expected));
 		for (int lane = 0; lane < routine->lanes; lane++)
 			expected[routine->destination][lane] = word_for(routine, table, arguments[lane]);
-		changed += memcmp(expected, none.xmm, sizeof(expected)) != 0;
-		table_words += table && word_for(routine, 1, arguments[0]) != word_for(routine, 0, arguments[0]);
+		expected_changes += memcmp(expected, none.xmm, sizeof(expected)) != 0;
+		table_lane_differences += table && expected[routine->destination][0] != word_for(routine, 0, arguments[0]);
 		wrong_result += memcmp(expected, real.xmm, sizeof(expected)) != 0;
 		wrong += !leaves_the_rest(&in, &none, &real);
-		below += real.mark != UNUSED_STACK;
+		calls_overwriting_mark += real.mark != UNUSED_STACK;
 	}
-	good = !wrong && !wrong_result && below == table * CALLS;
+	good = !wrong && !wrong_result && calls_overwriting_mark == table * CALLS;
 	printf("%s: %s, %s: of %d calls %d give another result, %d leave another register, flag or stack, and %d went through the table\n",
 		good ? "ok" : "FAIL", routine->name,
 		table ? "the table's word" : "the processor's instruction",
-		CALLS, wrong_result, wrong, below);
+		CALLS, wrong_result, wrong, calls_overwriting_mark);
 	return good;
 }
 
@@ -329,11 +335,11 @@ int main(void)
 	for (int table = 0; table < 2; table++)
 		for (int which = 0; which < ROUTINES; which++)
 			failed += !test_routine(&routines[which], table);
-	printf("%llu of %d calls changed the result's register; in %llu the table's word is not this processor's\n", changed,
-		total_calls, table_words);
-	if (changed < 9ull * total_calls / 10)
+	printf("%llu of %d calls should change the destination register. In %llu table calls lane 0 differs from the processor's result\n",
+		expected_changes, total_calls, table_lane_differences);
+	if (expected_changes < 9ull * total_calls / 10)
 	{
-		printf("FAIL: the calls did not change their results\n");
+		printf("FAIL: fewer than 90%% of calls were expected to change the destination register\n");
 		failed++;
 	}
 	return failed != 0;

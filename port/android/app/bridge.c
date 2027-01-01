@@ -1,6 +1,7 @@
 /* Pass Bridge.java's calls through the Java Native Interface (JNI) to app.h.
    launch starts a run and last joins the log with its picture statistics.
-   Before a run, prepare_memory borrows the game's fixed addresses from the Java heap where they lie in it (heap_loan.h).
+   Before a run, prepare_memory borrows the game's fixed addresses where the Java heap's main space can lend them
+   (heap_loan.h).
    image says whether a file is an image of the player's disc. */
 #include <jni.h>
 #include <string.h>
@@ -9,6 +10,7 @@
 #include <fcntl.h>
 #include <stdlib.h>
 #include "app.h"
+#include "../host/screen.h"
 #include "heap_loan.h"
 #include "../../link/disc_copy.h"
 #include "../../runtime/host_waits.h"
@@ -16,6 +18,8 @@
 #include <android/native_window_jni.h>
 #endif
 
+/* METHOD begins the function that Java calls as Bridge.name. CLASS stands for the two parameters that the JNI passes
+   first: its environment and the class. */
 #define METHOD(type, name) JNIEXPORT type JNICALL Java_io_github_kirklandsig_halo2port_Bridge_##name
 #define CLASS JNIEnv *env __attribute__((unused)), jclass cls __attribute__((unused))
 
@@ -41,7 +45,9 @@ static void prepare_memory(void)
 	low_map_free(&map);
 }
 
-enum { MOST_SETTINGS = 16 };
+static struct port_surface_times at_launch;
+
+enum { MOST_SETTINGS = 32 };
 
 /* Ask the game to start with up to MOST_SETTINGS name and value pairs.
    Each name and each value ends with a zero byte. Return zero if the game
@@ -73,6 +79,7 @@ METHOD(jint, launch)(CLASS, jbyteArray settings)
 	if (at == end)
 	{
 		prepare_memory();
+		at_launch = port_surface_times();
 		result = port_start(pairs, count);
 		if (result)
 			heap_loan_return();
@@ -84,6 +91,7 @@ METHOD(jint, launch)(CLASS, jbyteArray settings)
 METHOD(jboolean, film)(CLASS, jboolean tap) { return port_film(tap); }
 METHOD(jint, pause)(CLASS) { return port_pause(); }
 METHOD(jint, resume)(CLASS) { return port_resume(); }
+METHOD(jint, close)(CLASS) { return port_close(); }
 METHOD(jint, stop)(CLASS)
 {
 	int error = port_stop();
@@ -108,6 +116,8 @@ METHOD(jboolean, preparing)(CLASS)
 	return status.state == PORT_RUNNING && since && status.nanoseconds >= since + PREPARATION_DELAY_NS && !port_film(0);
 }
 
+METHOD(jboolean, mayLook)(CLASS) { return port_status().may_look; }
+
 METHOD(jint, result)(CLASS) { return port_status().result; }
 
 static jbyteArray utf8(JNIEnv *env, const char *text)
@@ -126,6 +136,21 @@ static uint64_t mean(struct port_picture_times group)
 	return group.count ? ms(group.ns / group.count) : 0;
 }
 
+static void core_share(FILE *out, const char *thread, struct port_core_count count)
+{
+	if (count.total)
+		fprintf(out, ", %s %" PRIu64 " of %" PRIu64 " pictures (%" PRIu64 "%%)", thread,
+			count.fast, count.total, (100 * count.fast + count.total / 2) / count.total);
+}
+
+static void report_cores(FILE *out, struct port_core_report const *cores)
+{
+	fprintf(out, "Fast cores %s", cores->names[0] ? cores->names : "pace unknown");
+	core_share(out, "game", cores->game);
+	core_share(out, "second thread", cores->second);
+	fputc('\n', out);
+}
+
 /* The report's words on the last run. A program that a player sends them with may cut them, so what lay on the game's
    fixed places comes first and the long list of all ranges last. */
 METHOD(jbyteArray, last)(CLASS)
@@ -134,14 +159,16 @@ METHOD(jbyteArray, last)(CLASS)
 	size_t size;
 	struct port_progress status = port_status();
 	struct port_pictures p = status.pictures;
+	struct port_surface_times window = port_surface_times();
 	if (p.first_ns)
 		snprintf(first, sizeof(first), "%" PRIu64 " ms", ms(p.first_ns));
 	else
 		strcpy(first, "pending");
-	/* The game's circular log can wrap in the middle of a frame. Keep
-	   the four complete lines separate until the reader asks for them.
-	   The report calls PORT_WORK_NONE "memory". It counts all waits with
-	   no file work, including waits for another thread (host_waits.h). */
+	/* The lines of counts are written here at each call and are not
+	   kept in the game's log. That log is circular and can wrap in the
+	   middle of a frame, which could cut them.
+	   The report calls PORT_WORK_NONE "memory". It counts wait time that
+	   the game does not assign to file work, including waits for another thread (host_waits.h). */
 	port_last(log, sizeof(log));
 	FILE *out = open_memstream(&text, &size);
 	if (!out)
@@ -150,23 +177,30 @@ METHOD(jbyteArray, last)(CLASS)
 		"\nPictures %" PRIu64 ", menus %" PRIu64 " mean %" PRIu64 " ms, levels %" PRIu64 " mean %" PRIu64 " ms\n"
 		"Time in ms, game %" PRIu64 ", vertex %" PRIu64 ", drawing %" PRIu64 ", driver %" PRIu64
 		", chip wait %" PRIu64 ", showing %" PRIu64 ", pacing %" PRIu64 "\n"
+		"Of showing in ms, window fence %" PRIu64 ", acquire %" PRIu64 ", submit %" PRIu64 ", present %" PRIu64 "\n"
 		"Waiting in ms, checkpoint %" PRIu64 ", level data %" PRIu64 ", map copy %" PRIu64 ", saves %" PRIu64
 		", files %" PRIu64 ", memory %" PRIu64 ", processor %" PRIu64 ", pictures held %" PRIu64 "\n"
-		"First picture %s, programs %" PRIu64 "\n%s",
+		"First picture %s, programs %" PRIu64 "\n",
 		low_memory.places ? low_memory.places : "", log,
 		status.frames, p.menus.count, mean(p.menus), p.levels.count, mean(p.levels),
 		ms(p.game), ms(p.vertex), ms(p.draw), ms(p.driver), ms(p.wait), ms(p.show), ms(p.pace),
+		ms(window.fence - at_launch.fence), ms(window.acquire - at_launch.acquire),
+		ms(window.submit - at_launch.submit), ms(window.present - at_launch.present),
 		ms(p.files[PORT_WORK_CHECKPOINT]), ms(p.files[PORT_WORK_LEVEL]), ms(p.files[PORT_WORK_COPY]), ms(p.files[PORT_WORK_SAVE]),
-		ms(p.files[PORT_WORK_FILE]), ms(p.files[PORT_WORK_NONE]), ms(p.still), p.held, first, p.programs,
-		low_memory.ranges ? low_memory.ranges : "");
+		ms(p.files[PORT_WORK_FILE]), ms(p.files[PORT_WORK_NONE]), ms(p.still), p.held, first, p.programs);
+	if (status.frames)
+		report_cores(out, &window.cores);
+	if (low_memory.ranges)
+		fputs(low_memory.ranges, out);
 	fclose(out);
 	jbyteArray bytes = utf8(env, text ? text : log);
 	free(text);
 	return bytes;
 }
 
-/* The answer about an image of the disc, for Bridge.image: the places of the
-   game's files in it, or what is wrong. The caller frees it. */
+/* Returns the text that Bridge.image gives about an open file: the places of
+   the game's files in the image, or what is wrong with it. The caller frees
+   it. NULL means that there was no memory for it. */
 static char *image_answer(int descriptor, const char *name)
 {
 	struct port_disc_image image;

@@ -54,7 +54,7 @@ GAME_OPT = "-O1"
 
 LINK = ["clang", "--target=i686-linux-gnu", "-no-pie"]
 # the device starts a thread (the vertical blank), loads the host's Vulkan loader by name when the drawing backend is
-# asked for, and its vertex stage and rasteriser use the C library's float functions (the whole game's link, through the
+# asked for, and its vertex stage and rasterizer use the C library's float functions (the whole game's link, through the
 # C++ driver, has that library already)
 LINK_LIBS = ["-lpthread", "-ldl", "-lm"]
 
@@ -64,21 +64,33 @@ PROCESSOR_SECONDS = 900
 STILL_SECONDS = 120
 MIN_PROGRESS_SECONDS = 0.5  # Reset the inactivity timer after more than this much CPU time.
 
+DIAGNOSTIC_CHARS = 3000
+
 COMPAT = "port/compat"    # the compiler layer's folder (test.py's --compat)
 _GAME_CXX = []            # the command for a game object, once it was asked for (game_cxx), by one thread at a time
 _GAME_CXX_LOCK = threading.Lock()
 
 
+def log_command(log, command, stdout, stderr):
+    """Keep the command and both output streams together in one log entry."""
+    log.append("$ " + " ".join(map(str, command)) + "\n" + stdout + stderr)
+
+
+def print_diagnostic(stderr):
+    """Print the end of the build diagnostic, where the final error usually appears."""
+    print(stderr.strip()[-DIAGNOSTIC_CHARS:])
+
+
 def run(cmd, log, **kw):
     p = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, errors="replace", **kw)
-    log.append("$ " + " ".join(str(c) for c in cmd) + "\n" + p.stdout + p.stderr)
+    log_command(log, cmd, p.stdout, p.stderr)
     return p
 
 
-def processor_seconds(process):
+def processor_seconds(pid):
     """The processor time that all threads of a running process have used, or None where the system has no /proc."""
     try:
-        stat = pathlib.Path("/proc/%d/stat" % process).read_text()
+        stat = pathlib.Path("/proc/%d/stat" % pid).read_text()
     except OSError:
         return None
     # The name in brackets may contain spaces. User and system time are the 12th and 13th fields after it.
@@ -88,8 +100,9 @@ def processor_seconds(process):
 
 def no_card_limit(env):
     """The environment without the backend's limit on a wait for the card (HALO2_PORT_VULKAN_WAIT), where a test does not make
-    a card hang or name a limit itself. The processor draws in these tests, and a busy PC can take longer than the limit over
-    one frame: the backend then gives the card up, and a test that reads the frame gets the picture before it."""
+    a card hang or name a limit itself. The processor draws by default. On a busy PC a single wait for the card
+    can reach the limit. The backend then gives the card up. A test that reads the frame gets the pixels in memory,
+    which can be out of date."""
     return env if "WATCH_HANG" in env else dict({"HALO2_PORT_VULKAN_WAIT": "0"}, **env)
 
 
@@ -185,7 +198,7 @@ def build_device(log):
         p = run(RUNTIME_CC + ["-c", str(src.relative_to(ROOT)), "-o", str(obj)], log)
         if p.returncode != 0 or p.stderr.strip():
             print("device: %s: %s" % (src.name, "failed" if p.returncode else "warnings"))
-            print(p.stderr.strip()[-3000:])
+            print_diagnostic(p.stderr)
             ok = False
         objs.append(str(obj))
     return ok, objs
@@ -215,15 +228,16 @@ def runtime_cc():
 
 
 def compile_objects(jobs, objdir, label, log):
-    """Compile each (command, source, prefix) in order. Report the first failure and return None."""
+    """Compile each (command, source, prefix) and return the object paths in job order.
+    Stop at the first failure, report it and return None."""
     objects = []
     for cc, src, prefix in jobs:
-        name = str(src.relative_to(ROOT))
+        name = src.relative_to(ROOT).as_posix()
         obj = objdir / (prefix + src.stem + ".o")
         p = run(cc + ["-c", name, "-o", str(obj)], log)
         if p.returncode != 0:
             print("%s: %s failed" % (label, name))
-            print(p.stderr.strip()[-3000:])
+            print_diagnostic(p.stderr)
             return None
         objects.append(str(obj))
     return objects
@@ -252,7 +266,7 @@ def build_window_archive(log):
     rt_cc = runtime_cc()
     window_cc = folder_cc(WINDOW / "test.py", rt_cc)
     jobs = [(rt_cc, src, "runtime_") for src in sorted((ROOT / "port" / "runtime").glob("*.c"))
-            if "_test" not in src.name and str(src.relative_to(ROOT)) not in RUNTIME_FILES]
+            if "_test" not in src.name and src.relative_to(ROOT).as_posix() not in RUNTIME_FILES]
     jobs += [(window_cc, src, "window_") for src in sorted(WINDOW.glob("*.c")) if "_test" not in src.name]
     if not any(prefix == "window_" for _, _, prefix in jobs):
         print("window: no port/window C files")
@@ -266,14 +280,14 @@ def build_window_archive(log):
     p = run([archiver, "rcs", str(archive)] + objs, log)
     if p.returncode != 0:
         print("window: the archive was not made")
-        print(p.stderr.strip()[-3000:])
+        print_diagnostic(p.stderr)
         return None
     return str(archive)
 
 
 def build_game_sources(sources, log):
-    """compiles the game sources a game test links; returns their objects,
-    or the first error when the compiler layer cannot compile one"""
+    """Compile the game sources a game test links. Return (object paths, None),
+    or (None, the first error) when the compiler layer cannot compile one."""
     objdir = OUT / "game"
     objdir.mkdir(parents=True, exist_ok=True)
     objs = []
@@ -288,8 +302,9 @@ def build_game_sources(sources, log):
 
 
 def run_test(test, objs, log, env=None, tag=None):
-    """builds, links and runs one test program; env and tag give a run its
-    own environment and its own output file"""
+    """Build, link and run one test program. Return its record (test_result),
+    or None if it does not build. env and tag give a run its own environment
+    and its own output file."""
     exe = build_test(test, objs, log)
     return exe and run_built(exe, log, env, tag)
 
@@ -300,15 +315,15 @@ def compile_and_link_test(test, objs, log, compiler, tag="", *, require_clean=Fa
     stem = src.stem + tag
     obj = OUT / (stem + ".o")
     exe = OUT / stem
-    p = run(compiler + ["-c", str(src.relative_to(ROOT)), "-o", str(obj)], log)
+    p = run(compiler + ["-c", src.relative_to(ROOT).as_posix(), "-o", str(obj)], log)
     if p.returncode != 0 or (require_clean and p.stderr.strip()):
         print("%s: the test did not compile%s" % (test, " cleanly" if require_clean else ""))
-        print(p.stderr.strip()[-3000:])
+        print_diagnostic(p.stderr)
         return None
     p = run(LINK + [str(obj)] + objs + LINK_LIBS + ["-o", str(exe)], log)
     if p.returncode != 0:
         print("%s: the test did not link" % test)
-        print(p.stderr.strip()[-3000:])
+        print_diagnostic(p.stderr)
         return None
     return exe
 
@@ -324,13 +339,17 @@ WATCHED = {"folder": None, "runs": 0, "faults": [], "lock": threading.Lock()}
 
 
 def test_result(output, status):
-    """Group checks by name in output order and record whether the test reached its done line."""
-    calls = {}
+    """Return the record of a test's run.
+    "checks" groups the PASS and FAIL lines by their second word, in output order,
+    as {word: [(PASS or FAIL, the rest of the line)]}. "status" is the exit code
+    or "timeout". "done" says whether the test reached its done line. "output" is
+    the text itself."""
+    checks = {}
     for line in output.splitlines():
         m = re.match(r"^(PASS|FAIL) (\S+) (.*)$", line)
         if m:
-            calls.setdefault(m.group(2), []).append((m.group(1), m.group(3)))
-    return {"calls": calls, "status": status, "done": "\ndone " in "\n" + output, "output": output}
+            checks.setdefault(m.group(2), []).append((m.group(1), m.group(3)))
+    return {"checks": checks, "status": status, "done": "\ndone " in "\n" + output, "output": output}
 
 
 def run_built(exe, log, env=None, tag=None, shapes="0", words=()):
@@ -348,8 +367,9 @@ def run_built(exe, log, env=None, tag=None, shapes="0", words=()):
         env["WATCH_LOG"] = str(kept)
         env["LD_LIBRARY_PATH"] = str(WATCHED["folder"]) + (
             ":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
-    output, errors, status = run_test_program([exe, *words], env)
-    log.append("$ " + " ".join(str(word) for word in [exe, *words]) + "\n" + output + errors)
+    command = [exe, *words]
+    output, errors, status = run_test_program(command, env)
+    log_command(log, command, output, errors)
     if errors.strip():
         output += "".join("stderr: " + line + "\n" for line in errors.splitlines())
     if kept is not None:
@@ -362,7 +382,9 @@ def run_built(exe, log, env=None, tag=None, shapes="0", words=()):
 
 
 def run_host_test(test, objs, log, tag=""):
-    """builds, links and runs one host C test (HOST_TESTS); tag names another build of the device's"""
+    """Build, link and run one host C test (HOST_TESTS) and return its record (test_result).
+    Return None if compilation or linking fails or the compiler writes diagnostics.
+    tag identifies the device build under test."""
     exe = compile_and_link_test(test, objs, log, RUNTIME_CC, tag, require_clean=True)
     if exe is None:
         return None
@@ -370,10 +392,14 @@ def run_host_test(test, objs, log, tag=""):
     env["HALO2_PORT_SHAPES"] = "0"
     env["SHAPES_TEST_FILE"] = str(OUT / ("shapes-host%s.bin" % tag))
     env["CODE_TEST_FOLDER"] = str(OUT / ("code-host%s" % tag))
-    output, errors, status = run_test_program([exe], env)
-    log.append("$ %s\n%s%s" % (exe, output, errors))
+    command = [exe]
+    output, errors, status = run_test_program(command, env)
+    log_command(log, command, output, errors)
     exe.with_name(exe.name + ".out").write_text(output)
     return test_result(output, status)
+
+
+BMP_HEADER_BYTES = 14 + 40  # File header and bitmap information header written by graphics_frame_file.c.
 
 
 def picture_rows(path):
@@ -383,7 +409,7 @@ def picture_rows(path):
         data = path.read_bytes()
     except OSError:
         return None
-    if len(data) < 54 or data[:2] != b"BM" or int.from_bytes(data[28:30], "little") != 32:
+    if len(data) < BMP_HEADER_BYTES or data[:2] != b"BM" or int.from_bytes(data[28:30], "little") != 32:
         return None
     start = int.from_bytes(data[10:14], "little")
     width = int.from_bytes(data[18:22], "little")
@@ -419,6 +445,8 @@ def drawn_lines(output):
 
 def frame_file_known(frame_file, picture, frames, drawn):
     """Check the picture against the frame number and size in its notes.
+    picture is what picture_rows returns. frames holds the test's "frame" lines
+    as {number: (width, height, checksum)}, drawn its "drawn" lines (drawn_lines).
     Match the size and checksum against the frame line, or the checksum alone
     against the drawn line. Return (matched, frame number, explanation)."""
     notes = pathlib.Path(str(frame_file) + ".txt")

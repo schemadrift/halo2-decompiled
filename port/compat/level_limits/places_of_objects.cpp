@@ -1,7 +1,7 @@
-// Tests that pathfinding lists scenery before machines and skips slots that turn negative
-// when the game converts the placement number to a signed short.
+// Tests that pathfinding lists scenery before machines and leaves negative slots untouched.
+// When a slot number turns negative as a signed short, the port stops collecting objects of that kind.
 
-#include "../../../src/pathfinding_object_owners.cpp"
+#include "../../../src/ai/movement/pathfinding_object_owners.cpp"
 #include "../network_limits/limits.h"
 
 enum { ROOM = 8, NEGATIVE_SLOTS = 0x8000, SCENERY = 11, MACHINE = 22 };
@@ -67,5 +67,5 @@ static void port_test(void)
 	limit_check(places(NONE, 4) && objects[(short)40000] == 0, "so is scenery with the number 40,000");
 	counts.scenery_count = 40000;
 	path_collect_placed_objects(&counts, objects, ROOM);
-	limit_check(places(NONE, NONE) && objects[(short)40001] == 0, "and a machine behind 40,000 pieces of scenery");
+	limit_check(places(NONE, NONE) && objects[(short)40001] == 0, "a machine after 40,000 scenery entries is left out");
 }

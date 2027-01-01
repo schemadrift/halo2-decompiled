@@ -1,3 +1,4 @@
+# This helper isolates test folders. For tests of settings.txt see port/runtime/settings_test.py.
 """port/test_settings.py: keep tests out of the player's folders.
 
 The port reads its drive and save locations from the environment. With
@@ -11,8 +12,9 @@ listed in keep. It sets HALO2_PORT_ROOT to the test's folder. Child
 processes inherit that root unless given another environment. Use
 fresh() for a copy with only the root among the port's settings.
 
-An audit hook checks programs from the build folder that this script
-starts through subprocess, including under Wine. It raises NoRoot if
+An audit hook checks Windows and Linux binaries from the build folder
+that this script starts through subprocess, including under Wine.
+It skips scripts. It raises NoRoot if
 the root lies outside both the build and temporary folders, or if the
 root is missing and the program is not listed in rootless.
 
@@ -54,7 +56,7 @@ def is_setting(name):
 
 def without(environment=None, keep=()):
     """Copy environment (default os.environ), removing all settings
-    recognised by is_setting except those listed in keep. This removes
+    recognized by is_setting except those listed in keep. This removes
     HALO2_PORT_ROOT too unless keep includes it."""
     return {name: value for name, value in (os.environ if environment is None else environment).items()
             if name in keep or not is_setting(name)}
@@ -75,12 +77,13 @@ def own(root, keep=(), rootless=()):
 
     rootless adds program file names allowed to run without a root.
     Earlier calls' names remain allowed.
-    These tests arrange another location for saves, such as a private HOME
-    or the drives beside check-pc.exe."""
+    A test that names a program there has to give its saves another place,
+    such as a private HOME or the drives beside check-pc.exe."""
     global _hook_installed
     root = pathlib.Path(root).resolve()
-    for name in set(os.environ) - set(without(keep=keep)):
-        del os.environ[name]
+    for name in list(os.environ):
+        if is_setting(name) and name not in keep:
+            del os.environ[name]
     root.mkdir(parents=True, exist_ok=True)
     os.environ[ROOT_SETTING] = str(root)
     _rootless.update(name.lower() for name in rootless)
@@ -99,7 +102,7 @@ ET_EXEC, ET_DYN = 2, 3
 
 
 def _is_program(path):
-    """Recognise Windows and Linux programs by their file headers.
+    """Recognize Windows and Linux programs by their file headers.
     The low byte of the little-endian ELF type admits executables and
     shared objects, including position-independent executables."""
     try:
@@ -107,7 +110,9 @@ def _is_program(path):
             head = file.read(ELF_TYPE_OFFSET + 2)
     except OSError:
         return False
-    return head[:2] == b"MZ" or head[:4] == b"\x7fELF" and head[ELF_TYPE_OFFSET] in (ET_EXEC, ET_DYN)
+    if head.startswith(b"MZ"):
+        return True
+    return head.startswith(b"\x7fELF") and len(head) > ELF_TYPE_OFFSET and head[ELF_TYPE_OFFSET] in (ET_EXEC, ET_DYN)
 
 
 def _inside(path, folder):

@@ -1,15 +1,20 @@
 /* Track the first visible menu or level picture and accumulate frame times
-   for the Android app. The drawing thread keeps the frame numbers private.
+   for the Android app. The game sets the first eligible frame before it
+   publishes a queued swap. The drawing thread can then read and clear that number.
+   The game waits for the swap before starting the next picture.
    The app reads elapsed times and counts from the session.
    Part of port/graphics/graphics_time.c. */
 #include "../../compat/not_x86/app_internal.h"
 
-/* main_map_activate_caches sets the state to 2. The old map can still
-   be active while map_request_and_wait draws copy progress. Only test
+/* port_map_state is how far the game has loaded its map (e_main_map_state
+   in include/maps/main_map_resources.h). main_map_activate_caches sets it to 2:
+   the map's caches are active. The old map can still
+   be active while map_copy_request_by_mode draws copy progress. Only test
    whether the request is present, never read its name. */
 extern volatile int port_map_state __asm__("?g_main_map_state@@3JA");
 extern volatile uint32_t port_map_request __asm__("?g_loading_awaited_map_name@@3PBDB");
 
+enum { map_caches_active = 2 };
 enum picture_kind { LOADING, MENU, LEVEL };
 static enum picture_kind current_picture;
 static unsigned long first_eligible_frame; /* Earliest frame that can end the wait, or zero when idle. */
@@ -27,7 +32,7 @@ static int playing_film(void)
    The game's clock excludes pauses. */
 void port_android_begin_picture(void)
 {
-	enum picture_kind kind = port_map_state != 2 || port_map_request || playing_film() ? LOADING :
+	enum picture_kind kind = port_map_state != map_caches_active || port_map_request || playing_film() ? LOADING :
 		port_level_menus() ? MENU : LEVEL;
 	if (kind == current_picture)
 		return;
@@ -39,14 +44,29 @@ void port_android_begin_picture(void)
 	pthread_mutex_unlock(&session->lock);
 }
 
+/* Until the first visible picture we inspect the corrected pixels here.
+   Later frames can apply the curve directly in the window's upload. */
+int port_android_waiting_for_picture(void)
+{
+	return first_eligible_frame != 0;
+}
+
+/* A visible menu or level means the ordinary window is already open.
+   Loading, films and the first-picture check still receive real rows. */
+int port_android_direct_picture(void)
+{
+	return current_picture != LOADING && !first_eligible_frame && !playing_film();
+}
+
 /* Return 1 if any pixel has a nonzero red, green or blue component.
    Ignore alpha because a black frame during the fade can be opaque. */
-static int has_colour(const void *pixels, unsigned width, unsigned height, unsigned pitch)
+static int has_color(const void *pixels, unsigned width, unsigned height, unsigned pitch)
 {
+	enum { BYTES_PER_PIXEL = 4 };
 	for (unsigned y = 0; y < height; y++)
 	{
 		const unsigned char *row = (const unsigned char *)pixels + y * pitch;
-		for (unsigned x = 0; x < width; x++, row += 4)
+		for (unsigned x = 0; x < width; x++, row += BYTES_PER_PIXEL)
 			if (row[0] | row[1] | row[2])
 				return 1;
 	}
@@ -59,7 +79,7 @@ static int has_colour(const void *pixels, unsigned width, unsigned height, unsig
    the loading screen cannot end the wait for a menu or level. */
 void port_android_shown(unsigned long frame, const void *pixels, unsigned width, unsigned height, unsigned pitch)
 {
-	if (!first_eligible_frame || frame < first_eligible_frame || playing_film() || !has_colour(pixels, width, height, pitch))
+	if (!first_eligible_frame || frame < first_eligible_frame || playing_film() || !has_color(pixels, width, height, pitch))
 		return;
 	first_eligible_frame = 0;
 	uint64_t now = port_monotonic_ns();
@@ -99,6 +119,7 @@ _Static_assert(PORT_WORKS == sizeof(((struct port_pictures *)0)->files) / sizeof
    Loading frames contribute to the totals but neither of the two frame averages. */
 static void measure_picture(const struct port_slow_frame *picture)
 {
+	static uint64_t last_pause;
 	const uint64_t *ns = picture->ns;
 	pthread_mutex_lock(&session->lock);
 	struct port_pictures *p = &session->progress.pictures;
@@ -123,5 +144,15 @@ static void measure_picture(const struct port_slow_frame *picture)
 		p->files[i] += picture->waits.ns[i];
 	p->still += port_slow_rest(picture).still;
 	p->held += picture->held;
+	uint64_t paused = session->paused_duration;
 	pthread_mutex_unlock(&session->lock);
+	if (paused != last_pause)
+	{
+		last_pause = paused;
+		port_cores_resumed();
+	}
+	/* The swap is back from the reader. Neither count can change while
+	   we pass the pair to the host that keeps the window timings. */
+	struct port_frame report = {.cores = &port_core_report};
+	session->show(&report);
 }

@@ -2,7 +2,7 @@
    Start at port_vk_key_of for the draw's state and port_vk_fixed_of for each texture stage.
    port_vk_shader_of finds or creates the table entry for a key. port_vk_shader_module makes
    its fragment shader only when a draw needs to build its own pipeline.
-   On first use, port_vk_pixel_start makes the shared vertex shader and the layouts for the pixel stage.
+   On first use, port_vk_pixel_start makes the exact vertex shader and the layouts for the pixel stage.
    Part of graphics_vulkan.c. */
 
 #include "../graphics_shader_internal.h"  /* PORT_LOD_ fields shared with the fragment shader */
@@ -11,8 +11,8 @@
 
    Each shape of pixel stage the game draws with (struct port_shader_key)
    has an entry that its pipelines share. It holds a fragment shader once a
-   draw has made a pipeline itself. All shapes share the vertex shader that
-   passes a corner's numbers on, and a layout of the textures (bindings 0 to
+   draw has made a pipeline itself. Exact shapes share one vertex shader.
+   Lighter ones get theirs with the pipeline. All share a layout of the textures (bindings 0 to
    3), the uniform buffer (binding 4) and the corners' buffer (binding 5).
    A draw of the pixel stage is made with these (port_vulkan_pixel_draw). */
 
@@ -30,16 +30,21 @@ struct port_vulkan_shader
 static struct port_vulkan_shader *port_vk_shaders;
 static int port_vk_shader_count;
 static int port_vk_shaders_gone;         /* the free entries among them */
-/* the shapes' and the pipelines' tables are searched when the last pipeline will not do.
-   Each entry's key is compared whole (memcmp) only with a key of the
-   same hash, which is kept beside the table in an array of its own
-   (port_vk_key_hash): the entry found is the same, since no two
-   entries hold the same key. The counts: lookups, entries passed by
-   their hash, keys compared whole (port_vulkan_lookup_counts) */
+/* The tables of shapes and of pipelines are searched when a draw cannot use the last pipeline again. The list of shapes
+   made ahead (shapes_ahead.h) is searched when a draw's own pipeline is not made yet. A search compares a whole key
+   (memcmp) only where the hashes agree (port_vk_key_hash). The two tables keep their hashes in arrays of their own.
+   No two entries hold the same key.
+   A search first looks at the place where it last found a key with the same low bits of the hash (PORT_VK_HINTS).
+   Entries move and go, so it checks that place like any other. It goes through the whole table only for a key that is
+   new, whose entry has moved, or whose hint another key has taken (port_vk_find).
+   port_vulkan_lookup_counts counts searches of the two tables only. It reports lookups, hash comparisons that
+   differ and hash comparisons that match. A free shader slot can match the hash without a key comparison. */
+#define PORT_VK_HINTS 4096
 static uint32_t port_vk_shader_hashes[PORT_VULKAN_SHADERS];
 static unsigned long long port_vk_lookups[3];
 
-/* a key's hash: its 32-bit words one after another (the keys are words) */
+/* Returns a key's hash. It is FNV-1a with a 32-bit word at each step in place of a byte, and
+   a shift mixed in after each (the keys are words) */
 static uint32_t port_vk_key_hash(void const *key, size_t size)
 {
 	unsigned char const *bytes = (unsigned char const *)key;
@@ -55,11 +60,37 @@ static uint32_t port_vk_key_hash(void const *key, size_t size)
 		hash = (hash ^ bytes[i]) * 16777619u;
 	return hash;
 }
-/* the shapes drawn with, and those past the table's room */
+
+/* Returns whether an entry of the two tables has the hash that is looked for, and counts the look. */
+PORT_VK_INLINE int port_vk_same_hash(uint32_t entry, uint32_t wanted)
+{
+	port_vk_lookups[entry == wanted ? 2 : 1]++;
+	return entry == wanted;
+}
+
+/* Returns the place of a key among a table's first count entries, or -1 if it is not there. hash is the key's
+   (port_vk_key_hash), hints the table's own PORT_VK_HINTS places. matches compares the key with the entry at one place. */
+PORT_VK_INLINE int port_vk_find(int (*matches)(int place, void const *key, uint32_t hash), void const *key, uint32_t hash,
+	unsigned short *hints, int count)
+{
+	unsigned short *const hint = &hints[hash % PORT_VK_HINTS];
+	int i;
+	if (*hint < count && matches(*hint, key, hash))
+		return *hint;
+	for (i = 0; i < count; i++)
+		if (matches(i, key, hash))
+		{
+			*hint = (unsigned short)i;
+			return i;
+		}
+	return -1;
+}
+
+/* new shape entries and requests that find the table full */
 static unsigned long port_vk_shaders_drawn, port_vk_shaders_over;
-/* the modules made for a draw's own pipeline, and those the driver refused */
+/* the modules made for a draw's own pipeline, and failures to generate or create them */
 static unsigned long port_vk_shaders_written, port_vk_shaders_refused;
-/* of the shapes drawn with, those that blend the pixel with the target's themselves */
+/* of the new shape entries, those that blend the pixel with the target's themselves */
 static unsigned long port_vk_shaders_blending;
 static unsigned long port_vk_shaders_depth_reading;   /* those with the early depth test */
 static VkShaderModule port_vk_pixel_vertex;
@@ -67,6 +98,8 @@ static VkDescriptorSetLayout port_vk_pixel_set_layout;
 static VkPipelineLayout port_vk_pixel_layout;
 static int port_vk_pixel_ready;          /* 0 not tried yet, 1 ready, -1 failed */
 
+/* Makes the table of shapes, the exact vertex shader and the layouts at the first call.
+   Returns 1 when they are ready. A failure is kept: every later call returns 0 at once */
 static int port_vk_pixel_start(void)
 {
 	VkDescriptorSetLayoutBinding bindings[PORT_TEXTURE_STAGES + 4];
@@ -80,12 +113,17 @@ static int port_vk_pixel_start(void)
 		return port_vk_pixel_ready > 0;
 	port_vk_pixel_ready = -1;
 	port_vk_shaders = calloc(PORT_VULKAN_SHADERS, sizeof(*port_vk_shaders));
-	words = port_vk_light ? port_shader_light_vertex(&count) : port_shader_vertex(&count);
-	if (!port_vk_shader(words, count, &port_vk_pixel_vertex) || !port_vk_shaders)
+	if (!port_vk_shaders)
 		return 0;
+	if (!port_vk_light)
+	{
+		words = port_shader_vertex(&count);
+		if (!port_vk_shader(words, count, &port_vk_pixel_vertex))
+			return 0;
+	}
 	memset(bindings, 0, sizeof(bindings));
 	/* the four textures, the uniform buffer, the corners' buffer, the
-	   target's colour image as an input attachment (binding 6, read by the
+	   target's color image as an input attachment (binding 6, read by the
 	   shaders that blend themselves). The uniform buffer and the corners'
 	   buffer are the vertex shader's too, so it can read a triangle's
 	   corners and work out what is the triangle's once a vertex rather
@@ -153,10 +191,11 @@ static DWORD port_vk_depth_read_of(struct port_pixel_state const *state, int col
 static void port_vk_key_of(struct port_pixel_state const *state, int color_pass, struct port_shader_key *key)
 {
 	port_shader_key_of(state, key);
-	/* (the lighter way's depth is the card's: port_vk_draw_depth) */
+	/* The lighter way starts with the card's depth. port_vk_draw_depth selects
+	   shader conversion when the draw and the buffer use different kinds of depth. */
 	if (port_vk_light)
 	{
-		key->light = 1;
+		key->light = PORT_LIGHT_VERSION;
 		key->depth = 0;
 		return;
 	}
@@ -209,6 +248,8 @@ static DWORD port_vk_fixed_address(DWORD mode)
 		mode : D3DTADDRESS_CLAMP;
 }
 
+/* Is this size a power of two below 65536? 0 counts as one too. The shader can then wrap a
+   coordinate by its low 16 bits alone (graphics_shader_texture.c) */
 static int port_vk_fixed_power(DWORD size)
 {
 	return !(size & (size - 1)) && size < 65536;
@@ -219,20 +260,16 @@ static int port_vk_fixed_power(DWORD size)
    Other modes take one sample here. */
 static DWORD port_vk_spread_of(struct port_sampler const *s, DWORD mode)
 {
-	return mode == 1 && s->on && !s->cube && !s->volume && s->format != PORT_SHADOW_FORMAT ? port_sampler_spread(s) : 1;
-}
-
-/* A cube map is read at the stage coordinates, three dot products or the eye's reflection. */
-PORT_VK_INLINE int port_vk_cube_mode(DWORD mode)
-{
-	return mode == 3 || mode == 11 || mode == 12;
+	return mode == PORT_MODE_FLAT && s->on && !s->cube && !s->volume && s->format != PORT_SHADOW_FORMAT ? port_sampler_spread(s) : 1;
 }
 
 /* Returns the PORT_FIXED_ bits for one texture stage in the shader key (graphics_shader.h).
    These encode flags and modes from port_vk_pixel_uniforms. Texture sizes stay in the uniform buffer.
    bytes means the stage reads the texel's channels as bytes. With fours, each texel holds
    its own bytes and those of three neighbors. fours gives the channel divisors for that
-   image or is NULL for other images. by_hand means the lighter shader reads the texels itself.
+   image or is NULL for other images. by_hand means the lighter shader reads the texels itself. It
+   makes one filtered read a pixel. Several reads along the slant would need the coordinates' changes
+   from pixel to pixel, which it does not have.
 
    Omit settings the shader never uses so draws that need the same shader share a key.
    With one level and matching filters, the mip filter, bias and other level settings have no effect.
@@ -242,14 +279,14 @@ PORT_VK_INLINE int port_vk_cube_mode(DWORD mode)
 static DWORD port_vk_fixed_of(struct port_sampler const *s, DWORD mode, int shadow, int bytes, float const *fours,
 	int by_hand)
 {
-	int const cube = port_vk_cube_mode(mode), volume = mode == 2 && !shadow;
+	int const cube = port_pixel_mode_reads_cube(mode), volume = mode == PORT_MODE_VOLUME && !shadow;
 	DWORD const linear_filters = PORT_FIXED_MAG_LINEAR | PORT_FIXED_MIN_LINEAR;
 	float numbers[PORT_LOD_FIELDS];
-	DWORD fixed = (port_vk_spread_of(s, mode) - 1u) << PORT_FIXED_SPREAD;
+	DWORD fixed = port_vk_light ? 0 : (port_vk_spread_of(s, mode) - 1u) << PORT_FIXED_SPREAD;
 	/* in the lighter way the card's sampler has all of it, but for the one
 	   read by hand */
 	if (port_vk_light && !by_hand)
-		return (DWORD)(s->cube ? PORT_LIGHT_CUBE : s->volume ? PORT_LIGHT_VOLUME : PORT_LIGHT_FLAT) << PORT_FIXED_LIGHT_KIND;
+		return (DWORD)(s->cube ? PORT_IMAGE_CUBE : s->volume ? PORT_IMAGE_VOLUME : PORT_IMAGE_FLAT) << PORT_FIXED_LIGHT_KIND;
 	if (!port_vk_fixed_state && !port_vk_light)
 		return fixed;
 	fixed |= PORT_FIXED_SET;
@@ -306,36 +343,35 @@ unsigned long port_vulkan_stipple_draws(void)
 	return port_vk_stipple_draws;
 }
 
-/* Returns 1 if this slot still holds the requested shader. A released slot can have a matching zero key. */
-PORT_VK_INLINE int port_vk_shader_matches(int index, struct port_shader_key const *key)
+/* Returns 1 if this slot still holds the shader of the requested key, a struct port_shader_key (port_vk_find).
+   A released slot can have a matching zero key. */
+PORT_VK_INLINE int port_vk_shader_matches(int index, void const *key, uint32_t hash)
 {
 	struct port_vulkan_shader const *shader = &port_vk_shaders[index];
-	return !shader->gone && !memcmp(&shader->key, key, sizeof(*key));
+	return port_vk_same_hash(port_vk_shader_hashes[index], hash) && !shader->gone && !memcmp(&shader->key, key, sizeof(shader->key));
+}
+
+/* Returns the slot of a shape in the table, or -1 if it has none. hash is the key's (port_vk_key_hash). */
+static int port_vk_shader_find(struct port_shader_key const *key, uint32_t hash)
+{
+	static unsigned short hints[PORT_VK_HINTS];
+	port_vk_lookups[0]++;
+	return port_vk_find(port_vk_shader_matches, key, hash, hints, port_vk_shader_count);
 }
 
 /* the shape's entry in the table, made the first time (the lock held); -1 when the table cannot be started or is
    full */
-static int port_vk_shader_of(struct port_shader_key const *wanted)
+static int port_vk_shader_of(struct port_shader_key const *key)
 {
-	struct port_shader_key key = *wanted;
 	struct port_vulkan_shader *shader;
 	uint32_t hash;
 	int i;
 	if (!port_vk_pixel_start())
 		return -1;
-	hash = port_vk_key_hash(&key, sizeof(key));
-	port_vk_lookups[0]++;
-	for (i = 0; i < port_vk_shader_count; i++)
-	{
-		if (port_vk_shader_hashes[i] != hash)
-		{
-			port_vk_lookups[1]++;
-			continue;
-		}
-		port_vk_lookups[2]++;
-		if (port_vk_shader_matches(i, &key))
-			return i;
-	}
+	hash = port_vk_key_hash(key, sizeof(*key));
+	i = port_vk_shader_find(key, hash);
+	if (i >= 0)
+		return i;
 	/* (an entry given back first: the pipelines' keys hold the numbers of
 	   the others, so none moves) */
 	i = port_vk_shader_count;
@@ -351,19 +387,20 @@ static int port_vk_shader_of(struct port_shader_key const *wanted)
 	shader = &port_vk_shaders[i];
 	port_vk_shaders_gone -= shader->gone;
 	memset(shader, 0, sizeof(*shader));
-	shader->key = key;
+	shader->key = *key;
 	port_vk_shader_hashes[i] = hash;
 	port_vk_shaders_drawn++;
-	port_vk_shaders_blending += key.blend != 0;
-	port_vk_shaders_depth_reading += key.depth_read != 0;
+	port_vk_shaders_blending += key->blend != 0;
+	port_vk_shaders_depth_reading += key->depth_read != 0;
 	if (i == port_vk_shader_count)
 		port_vk_shader_count++;
 	return i;
 }
 
-/* Returns the driver's module of a shape's shader, or VK_NULL_HANDLE where the driver refuses it. Only a draw that makes
-   its pipeline itself asks for it, as one costs the game some 60 us and 100 KB. The threads that make pipelines ahead
-   have modules of their own and let them go at once (port_vk_shapes_make). */
+/* Returns the shape's shader module, creating it on first use. Returns VK_NULL_HANDLE if shader generation fails
+   or the driver refuses the module. Only a draw that builds its own pipeline asks for it. Each module costs the game
+   about 60 us and 100 KB. Workers that build pipelines ahead make their own modules and release them at once
+   (port_vk_shapes_make). */
 static VkShaderModule port_vk_shader_module(struct port_vulkan_shader *shader)
 {
 	size_t count = 0;

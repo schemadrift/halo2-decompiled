@@ -44,21 +44,30 @@ static int port_vk_piece(VkMemoryAllocateInfo const *info, VkDeviceMemory *memor
 	return 0;
 }
 
-/* The window's watch over the addresses (port/window/window_room.c) asks once a second whether a
-   piece would still fit, and ends the game with a word to the player where nothing is lost. Under
-   Wine a Windows program cannot tell by itself, as the driver's memory does not come out of the
-   part Windows programs are given. So where the processor draws the driver is asked, on the
-   presenting thread between two presents (port_vulkan_room) */
-static VkDeviceMemory port_vk_room_held;         /* the piece held back for the end */
-static unsigned long port_vk_room_asked[3];      /* questions, those that let something go first, those answered no */
-
-/* a piece of so many megabytes that the processor sees */
-static int port_vk_room_for(unsigned megabytes, VkDeviceMemory *memory)
+/* Start an allocation request for this many bytes, with the memory type index at zero. */
+PORT_VK_INLINE VkMemoryAllocateInfo port_vk_allocation_info(VkDeviceSize bytes)
 {
 	VkMemoryAllocateInfo info;
 	memset(&info, 0, sizeof(info));
 	info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-	info.allocationSize = (VkDeviceSize)megabytes << 20;
+	info.allocationSize = bytes;
+	return info;
+}
+
+/* The window's watch over the addresses (port/window/window_room.c) asks once a second whether a
+   piece would still fit, and ends the game with a word to the player where nothing is lost. Under
+   Wine a Windows program cannot tell by itself, as the driver's memory does not come out of the
+   part Windows programs are given. So where the processor draws the driver is asked, on the
+   presenting thread during a present (port_vulkan_room) */
+static VkDeviceMemory port_vk_room_held;         /* the piece held back for the end */
+static unsigned long port_vk_room_asked[3];      /* questions, those that let something go first, those answered no */
+
+/* Allocates the requested number of megabytes for the processor to access.
+   Returns 1 with the allocation in *memory for the caller to free.
+   Returns 0 with *memory set to VK_NULL_HANDLE on failure. */
+static int port_vk_room_for(unsigned megabytes, VkDeviceMemory *memory)
+{
+	VkMemoryAllocateInfo info = port_vk_allocation_info((VkDeviceSize)megabytes << 20);
 	while (info.memoryTypeIndex + 1 < port_vk_memory.memoryTypeCount &&
 		!(port_vk_memory.memoryTypes[info.memoryTypeIndex].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
 		info.memoryTypeIndex++;
@@ -66,8 +75,9 @@ static int port_vk_room_for(unsigned megabytes, VkDeviceMemory *memory)
 }
 static int port_vk_room_make(void);
 
-/* The backend's lock is not held here, and the program may end on another
-   thread meanwhile. So the driver is asked, and the device goes
+/* The window can call here without the backend's lock. Registering the
+   callback can also request a reservation with that lock held. The program
+   may end on another thread meanwhile. So the driver is asked, and the device goes
    (port_vk_release_device), with this lock held, and a device that is gone is
    not asked. It is taken with the backend's lock held or without, and that one
    never while this is held */
@@ -110,7 +120,8 @@ static int port_vk_room_hold(int hold, unsigned megabytes)
 /* Answers the window's request to test, reserve or release memory.
    Returns 1 on success or when there is no processor device to ask.
    Returns 0 if the requested allocation fails. For a test, it tries
-   again if releasing textures that no draw has read lately frees room. */
+   again if the backend releases textures that no draw has read lately
+   or frees empty memory blocks. */
 int PORT_WINDOW_CALL port_vulkan_room(int what, unsigned megabytes)
 {
 	int fits;
@@ -147,11 +158,12 @@ PORT_VK_INLINE int port_vk_memory_eligible(VkMemoryRequirements const *requireme
    0 where there is none to be had (port_vk_short). It is tried in this order:
 
    0. the kinds wanted;
-   1. those again, once the textures are let go that no draw of this frame or of the
-      last one read;
+   1. those again after releasing textures that neither the current frame
+      nor the last frame with draws reads. Skipped frames do not count.
    2. for memory the processor need not see, any kind allowed (slower, the same
       pixels);
-   3. the kinds wanted, once every texture but this draw's is let go;
+   3. the kinds wanted, after releasing every texture in the table with its own
+      allocation or space in a block except those this draw reads;
    4. any kind allowed, as in 2.
 
    In this order, as a view that wants a little more than the card has would else
@@ -159,12 +171,9 @@ PORT_VK_INLINE int port_vk_memory_eligible(VkMemoryRequirements const *requireme
    commands recorded so far to the card, so port_vk_begin is called after this */
 static int port_vk_allocate(VkMemoryRequirements const *requirements, VkFlags wanted, VkDeviceMemory *memory)
 {
-	VkMemoryAllocateInfo info;
+	VkMemoryAllocateInfo info = port_vk_allocation_info(requirements->size);
 	uint32_t i;
 	int pass, found = 0;
-	memset(&info, 0, sizeof(info));
-	info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-	info.allocationSize = requirements->size;
 	port_vk_short = 0;
 	for (pass = 0; pass < 5; pass++)
 	{
@@ -203,9 +212,7 @@ static int port_vk_allocate_written(VkMemoryRequirements const *requirements, Vk
 	uint32_t i;
 	if (port_vk_processor || (v && !strcmp(v, "0")))
 		return 0;
-	memset(&info, 0, sizeof(info));
-	info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-	info.allocationSize = requirements->size;
+	info = port_vk_allocation_info(requirements->size);
 	for (i = 0; i < port_vk_memory.memoryTypeCount && i < 32; i++)
 		if (port_vk_memory_eligible(requirements, i, wanted))
 		{
@@ -215,11 +222,15 @@ static int port_vk_allocate_written(VkMemoryRequirements const *requirements, Vk
 	return 0;
 }
 
-/* Memory the processor reads: a kind it reads quickly (cached). On many phones the
-   cached kind is not coherent: the two sides do not see each other's writes by
-   themselves. Their coherent kind is read ten times as slowly, some ms for a frame
-   for the window. So where BY_HAND allows it, the cached kind is taken before that
-   one, and each side is told by hand (port_vk_written, port_vk_to_read) */
+/* Allocates memory for the processor to read. Returns 1 with the allocation
+   in *memory or 0 if no suitable allocation succeeds.
+   Try cached, coherent memory first. If by_hand allows it and the driver
+   supports both operations, try cached memory without requiring coherence.
+   Finally, try coherent memory without requiring a cache.
+   On many phones the processor reads coherent memory ten times as slowly,
+   which costs several milliseconds per frame for the window. Cached memory
+   on those phones lacks coherence. The processor and card need explicit
+   calls to see each other's writes (port_vk_written and port_vk_to_read). */
 static int port_vk_told_by_hand;         /* a piece of that kind was given */
 static int port_vk_allocate_read(VkMemoryRequirements const *requirements, int by_hand, VkDeviceMemory *memory)
 {
@@ -247,7 +258,8 @@ static VkMappedMemoryRange port_vk_all_of(VkDeviceMemory memory)
 	return range;
 }
 
-/* the processor wrote in such memory, and the card is to read it */
+/* Flushes what the processor wrote into this memory, so that the card can read it. Call it after the writes and before
+   the card reads. It does nothing until port_vk_allocate_read has given memory that is told by hand */
 static void port_vk_written(VkDeviceMemory memory)
 {
 	VkMappedMemoryRange const range = port_vk_all_of(memory);
@@ -255,7 +267,8 @@ static void port_vk_written(VkDeviceMemory memory)
 		vkFlushMappedMemoryRanges(port_vk_device, 1, &range);
 }
 
-/* the card wrote there and is done, and the processor is to read it */
+/* Invalidates the processor's view of this memory, so that it can read what the card wrote. Call it once the card is
+   done and before the processor reads. Like port_vk_written, it does nothing until such memory was given */
 static void port_vk_to_read(VkDeviceMemory memory)
 {
 	VkMappedMemoryRange const range = port_vk_all_of(memory);

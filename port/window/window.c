@@ -2,11 +2,13 @@
    the close. Each other subject has a file of its own (README.md names them),
    and README.md says what a player sees of all of it.
 
-   The graphics device hands each presented frame to port_window_present (window.h). The
-   first one opens the window through the system's backend (window_backend.h):
+   The graphics device hands frames for the window to port_window_present (window.h).
+   The first valid one opens the window through the system's backend (window_backend.h):
    window_library.c on Linux, window_system.c on Windows. With no library or no display
-   one line of the log says so. The run then goes on without a window, or ends where nobody
-   reads the log (port_host_player_no_window).
+   one line of the log says so. The run then goes on without a window or ends, as
+   port_host_player_no_window decides. By default Windows continues. Linux ends the run
+   if the program keeps its own log or holds its output in memory.
+   HALO2_PORT_WINDOW_NEEDED overrides these defaults.
 
    Threads. The presenting thread takes the events at frames and before the game's
    reads on that thread. A read on another thread uses the events taken so far.
@@ -20,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 
 #include "window_parts.h"
@@ -31,7 +34,8 @@ extern __typeof__(port_host_player_no_window) port_host_player_no_window __attri
 
 /* port_window_answer takes the events at most this often (seconds) */
 #define PORT_WINDOW_ANSWER_EVERY 0.050
-/* the largest window that the frames' size and the scale give, each way (pixels) */
+/* the limit on each window dimension when reducing the scale, in window units.
+   The scale stops at 1 even if the window is still larger. */
 #define PORT_WINDOW_LARGEST 8192
 /* the largest scale that can be asked for or chosen */
 #define PORT_WINDOW_SCALE_MOST 16
@@ -116,7 +120,7 @@ static pthread_mutex_t port_window_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct
 {
 	/* the settings are read; a window is wanted; what became of it (PORT_WINDOW_OFF and
-	   its neighbours, window.h) */
+	   its neighbors, window.h) */
 	int asked, wanted, state;
 	const struct port_window_backend *backend;
 	port_window_thread thread; /* the one that presents */
@@ -128,17 +132,19 @@ static struct
 	unsigned scale;
 	int scale_auto;
 	unsigned opening_width, opening_height, free_width, free_height;
-	/* the last frame's size, and the last picture's place */
+	/* the frame size used to track window resizing, and the last picture's place */
 	unsigned frame_width, frame_height;
 	struct port_window_picture picture;
+	/* what this program last switched to (the desktop may have switched the window since: is_full in
+	   window_backend.h), and whether the settings ask for full screen from the first frame */
 	int fullscreen, fullscreen_at_start;
 	/* the window changed or was uncovered: the frame is to be shown again */
 	int redraw;
 	/* HALO2_PORT_WINDOW_VSYNC: the wait for the display's refresh asked for; whether the
 	   backend's drawing waits now, and the rate in hertz it told (0: not known) */
 	int refresh_wanted, refresh_wait, refresh_hertz;
-	/* a read took the events since the last frame's (port_window_events); when anybody
-	   last took them */
+	/* Whether a gamepad read handled events since the last frame, and the time of
+	   the last pass through port_window_events, even if it skipped the backend's pump. */
 	int read_took;
 	double pumped_at;
 	/* the close hid the window (the backend said so) */
@@ -156,6 +162,25 @@ double port_window_clock(void)
 	clock_gettime(CLOCK_MONOTONIC, &now);
 	return (double)now.tv_sec + (double)now.tv_nsec * 1e-9;
 }
+
+#ifdef __APPLE__
+int port_window_devices_changed(const char *folder)
+{
+	return 0; /* a Mac has no such folder, and names a file's time otherwise */
+}
+#else
+int port_window_devices_changed(const char *folder)
+{
+	static struct timespec seen;
+	struct stat now;
+	int changed;
+	if (stat(folder, &now) != 0)
+		return 0;
+	changed = now.st_mtim.tv_sec != seen.tv_sec || now.st_mtim.tv_nsec != seen.tv_nsec;
+	seen = now.st_mtim;
+	return changed;
+}
+#endif
 
 const struct port_window_backend *port_window_backend_used(void)
 {
@@ -178,7 +203,7 @@ static void port_window_fullscreen(int on)
 	const int done = port_window.backend->fullscreen(on);
 	if (!done)
 	{
-		port_window_note(on ? "full screen cannot be had here; the window stays as it is. Maximise it instead" :
+		port_window_note(on ? "full screen cannot be had here; the window stays as it is. Maximize it instead" :
 			"full screen cannot be left here");
 		return;
 	}
@@ -189,8 +214,10 @@ static void port_window_fullscreen(int on)
 	pthread_mutex_unlock(&port_window_lock);
 }
 
-/* The switch of the full screen that the last keys asked for, once each time: an even
-   number of presses in one turn of the events leaves the window as it was */
+/* Switches to full screen or back if the last keys asked for it, once each time. An even
+   number of presses in one turn of the events leaves the window as it was. The desktop may
+   have switched the window itself since the last time, so the backend is asked how it is
+   (is_full). Where it has no such call, what this program last switched to counts */
 void port_window_on_switch(void)
 {
 	int on;
@@ -199,6 +226,8 @@ void port_window_on_switch(void)
 	pthread_mutex_lock(&port_window_lock);
 	on = !port_window.fullscreen;
 	pthread_mutex_unlock(&port_window_lock);
+	if (port_window.backend->is_full)
+		on = !port_window.backend->is_full();
 	port_window_fullscreen(on);
 }
 
@@ -291,10 +320,18 @@ void port_window_on_loop(int begins)
 
 /* ---- the close ---- */
 
+#ifdef _WIN32
+static const char port_window_closed_line[] = "port window: the window was closed; the program ends through exit, as at Ctrl+C\n";
+#else
+static const char port_window_closed_line[] = "port window: the window was closed; the program ends as at Ctrl+C (the interrupt signal)\n";
+#endif
+
 /* Closes the window and asks the runtime to end the run as Ctrl+C does through
-   port_host_interrupt (host_faults.h). On Linux the interrupt signal normally ends
-   the program at once. Neither the port nor the window library installs a handler.
-   On Windows a separate thread exits the program while the game's threads continue.
+   port_host_interrupt (host_faults.h). On Linux the handler in port/link/time_limit.c
+   normally asks a separate thread to call exit. With the default signal action,
+   the interrupt ends the program without running exit handlers.
+   On Windows a separate thread normally calls exit while the game's threads continue.
+   If that thread cannot start, the calling thread calls exit.
 
    The program may therefore keep running for a while. First release the mouse,
    ask the backend to hide the window and leave its gamepad plugged in with nothing
@@ -315,11 +352,7 @@ void port_window_end(void)
 	pthread_mutex_lock(&port_window_lock);
 	port_window.hidden_at_close = hidden;
 	pthread_mutex_unlock(&port_window_lock);
-#ifdef _WIN32
-	fputs("port window: the window was closed; the program ends through exit, as at Ctrl+C\n", stderr);
-#else
-	fputs("port window: the window was closed; the program ends as at Ctrl+C (the interrupt signal)\n", stderr);
-#endif
+	fputs(port_window_closed_line, stderr);
 	fflush(stderr);
 	port_host_interrupt();
 }
@@ -368,6 +401,12 @@ static void port_window_ask_scale(void)
 	}
 }
 
+#ifdef __ANDROID__ /* On unless turned off (README.md). */
+static int port_window_enabled(const char *value) { return !value || strcmp(value, "0") != 0; }
+#else
+static int port_window_enabled(const char *value) { return value && strcmp(value, "1") == 0; }
+#endif
+
 /* the settings, read once */
 static void port_window_ask(void)
 {
@@ -376,11 +415,7 @@ static void port_window_ask(void)
 		return;
 	wanted = port_window_setting("HALO2_PORT_WINDOW");
 	port_window.asked = 1;
-#ifdef __ANDROID__ /* on unless it is told off (README.md) */
-	port_window.wanted = !wanted || strcmp(wanted, "0") != 0;
-#else
-	port_window.wanted = wanted && strcmp(wanted, "1") == 0;
-#endif
+	port_window.wanted = port_window_enabled(wanted);
 	port_window_ask_scale();
 	fullscreen = port_window_setting("HALO2_PORT_WINDOW_FULLSCREEN");
 	port_window.fullscreen_at_start = fullscreen && strcmp(fullscreen, "1") == 0;
@@ -401,25 +436,26 @@ int PORT_WINDOW_CALL port_window_wanted(void)
 	return wanted;
 }
 
-/* Reduce the scale until the window fits both limits or reaches scale 1. */
-static void port_window_limit_scale(unsigned width, unsigned height, unsigned max_width, unsigned max_height)
+/* Reduce the scale until the window fits both limits or reaches scale 1, and give the resulting inside size. */
+static void port_window_limit_scale(unsigned frame_width, unsigned frame_height, unsigned max_width, unsigned max_height,
+	unsigned *width, unsigned *height)
 {
-	unsigned window_width, window_height;
 	for (;;)
 	{
-		port_window_natural_size(width, height, port_window.scale, &window_width, &window_height);
-		if (port_window.scale <= 1 || (window_width <= max_width && window_height <= max_height))
+		port_window_natural_size(frame_width, frame_height, port_window.scale, width, height);
+		if (port_window.scale <= 1 || (*width <= max_width && *height <= max_height))
 			return;
 		port_window.scale--;
 	}
 }
 
-/* The window's first size: the first frame's size times the scale. With auto that is the
-   largest scale, up to PORT_WINDOW_SCALE_MOST, whose window fits the display's free room
-   (1 when none fits or the room is not known) */
+/* Computes the window's first inside size from the frame height, the scale and
+   the picture's shape. With auto, choose the largest scale up to PORT_WINDOW_SCALE_MOST
+   that fits the available display space. Use 1 if none fits or the space is unknown.
+   For either setting, reduce the scale until both dimensions fit within
+   PORT_WINDOW_LARGEST window units or the scale reaches 1. */
 void port_window_first_size(unsigned free_width, unsigned free_height, unsigned *width, unsigned *height)
 {
-	unsigned frame_width = port_window.opening_width, frame_height = port_window.opening_height;
 	unsigned max_width = PORT_WINDOW_LARGEST, max_height = PORT_WINDOW_LARGEST;
 	port_window.free_width = free_width;
 	port_window.free_height = free_height;
@@ -431,8 +467,7 @@ void port_window_first_size(unsigned free_width, unsigned free_height, unsigned 
 		if (free_height < max_height)
 			max_height = free_height;
 	}
-	port_window_limit_scale(frame_width, frame_height, max_width, max_height);
-	port_window_natural_size(frame_width, frame_height, port_window.scale, width, height);
+	port_window_limit_scale(port_window.opening_width, port_window.opening_height, max_width, max_height, width, height);
 }
 
 /* The window's state at the first frame, for a script that runs the game and cannot read
@@ -455,24 +490,40 @@ static void port_window_state_write(const char *kind, const char *text)
 			"on the standard error alone");
 }
 
-/* the system's backend opens the window; 0 with WHY it cannot */
-static int port_window_open_backend(char *why, size_t room)
-{
-	const char *library = port_window_setting("HALO2_PORT_WINDOW_LIBRARY");
-	const int system = library && strcmp(library, "system") == 0;
-	why[0] = 0;
+/* Choose Windows's own calls or the library SDL for the window. Return 0 with
+   WHY if this system does not have what the setting asks for. */
 #ifdef _WIN32
+static int port_window_choose_backend(const char *library, int system, char *why, size_t room)
+{
+	(void)why;
+	(void)room;
 	if (library && !system)
 		port_window_note("HALO2_PORT_WINDOW_LIBRARY is for Linux; here Windows's own calls open the window");
 	port_window.backend = &port_window_system_backend;
+	return 1;
+}
 #else
+static int port_window_choose_backend(const char *library, int system, char *why, size_t room)
+{
+	(void)library;
 	if (system)
 	{
 		snprintf(why, room, "HALO2_PORT_WINDOW_LIBRARY=system is for Windows alone");
 		return 0;
 	}
 	port_window.backend = &port_window_library_backend;
+	return 1;
+}
 #endif
+
+/* the system's backend opens the window; 0 with WHY it cannot */
+static int port_window_open_backend(char *why, size_t room)
+{
+	const char *library = port_window_setting("HALO2_PORT_WINDOW_LIBRARY");
+	const int system = library && strcmp(library, "system") == 0;
+	why[0] = 0;
+	if (!port_window_choose_backend(library, system, why, room))
+		return 0;
 	if (port_window.backend->open(why, room))
 		return 1;
 	if (!why[0])
@@ -481,7 +532,7 @@ static int port_window_open_backend(char *why, size_t room)
 }
 
 /* there is no window, or none that anybody sees: the script that reads the state is told so,
-   and the player. Where nobody could see the game it ends here (host_player.h) */
+   and the player. The runtime decides whether to end the game here (host_player.h) */
 static void port_window_no_window(const char *why)
 {
 	port_window_state_write("none", why);
@@ -490,11 +541,14 @@ static void port_window_no_window(const char *why)
 }
 
 /* the opening line: size and what draws it, with the map and port on desktops */
+#ifdef __ANDROID__
 static void port_window_opening_line(char *text, size_t size)
 {
-#ifdef __ANDROID__
 	snprintf(text, size, "%u x %u, %s", port_window.frame_width, port_window.frame_height, port_window.describe);
+}
 #else
+static void port_window_opening_line(char *text, size_t size)
+{
 	const struct port_window_picture *picture = &port_window.picture;
 	char room[120] = "", filter[32] = "", refresh[64] = "", player[240];
 	if (port_window.scale_auto && port_window.free_width && port_window.free_height)
@@ -513,8 +567,8 @@ static void port_window_opening_line(char *text, size_t size)
 	snprintf(text, size, "%u x %u (scale %u%s%s), %s%s%s%s; %s", picture->area_width, picture->area_height,
 		port_window.scale, room, port_window.fullscreen_at_start ? ", full screen next" : "", port_window.describe, filter,
 		refresh, port_window_title_has_rate() ? ", the game's frame rate in its title" : "", player);
-#endif
 }
+#endif
 
 /* Opens the backend for the first frame, sets up the picture and player controls,
    and reports the result. Returns 1 if the backend opens, even if its window is
@@ -598,13 +652,13 @@ static void port_window_follow(unsigned width, unsigned height)
 	port_window.backend->size(&now_width, &now_height);
 	if (!port_window.fullscreen && now_width == old_width && now_height == old_height)
 	{
-		port_window_limit_scale(width, height, PORT_WINDOW_LARGEST, PORT_WINDOW_LARGEST);
-		port_window_natural_size(width, height, port_window.scale, &new_width, &new_height);
+		port_window_limit_scale(width, height, PORT_WINDOW_LARGEST, PORT_WINDOW_LARGEST, &new_width, &new_height);
 		if (new_width != old_width || new_height != old_height)
 			port_window.backend->resize(new_width, new_height);
 	}
-	/* a window with no inside now (minimised on Windows) cannot say whether the size it had
-	   was the frames': it is asked again at each frame until it is shown */
+	/* Outside full screen, a window with no inside size now (minimized on Windows)
+	   cannot say whether its size matched the old frame. Keep the old frame size
+	   so the next frame of a different size checks again. */
 	if (port_window.fullscreen || (now_width && now_height))
 	{
 		pthread_mutex_lock(&port_window_lock);
@@ -627,6 +681,10 @@ static int port_window_changed(void)
 
 static int port_window_show_frame(const struct port_window_frame *frame, struct port_window_picture *picture)
 {
+#if defined(PORT_ANDROID_APP) || defined(PORT_ANDROID_TEST)
+	if (frame->curve)
+		return port_android_window_show(frame->pixels, frame->width, frame->height, frame->pitch, picture, frame->curve);
+#endif
 	return port_window.backend->show(frame->pixels, frame->width, frame->height, frame->pitch, picture);
 }
 
@@ -648,7 +706,8 @@ static int port_window_frame(const struct port_window_frame *frame)
 	/* the window's size changed in these events (the player, or the full-screen key), or a
 	   part of it was uncovered: the same frame again, so the window does not wait for the
 	   next one */
-	again = port_window_changed() && shown && !closed;
+	/* A restore or a device reset can make the first attempt possible only now. */
+	again = port_window_changed() && !closed;
 	if (again)
 	{
 		shown = port_window_show_frame(frame, &picture);
@@ -668,20 +727,20 @@ static int port_window_frame(const struct port_window_frame *frame)
 	return shown;
 }
 
-int PORT_WINDOW_CALL port_window_present(const void *pixels, unsigned width, unsigned height, unsigned pitch,
-	unsigned format)
+static int port_window_present_frame(const struct port_window_frame *frame, unsigned format)
 {
-	const struct port_window_frame frame = {pixels, width, height, pitch};
+	const unsigned width = frame->width, height = frame->height;
 	int state;
 	if (!port_window_wanted())
 		return 0;
-	if (format != PORT_WINDOW_FORMAT_LINEAR_A && format != PORT_WINDOW_FORMAT_LINEAR_B)
+	if (format != PORT_WINDOW_FORMAT_LINEAR_ARGB8888 && format != PORT_WINDOW_FORMAT_LINEAR_XRGB8888)
 	{
-		port_window_note("a frame of a format the window does not show (only the device's linear 32-bit colour "
+		port_window_note("a frame of a format the window does not show (only the device's linear 32-bit color "
 			"formats) was left out");
 		return 0;
 	}
-	if (!pixels || !width || !height || width > PORT_WINDOW_LARGEST || height > PORT_WINDOW_LARGEST || pitch < width * 4)
+	if (!frame->pixels || !width || !height || width > PORT_WINDOW_LARGEST || height > PORT_WINDOW_LARGEST ||
+		frame->pitch < width * 4)
 		return 0;
 	state = port_window_state();
 	if (state == PORT_WINDOW_OFF)
@@ -693,8 +752,24 @@ int PORT_WINDOW_CALL port_window_present(const void *pixels, unsigned width, uns
 		return 0;
 	if (width != port_window.frame_width || height != port_window.frame_height)
 		port_window_follow(width, height);
-	return port_window_frame(&frame);
+	return port_window_frame(frame);
 }
+
+int PORT_WINDOW_CALL port_window_present(const void *pixels, unsigned width, unsigned height, unsigned pitch,
+	unsigned format)
+{
+	const struct port_window_frame frame = {.pixels = pixels, .width = width, .height = height, .pitch = pitch};
+	return port_window_present_frame(&frame, format);
+}
+
+#if defined(PORT_ANDROID_APP) || defined(PORT_ANDROID_TEST)
+int port_android_present(const void *pixels, unsigned width, unsigned height, unsigned pitch,
+	unsigned format, const struct port_curve *curve)
+{
+	const struct port_window_frame frame = {pixels, width, height, pitch, curve};
+	return port_window_present_frame(&frame, format);
+}
+#endif
 
 int PORT_WINDOW_CALL port_window_answer(void)
 {

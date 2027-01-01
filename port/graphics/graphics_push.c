@@ -41,7 +41,7 @@ DWORD port_push_segment_size = 0x8000;
 /* The game can write one slack region past push_limit. Keep a second
    region beyond that, outside the space port_push_reserve hands out. */
 #define PORT_PUSH_LIMIT_GAP (2 * PORT_PUSH_SLACK_WORDS)
-#define PORT_PUSH_EXTRA_WORDS (4 * PORT_PUSH_SLACK_WORDS)   /* added on creation or growth */
+#define PORT_PUSH_EXTRA_WORDS (4 * PORT_PUSH_SLACK_WORDS)   /* on top of the smallest buffer, and of a request that needs a larger one */
 #define PORT_PUSH_CHECK_WORDS 1u   /* push_buffer_reserve checks one word beyond the request */
 
 int port_push_create(void)
@@ -157,10 +157,12 @@ DWORD volatile *__stdcall port_MakeRequestedSpace(DWORD fallback_size, DWORD req
 	return port_push_request((bytes + 3) / 4, __builtin_return_address(0));
 }
 
-/* D3DDevice_BeginPush(count): push_buffer_draw_vertices asks for count words (fewer
-   than 2048: the begin, the primitive, the inline array's method word,
-   its words and the end), writes them at the pointer it returns and hands
-   back the pointer past them with D3DDevice_EndPush. */
+/* D3DDevice_BeginPush returns room for count words in the push buffer.
+   It returns NULL if the device or buffer is absent or allocation fails.
+   push_buffer_draw_vertices asks for fewer than 2048 words. These hold
+   the begin command, the primitive, the inline array's method word,
+   its values and the end command. The caller writes the words there
+   and passes the pointer just past them to D3DDevice_EndPush. */
 PORT_GFX_EXPORT(D3DDevice_BeginPush, "_D3DDevice_BeginPush@4");
 DWORD *WINAPI port_D3DDevice_BeginPush(DWORD count)
 {
@@ -197,8 +199,9 @@ void __thiscall port_LazySetStateVB(void *device, DWORD value)
 	(void)value;
 }
 
-/* D3DDevice_KickPushBuffer(): 13 game files call it before D3DDevice_IsBusy
-   to start pending work. This device needs no kick. */
+/* D3DDevice_KickPushBuffer does nothing because this device needs no
+   kick to start pending work. The game calls it in 13 files before
+   D3DDevice_IsBusy. */
 PORT_GFX_EXPORT(D3DDevice_KickPushBuffer, "_D3DDevice_KickPushBuffer@0");
 void WINAPI port_D3DDevice_KickPushBuffer(void)
 {
@@ -215,8 +218,9 @@ void WINAPI port_D3DDevice_IsBusy(void)
 	port_memory_changes();
 }
 
-/* D3DDevice_FlushVertexCache(): decal_vertex_cache_get_vertices calls it before it hands
-   out vertex memory it will overwrite; nothing to flush. */
+/* D3DDevice_FlushVertexCache does nothing because this device has no
+   vertex cache to flush. decal_vertex_cache_get_vertices calls it
+   before handing out vertex memory that its caller will overwrite. */
 PORT_GFX_CALL(D3DDevice_FlushVertexCache);
 void WINAPI port_D3DDevice_FlushVertexCache(void)
 {
@@ -226,8 +230,10 @@ void WINAPI port_D3DDevice_FlushVertexCache(void)
    on the caller's thread with the supplied context. In an app, port_app_callback can
    skip the call during shutdown or if it cannot allocate a callback stack.
 
-   exposure_update requests exposure_histogram_read_back when the graphics unit reaches
-   this point in the push buffer. This C callback reads back the histogram texture
+   In measurement modes, exposure_update requests exposure_histogram_read_back every eighth
+   frame starting at zero, when the graphics unit reaches this point in the push buffer.
+   The game's only caller passes reset mode, which skips the callback. This C callback reads the exposure sample
+   texture and builds the histogram
    with the floating-point state saved as in an interrupt's deferred call. */
 PORT_GFX_CALL(D3DDevice_InsertCallback);
 #ifdef PORT_APP
@@ -243,6 +249,18 @@ static void port_app_insert(void *argument)
 	call->callback(call->context);
 }
 #endif
+
+/* Calls the game back. In the app the game's code runs on its own side of the library (port_app_callback). */
+static void port_callback_run(D3DCALLBACK callback, DWORD context)
+{
+#ifdef PORT_APP
+	struct port_insert call = {callback, context};
+	port_app_callback(port_app_insert, &call);
+#else
+	callback(context);
+#endif
+}
+
 void WINAPI port_D3DDevice_InsertCallback(port_d3dcallbacktype type, D3DCALLBACK callback, DWORD context)
 {
 	(void)type;
@@ -251,12 +269,7 @@ void WINAPI port_D3DDevice_InsertCallback(port_d3dcallbacktype type, D3DCALLBACK
 		/* the callback reads what the draws before it drew */
 		port_raster_wait(PORT_STEP_CALLBACK);
 		port_graphics.callbacks++;
-#ifdef PORT_APP
-		struct port_insert call = {callback, context};
-		port_app_callback(port_app_insert, &call);
-#else
-		callback(context);
-#endif
+		port_callback_run(callback, context);
 		/* the callback may have written the memory (graphics_target.h) */
 		port_memory_changes();
 	}
@@ -268,7 +281,7 @@ void WINAPI port_D3DDevice_InsertCallback(port_d3dcallbacktype type, D3DCALLBACK
    count of value words from bit 18, bit 30 when every value goes to the
    one address; graphics_push.h), then its values; a zero word does
    nothing. What the game writes (push_buffer_draw_vertices, effect_sprite_draw_quad,
-   immediate_primitive_end):
+   immediate_primitive_end, immediate_draw_line_strip, visibility_slots_draw):
    - 0x17fc, begin and end: a primitive's kind begins it (push_buffer_draw_vertices
      writes g_push_buffer_primitive_code_table's 1, 2, 5, 8 and 6, the numbers the platform layer
      gives D3DPT_POINTLIST, LINELIST, TRIANGLELIST, QUADLIST and
@@ -279,15 +292,20 @@ void WINAPI port_D3DDevice_InsertCallback(port_d3dcallbacktype type, D3DCALLBACK
      vertex_shader_build_inputs fills and vertex_shader_apply passes to
      D3DDevice_SelectVertexShaderDirect: 16 entries of 16 bytes, the
      third word the format, vertex_element_get_device_type's codes: the type in the low
-     four bits, 2 a float, 0 a colour word's bytes, 4 bytes in order, 1
-     and 5 shorts, 6 three packed parts; the count of parts above it).
+     four bits, 2 a float, 0 a color word's bytes, 4 bytes in order, 1
+     and 5 shorts, 6 three packed parts; the count of parts above it,
+     with a packed vector counting as one).
      The public descriptions of the graphics unit give that order and
      those types; each register's values take a whole number of words.
    - 0x1a00 + register * 16 (four floats, effect_sprite_draw_quad's constant
      inputs), 0x1880 + register * 8 (two floats), 0x1940 + register * 4
      (four bytes in one word, the first the lowest): a register's values,
      as D3DDevice_SetVertexData4f, 2f and 4ub; register 0's last value
-     ends a vertex. */
+     ends a vertex.
+   - 0x17c8 and 0x17cc (PORT_PUSH_REPORT_CLEAR and PORT_PUSH_PIXEL_COUNT),
+     one header with two values from visibility_slots_draw: the first 1
+     clears the pixel count, the second turns the counting on
+     (graphics_visibility.c). */
 
 /* where the reading goes on */
 DWORD *port_push_read;
@@ -362,6 +380,9 @@ static void port_inline_vertex(void)
 	port_push_end_vertex();
 }
 
+/* First method for each group of vertex registers. The stride is the size of one register's data. */
+enum { PORT_PUSH_VERTEX_4F = 0x1a00, PORT_PUSH_VERTEX_2F = 0x1880, PORT_PUSH_VERTEX_4UB = 0x1940 };
+
 static void port_push_method(DWORD method, DWORD value)
 {
 	float f;
@@ -390,16 +411,16 @@ static void port_push_method(DWORD method, DWORD value)
 			port_push_vertex_anew();
 		}
 	}
-	else if (method >= 0x1a00 && method < 0x1b00)
+	else if (method >= PORT_PUSH_VERTEX_4F && method < PORT_PUSH_VERTEX_4F + 16 * PORT_VERTEX_REGISTERS)
 	{
-		DWORD slot = (method - 0x1a00) / 16, part = ((method - 0x1a00) / 4) & 3;
+		DWORD slot = (method - PORT_PUSH_VERTEX_4F) / 16, part = ((method - PORT_PUSH_VERTEX_4F) / 4) & 3;
 		port_graphics.vertex_registers[slot][part] = f;
 		if (slot == 0 && part == 3)
 			port_push_end_vertex();
 	}
-	else if (method >= 0x1880 && method < 0x1900)
+	else if (method >= PORT_PUSH_VERTEX_2F && method < PORT_PUSH_VERTEX_2F + 8 * PORT_VERTEX_REGISTERS)
 	{
-		DWORD slot = (method - 0x1880) / 8, part = ((method - 0x1880) / 4) & 1;
+		DWORD slot = (method - PORT_PUSH_VERTEX_2F) / 8, part = ((method - PORT_PUSH_VERTEX_2F) / 4) & 1;
 		port_graphics.vertex_registers[slot][part] = f;
 		if (part == 1)
 		{
@@ -409,10 +430,10 @@ static void port_push_method(DWORD method, DWORD value)
 				port_push_end_vertex();
 		}
 	}
-	else if (method >= 0x1940 && method < 0x1980)
+	else if (method >= PORT_PUSH_VERTEX_4UB && method < PORT_PUSH_VERTEX_4UB + 4 * PORT_VERTEX_REGISTERS)
 	{
 		/* The sixteen consecutive words hold four bytes each, low byte first. */
-		DWORD slot = method / 4 & 15;
+		DWORD slot = (method - PORT_PUSH_VERTEX_4UB) / 4;
 		port_attribute_read(PORT_ATTRIBUTE_BYTES, 4, (BYTE const *)&value, port_graphics.vertex_registers[slot]);
 		if (slot == 0)
 			port_push_end_vertex();
@@ -429,6 +450,8 @@ static void port_push_method(DWORD method, DWORD value)
 		port_push_words_passed++;
 	}
 }
+
+enum { PORT_PUSH_METHOD_MASK = 0x1ffc };
 
 /* Reads and runs commands in order from a block of total words.
    If a command asks for more values than remain, it uses the remaining values.
@@ -448,14 +471,14 @@ void port_push_words(DWORD const *word, DWORD total)
 			continue;
 		/* a jump or a call, or another unsupported header (the low two bits,
 		   bit 29 or bit 31): the game writes none. The rest of the block is passed over */
-		if ((header & 3) || (header & 0xa0000000u))
+		if (header & PORT_PUSH_UNSUPPORTED)
 		{
 			port_graphics_note("graphics: a push word the device does not follow (a jump) ended a block: counted");
 			port_push_words_passed += (unsigned long)(end - word) + 1;
 			break;
 		}
-		method = header & 0x1ffcu;
-		count = (header >> 18) & 0x7ffu;
+		method = header & PORT_PUSH_METHOD_MASK;
+		count = port_push_word_count(header);
 		same = (header & D3DPUSH_NOINCREMENT_FLAG) != 0;
 		if (count > (DWORD)(end - word))
 			count = (DWORD)(end - word);
@@ -472,7 +495,7 @@ void port_push_run(void)
 	struct port_device_words *device = port_device_words();
 	DWORD *word, *end;
 	static int running;
-	/* (the second thread is given the words, in their order) */
+	/* The second thread has nothing to do here. The queue hands it the words, in their order, through port_push_words. */
 	if (port_second_here())
 		return;
 	/* the window takes its waiting events within a long frame

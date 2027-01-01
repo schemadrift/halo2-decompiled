@@ -9,11 +9,10 @@ import os
 import re
 import signal
 import struct
-import subprocess
 import time
 
-from .common import find_tool, plural
-from .objects import STRONG_TYPES
+from .common import plural
+from .objects import STRONG_TYPES, data_symbols, nm_definitions
 
 
 # At the time limit the threads are read from /proc: what each waits in, and this much of its stack from the stack pointer up,
@@ -22,16 +21,21 @@ THREAD_STACK_BYTES = 16384
 SNAPSHOT_TRIES = 25
 WAITID_POLL_SECONDS = 0.0005
 THREAD_STATE_POLL_SECONDS = 0.002
-# what a thread in one of these 32-bit system calls does, in words
-WAIT_WORDS = {240: "waiting (a futex)", 422: "waiting (a futex)", 267: "sleeping", 407: "sleeping",
-              162: "sleeping", 168: "polling", 414: "polling", 309: "polling", 142: "waiting on files",
-              308: "waiting on files", 413: "waiting on files", 3: "reading", 4: "writing",
-              7: "waiting for a child", 114: "waiting for a child", 256: "waiting on events",
-              29: "paused"}
+# The system calls of a 32-bit x86 program in which a thread waits: their numbers, their names, and what the thread does
+WAIT_CALLS = (
+    (3, "read", "reading"), (4, "write", "writing"), (29, "pause", "paused"),
+    (7, "waitpid", "waiting for a child"), (114, "wait4", "waiting for a child"),
+    (162, "nanosleep", "sleeping"), (267, "clock_nanosleep", "sleeping"), (407, "clock_nanosleep_time64", "sleeping"),
+    (168, "poll", "polling"), (309, "ppoll", "polling"), (414, "ppoll_time64", "polling"),
+    (142, "_newselect", "waiting on files"), (308, "pselect6", "waiting on files"),
+    (413, "pselect6_time64", "waiting on files"), (256, "epoll_wait", "waiting on events"),
+    (240, "futex", "waiting (a futex)"), (422, "futex_time64", "waiting (a futex)"))
+WAIT_WORDS = {number: words for number, _, words in WAIT_CALLS}
 
 
 def linux_thread_state(call, stopped):
-    """Describe a thread by its system call, using the report's wording for a thread stopped while running."""
+    """Describe a thread by its system call. call is None for a thread that was running when it was read,
+    and -1 for one that was stopped while it ran its own code. stopped gives the report's words for the second."""
     if call is None:
         return "running"
     if call == -1:
@@ -40,7 +44,8 @@ def linux_thread_state(call, stopped):
 
 
 def read_thread_ids(pid):
-    """Read thread IDs in directory order, letting a failed scan end stand_still immediately."""
+    """Read the process's thread IDs in directory order. Raises OSError when /proc cannot list them,
+    which ends stand_still at once."""
     return (int(t) for t in os.listdir("/proc/%d/task" % pid))
 
 
@@ -92,7 +97,7 @@ def thread_snapshot(pid, nbytes=THREAD_STACK_BYTES):
 
 
 # The memory map identifies addresses outside the program. Keep the last successful read
-# because /proc loses the map when the process exits.
+# because /proc loses the map when the process exits. MAPS_INTERVAL is in seconds.
 MAPS_INTERVAL = 0.5
 MAPS_RE = re.compile(r"^([0-9a-f]+)-([0-9a-f]+) (\S{4}) ([0-9a-f]+) \S+ \d+\s*(.*)$")
 
@@ -140,11 +145,9 @@ def thread_library_on(tables):
 
 
 def image_exports(image, name):
-    """Whether a program's dynamic symbol table defines a name."""
-    p = subprocess.run([find_tool("nm") or "nm", "-D", "--defined-only", str(image)], capture_output=True,
-                       text=True, errors="replace")
-    for line in p.stdout.splitlines():
-        parts = line.split()
+    """Whether a program's dynamic symbol table defines a name.
+    Check every kind of export afresh. dynamic_symbols caches function names by path across relinks."""
+    for parts in nm_definitions(image, "-D"):
         if parts and parts[-1].split("@")[0] == name:
             return True
     return False
@@ -153,15 +156,22 @@ def image_exports(image, name):
 # port/link/thread_start.c records the kernel thread id and the flags below. port/link/start.cpp
 # calls it for the main thread. THREAD_TABLE_TAKEN counts attempts even after the table fills.
 # Threads started internally by the C library can bypass this table.
+# The flags say who started the thread (THREAD_PORT, THREAD_LIBRARY) or that it is the main one (THREAD_MAIN).
+# THREAD_GIVEN: it has an alternate signal stack, which may already be in place.
+# THREAD_OPENED: it started with a fault signal blocked,
+# and port/link/thread_start.c let the signal in before the thread's own work began.
 THREAD_TABLE, THREAD_TABLE_TAKEN = "port_link_thread_rows", "port_link_thread_rows_taken"
+THREAD_ROW_COUNT = struct.Struct("<I")
 THREAD_ROW = struct.Struct("<iI")
 THREAD_PORT, THREAD_LIBRARY, THREAD_MAIN, THREAD_GIVEN, THREAD_OPENED = 1, 2, 4, 8, 16
 
-# then a bit each, THREAD_BLOCKED << i, for the CENSUS_FAULT_SIGNALS a thread was started with blocked
+# Then a bit each, THREAD_BLOCKED << i, for the CENSUS_FAULT_SIGNALS unblocked at thread start.
+# The main thread records none of these bits.
 THREAD_BLOCKED = 32
 
 # A blocked fault signal can end the process without a handler. A handler can also block its
-# signal briefly. Read the mask again to distinguish a lasting block from a temporary one.
+# signal briefly. Read the mask again to distinguish a lasting block from a temporary one:
+# at most CENSUS_MASK_READS times in all, CENSUS_MASK_GAP seconds apart.
 CENSUS_MASK_READS, CENSUS_MASK_GAP = 5, 0.01
 CENSUS_FAULT_SIGNALS = ((int(signal.SIGSEGV), "a bad address"), (int(signal.SIGBUS), "a bus error"),
                  (int(signal.SIGILL), "an illegal instruction"), (int(signal.SIGFPE), "an arithmetic fault"))
@@ -170,50 +180,50 @@ CENSUS_FAULT_SIGNALS = ((int(signal.SIGSEGV), "a bad address"), (int(signal.SIGB
 def thread_table(image):
     """Where a program's threads' table lies: {address, rows (how many it has room for), taken (its counter's address)}, or
     None."""
-    p = subprocess.run([find_tool("nm") or "nm", "-S", str(image)], capture_output=True, text=True,
-                       errors="replace")
-    got = {}
-    for line in p.stdout.splitlines():
-        parts = line.split()
-        if len(parts) == 4 and parts[3] in (THREAD_TABLE, THREAD_TABLE_TAKEN):
-            got[parts[3]] = (int(parts[0], 16), int(parts[1], 16))
+    got = {name: (address, size) for address, size, name in data_symbols(image)
+           if name in (THREAD_TABLE, THREAD_TABLE_TAKEN)}
     if THREAD_TABLE not in got or THREAD_TABLE_TAKEN not in got:
         return None
-    return {"address": got[THREAD_TABLE][0], "rows": got[THREAD_TABLE][1] // THREAD_ROW.size,
-            "taken": got[THREAD_TABLE_TAKEN][0]}
+    address, size = got[THREAD_TABLE]
+    taken, _ = got[THREAD_TABLE_TAKEN]
+    return {"address": address, "rows": size // THREAD_ROW.size, "taken": taken}
 
 
-def thread_census(pid, table=None):
-    """Reports who started each live thread when known and which fault signals it blocks.
-    In threads, blocked lists signals blocked in every successful read, passing those blocked in only some.
-    flags holds the thread's table bits or None. taken counts attempted rows or is None.
-    read is the number of distinct positive thread IDs read from the table."""
-    rows, taken = {}, None
-    if table:
-        try:
-            with open("/proc/%d/mem" % pid, "rb") as mem:
-                mem.seek(table["taken"])
-                taken = struct.unpack("<I", mem.read(4))[0]
-                n = min(taken, table["rows"])
-                mem.seek(table["address"])
-                data = mem.read(n * THREAD_ROW.size) if n else b""
-            for i in range(len(data) // THREAD_ROW.size):
-                tid, flags = THREAD_ROW.unpack_from(data, i * THREAD_ROW.size)
-                if tid > 0:
-                    rows[tid] = flags
-        except (OSError, ValueError, OverflowError, struct.error):
-            taken, rows = None, {}
+def read_thread_table(pid, table):
+    """Return flags by thread ID and the attempted row count, or ({}, None) if the table is unavailable."""
+    if not table:
+        return {}, None
+    try:
+        with open("/proc/%d/mem" % pid, "rb") as mem:
+            mem.seek(table["taken"])
+            taken, = THREAD_ROW_COUNT.unpack(mem.read(THREAD_ROW_COUNT.size))
+            n = min(taken, table["rows"])
+            mem.seek(table["address"])
+            data = mem.read(n * THREAD_ROW.size) if n else b""
+    except (OSError, ValueError, OverflowError, struct.error):
+        return {}, None
+    rows = {}
+    for i in range(len(data) // THREAD_ROW.size):
+        tid, flags = THREAD_ROW.unpack_from(data, i * THREAD_ROW.size)
+        if tid > 0:
+            rows[tid] = flags
+    return rows, taken
 
-    def faults_blocked(tid):
-        try:
-            with open("/proc/%d/task/%d/status" % (pid, tid)) as f:
-                status = f.read()
-        except OSError:
-            return None
-        m = re.search(r"^SigBlk:\s*([0-9a-fA-F]+)", status, re.M)
-        mask = int(m.group(1), 16) if m else 0
-        return set(n for n, _ in CENSUS_FAULT_SIGNALS if mask >> (n - 1) & 1)
 
+def read_blocked_signals(pid, tid):
+    """Return the fault signals blocked by this thread, or None if its status cannot be read."""
+    try:
+        with open("/proc/%d/task/%d/status" % (pid, tid)) as f:
+            status = f.read()
+    except OSError:
+        return None
+    match = re.search(r"^SigBlk:\s*([0-9a-fA-F]+)", status, re.M)
+    mask = int(match.group(1), 16) if match else 0
+    return {n for n, _ in CENSUS_FAULT_SIGNALS if mask >> (n - 1) & 1}
+
+
+def read_live_threads(pid, rows):
+    """Collect the name, table flags and first signal mask for each thread with a readable name and status."""
     threads = {}
     for tid in thread_ids(pid):
         try:
@@ -221,24 +231,39 @@ def thread_census(pid, table=None):
                 name = f.read().strip()
         except OSError:
             continue
-        first = faults_blocked(tid)
+        first = read_blocked_signals(pid, tid)
         if first is None:
             continue
         threads[tid] = {"name": name, "blocked": first, "seen": set(first), "flags": rows.get(tid)}
+    return threads
+
+
+def classify_thread_masks(pid, threads):
+    """Recheck threads while any fault signal has stayed blocked through every successful reading."""
     for _ in range(CENSUS_MASK_READS - 1):
         again = [tid for tid, t in threads.items() if t["blocked"]]
         if not again:
             break
         time.sleep(CENSUS_MASK_GAP)
         for tid in again:
-            got = faults_blocked(tid)
+            got = read_blocked_signals(pid, tid)
             if got is not None:
                 threads[tid]["blocked"] &= got
                 threads[tid]["seen"] |= got
     for t in threads.values():
-        seen = t.pop("seen")
-        t["passing"] = [n for n, _ in CENSUS_FAULT_SIGNALS if n in seen and n not in t["blocked"]]
+        intermittent = t.pop("seen") - t["blocked"]
+        t["intermittently_blocked"] = [n for n, _ in CENSUS_FAULT_SIGNALS if n in intermittent]
         t["blocked"] = [n for n, _ in CENSUS_FAULT_SIGNALS if n in t["blocked"]]
+
+
+def thread_census(pid, table=None):
+    """Report who started each live thread when known and which fault signals it blocks.
+    blocked lists signals blocked in every successful read, intermittently_blocked those blocked in only some.
+    flags holds the thread's table bits or None. taken counts attempted rows or is None.
+    read is the number of distinct positive thread IDs read from the table."""
+    rows, taken = read_thread_table(pid, table)
+    threads = read_live_threads(pid, rows)
+    classify_thread_masks(pid, threads)
     return {"pid": pid, "threads": threads, "taken": taken, "read": len(rows)}
 
 
@@ -262,9 +287,9 @@ def census_thread_words(census, tid):
     names = dict(CENSUS_FAULT_SIGNALS)
     blocked = "blocks %s" % ", ".join(names[n] for n in t["blocked"]) if t["blocked"] else \
         "lets the fault signals in"
-    if t.get("passing"):
+    if t.get("intermittently_blocked"):
         blocked += " (%s blocked in a read of its mask but not in every one: a handler of it running then)" % \
-            ", ".join(names[n] for n in t["passing"])
+            ", ".join(names[n] for n in t["intermittently_blocked"])
     if census.get("taken") is None:
         # no threads' table read: whose it is, and its stack, not known
         return "named %s; %s" % (t["name"] or "(none)", blocked)
@@ -329,13 +354,13 @@ def census_summary(census):
     opened = [t["flags"] for t in threads.values() if t["flags"] is not None and t["flags"] & THREAD_OPENED]
     shapes = collections.Counter(startup_signals(flags) for flags in opened)
     taken = census.get("taken")
-    passing = sum(1 for t in threads.values() if t.get("passing"))
+    intermittently_blocked = sum(1 for t in threads.values() if t.get("intermittently_blocked"))
     return "%d threads at the time limit: %s; %d started with a fault signal blocked and let in at their " \
         "beginning%s;%s the threads' table: %d row%s attempted" % (
             len(threads), ", ".join(parts), len(opened), " (%s)" % "; ".join(
                 "%d blocking %s" % (n, shape) for shape, n in shapes.most_common()) if opened else "",
             " %d with a fault signal blocked in some successful reads of its mask but not all " \
-            "(a handler of it running then);" % passing if passing else "", taken, plural(taken))
+            "(a handler of it running then);" % intermittently_blocked if intermittently_blocked else "", taken, plural(taken))
 
 
 # In /proc/<pid>/task/<tid>/stat the single state letter follows the final ") " of the thread name.

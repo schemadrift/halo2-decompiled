@@ -1,9 +1,13 @@
-"""Every link in the guides leads somewhere: in the pages at the top of the repository, in docs/ and in port/. So does
-every page that the port's programs and scripts name with its heading.
+"""Run python3 -m pytest -q tests/test_links.py from the repository root.
 
-A link is looked at when it names a file or a folder here, a heading of a page (the part behind #), or one of this
-repository's files by its address on GitHub. Other addresses are left alone, so the test needs no network. A file that
-git ignores counts as missing: nobody else has it."""
+Check links from Markdown pages at the root and under docs/, port/, src/,
+include/, tools/ and tests/. For a local link or a GitHub file link to main, check the path and
+any Markdown heading after #. Also check quoted headings in port code.
+
+The test uses Git's file list. An untracked file can satisfy a link locally
+and be missing on GitHub. Check git status before pushing. Check links in
+.github/ templates and external links separately.
+"""
 
 import html
 import posixpath
@@ -20,15 +24,15 @@ def without_fences(page):
 
 
 def links_of(page):
-    """The targets of the page's links, in Markdown and in HTML. What stands in code is none."""
+    """Find Markdown and HTML link targets outside code spans and fenced examples."""
     page = re.sub(r"`[^`\n]*`", "", without_fences(page))
     targets = re.findall(r"\]\(\s*<?([^)\s>]+)", page) + re.findall(r'(?:href|src)="([^"]+)"', page)
     return [html.unescape(target) for target in targets]
 
 
 def anchors_of(page):
-    """The words behind # by which GitHub finds each heading: small letters, a hyphen for each space, no other signs,
-    and -1, -2 behind the second and the third heading of one name. A name given in HTML counts too."""
+    """Return the anchors used after # in GitHub links. Lowercase headings, replace spaces with hyphens and keep
+    underscores. Append -1, -2 and so on to repeated anchors. Include HTML ids and names too."""
     anchors, seen = set(re.findall(r'(?:id|name)="([^"]+)"', page)), {}
     for heading in re.findall(r"(?m)^#{1,6} (.+)", without_fences(page)):
         words = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", heading.strip()).lower()
@@ -40,7 +44,7 @@ def anchors_of(page):
 
 def broken_links(pages, files):
     """A line for each link in PAGES, {name: text}, that leads nowhere. FILES names every file that is there."""
-    places = set(files) | {str(folder) for name in files for folder in Path(name).parents}
+    places = set(files) | {folder.as_posix() for name in files for folder in Path(name).parents}
     broken = []
     for name, page in pages.items():
         for target in links_of(page):
@@ -64,7 +68,8 @@ def test_every_link_of_the_guides_leads_somewhere():
                             check=True).stdout.splitlines()
     files = [name for name in listed if (ROOT / name).is_file()]
     pages = {name: (ROOT / name).read_text(encoding="utf-8") for name in files if name.endswith(".md")}
-    guides = [name for name in pages if "/" not in name or name.startswith(("docs/", "port/"))]
+    guides = [name for name in pages if "/" not in name or
+              name.startswith(("docs/", "port/", "src/", "include/", "tools/", "tests/"))]
     assert "port/README.md" in guides and sum(len(links_of(pages[name])) for name in guides) > 500
     broken = [line for line in broken_links(pages, files) if line.split(":")[0] in guides]
     assert not broken, "\n" + "\n".join(broken)
@@ -81,8 +86,8 @@ def named_headings(source):
 
 
 def has_heading(file, page, heading):
-    """Whether a page that a file names has the heading. The name goes from the top of the repository, or from a folder that
-    the file is in, the nearest that has such a page."""
+    """Whether a page that a file names has a heading that starts with the given text. The name goes from the top
+    of the repository, or from a folder that the file is in, the nearest that has such a page."""
     found = next((folder / page for folder in file.parents if folder.is_relative_to(ROOT) and (folder / page).is_file()), None)
     return bool(found and re.search(r"(?m)^#+ " + re.escape(heading), found.read_text(encoding="utf-8")))
 

@@ -67,10 +67,10 @@ unsigned long port_copy_length(const char *path)
 
 /* the game's header of a map, at the start of a copy: written last, so one of
    zeros is no copy to the game (cache_files_open_slots,
-   src/cache_file_reads.cpp) */
+   src/maps/cache_file_reads.cpp) */
 #define PORT_COPY_HEADER 0x800
 /* what a copy's header has of its own beside the map's: the map's path, and
-   when the copy was last used (s_copy_header_view, include/cache_copy_globals.h) */
+   when the game made the copy (s_copy_header_view, include/maps/cache_copy_globals.h) */
 #define PORT_COPY_PATH 0x20
 #define PORT_COPY_PATH_SIZE 0x100
 #define PORT_COPY_USED 0x14c
@@ -117,7 +117,7 @@ static int port_copy_header(const char *path, char *host_path, char *header)
 }
 
 /* Invalidates copies whose headers differ from their source maps' headers
-   apart from the path and time of last use. Keeps the copy if either header
+   apart from the path and copy time. Keeps the copy if either header
    cannot be read in full or lacks the "daeh" signature.
    The game identifies a cached map by its path alone (cache_file_find).
    A player can replace a map at the same path with one in another language. */
@@ -144,13 +144,14 @@ static void port_copies_compare(void)
 }
 
 /* Normally discards the menu copy at startup to match the console's opening.
-   Without a copy, map_request_and_wait in src/loading.cpp plays the film while the menu loads.
-   Three seconds of black, the fade and the music follow the film. With a copy, the menu opens
-   first and the fade and music start behind the film that main_play_intro_movie plays in
-   src/main_requests.cpp.
+   Without a copy, map_copy_request_by_mode in src/maps/loading.cpp plays the film while the menu loads.
+   Three seconds of black, the fade and the music follow the film. With a copy, the menu's map
+   already runs behind the film that main_play_intro_movie plays in src/main/main_requests.cpp, so the
+   black and the fade can be over before the film is. The title and the music still wait for its end.
 
    Level copies stay so the game need not copy them again before the player can skip an opening
-   scene. HALO2_PORT_KEEP_COPIES keeps the menu copy for repeated tests unless its value is "0". */
+   scene. A nonempty HALO2_PORT_KEEP_COPIES value other than "0" skips the menu reset for repeated tests.
+   The header comparison still applies. */
 static void port_menu_copy_empty(void)
 {
 	const char *keep = port_setting("HALO2_PORT_KEEP_COPIES");
@@ -179,24 +180,30 @@ void port_copies_start(void)
      free than all six may take, the last ones get no file, and the game
      calls the disc dirty.
 
-   There the file stays as long as what was written to it, and the runtime
-   keeps the length that the game gave it: as its size, and as zeros for a
-   read behind its end. */
+   The runtime defers allocation only when a short copy is extended to its
+   expected length and port_length_costs says that extension is costly.
+   On Windows this means FAT or too little space for all six copies. Elsewhere
+   the runtime tries a small extension first. When allocation is deferred,
+   reads between the actual and reported lengths return zeros. */
 
 /* longer than a cluster of any stick, which is given to a file whole */
 #define PORT_ROOM_TRIAL 0x100000
 
 /* Returns 1 if the runtime should keep the copy's extra length in memory
-   to save disk space. On Windows it checks the file system and the space
-   for all the copies. On Linux it tries to extend the file. It returns 1
-   if the disk is full or if the extension uses at least half its length
-   in disk space and the original file size is restored. */
+   to save disk space. */
+#ifdef _WIN32
+/* Asks the file system, and whether the disk has space for all the copies. */
 static int port_length_costs(int descriptor, off_t size)
 {
-#ifdef _WIN32
 	(void)size;
 	return port_host_disk_fills_room(descriptor) || !port_copies_fit();
+}
 #else
+/* Tries to extend the file. The length costs if the disk is full, or if the
+   extension uses at least half its length in disk space and the original
+   file size is restored. */
+static int port_length_costs(int descriptor, off_t size)
+{
 	enum { BYTES_PER_STAT_BLOCK = 512 };
 	struct stat before, after;
 	int fills;
@@ -207,8 +214,8 @@ static int port_length_costs(int descriptor, off_t size)
 	fills = fstat(descriptor, &after) == 0 &&
 		(int64_t)(after.st_blocks - before.st_blocks) * BYTES_PER_STAT_BLOCK >= PORT_ROOM_TRIAL / 2;
 	return ftruncate(descriptor, size) == 0 && fills;
-#endif
 }
+#endif
 
 /* Records the expected length of a short map copy from an earlier run.
    Otherwise the game treats the length as an error, empties this file
@@ -258,7 +265,7 @@ DWORD port_promised_read(struct port_file *file, char *buffer, DWORD size)
    thread would be unable to read textures, sounds or checkpoints meanwhile.
 
    A background thread flushes the copy in batches. Bytes written during a
-   flush count towards the next batch. The further the writer gets ahead of
+   flush count toward the next batch. The further the writer gets ahead of
    the disk, the longer it waits for the current flush.
 
    If the game itself is waiting, let the file thread resume work while the
@@ -283,16 +290,17 @@ static pthread_cond_t port_flusher_asked = PTHREAD_COND_INITIALIZER, port_flushe
 static struct port_file *port_flusher_file; /* the file it flushes, held by its handle, or NULL */
 static HANDLE port_flusher_handle;
 static int port_flusher_discard; /* its failure is not the next copy's: a write of this one failed before, or the file has a new opening */
-static int port_flusher_closes = -1; /* the opening it flushes, once the file has another one (port_behind_move) */
+static int port_flusher_closes = -1; /* the old opening that the thread still flushes and then closes, once port_behind_move has given the file another one; -1: none */
 static int port_flusher_state; /* 0 not begun, 1 runs, -1 the host gave no thread */
 
-/* Reports a flush failure to the drive and saves the error for the next
-   write. If a write has already failed and the copy is abandoned, report
-   the background flush error without saving it for the next copy.
+/* Reports a failed flush to port_drive_fault and saves the error for the
+   next write. The error of a background flush is not saved while
+   port_flusher_discard is set: a write of the same copy has failed already, or
+   the file has a new opening.
 
    The game ignores the result of a flush. On the console the write of the
    lost piece fails. Here port_WriteFile fails the next write so the game
-   copies the map again. */
+   requests another copy unless it has reached its failure limit. */
 static void port_flush_failed(struct port_file *file, int e, int background_flush)
 {
 	pthread_mutex_lock(&port_flusher_lock);
@@ -324,8 +332,9 @@ static void *port_flusher(void *unused)
 		e = port_file_flush(beside);
 		if (e)
 			port_flush_failed(file, e, 1);
-		/* first, so that a file closed after the wait for this is closed at
-		   once: Windows deletes no open one */
+		/* The handle is dropped before port_flusher_done is signaled. The game may close the file right after its wait
+		   for this flush. With the handle still held the host's file would stay open, which can delay deletion on
+		   Windows. */
 		port_handle_drop(handle);
 		pthread_mutex_lock(&port_flusher_lock);
 		if (port_flusher_closes >= 0)
@@ -337,21 +346,23 @@ static void *port_flusher(void *unused)
 	return NULL;
 }
 
-/* Returns the descriptor by which an unbuffered file is flushed beside the game. */
+#ifdef _WIN32
+/* Opens the file again for the flushes beside the game. Windows handles one call at a time on an open file, so a write
+   would otherwise wait for the flush. If this open fails, the writer flushes the file itself when enough bytes have come
+   together (port_behind_add). */
 int port_behind_open(const char *host_path, int descriptor)
 {
-#ifdef _WIN32
-	/* Open the file again for background flushes. Windows handles one call
-	   at a time on an open file, so a write would otherwise wait for the
-	   flush. If this open fails, the writer handles flushes itself when
-	   enough bytes accumulate (port_behind_add). */
 	(void)descriptor;
 	return open(host_path, O_RDWR | O_CLOEXEC);
+}
 #else
+/* On other systems the file's own descriptor will do. */
+int port_behind_open(const char *host_path, int descriptor)
+{
 	(void)host_path;
 	return descriptor;
-#endif
 }
+#endif
 
 /* Returns 1 if the background flush thread is running.
    The first call tries to start it. Later calls do not retry a failed start.
@@ -437,12 +448,12 @@ void port_behind_add(HANDLE handle, struct port_file *file, DWORD size)
 void port_behind_move(struct port_file *file, int descriptor)
 {
 	const int before = file->descriptor, beside = file->beside;
-	int flusher_closes_it;
+	int flusher_closes_beside;
 	pthread_mutex_lock(&port_flusher_lock);
 	/* a flush of the old opening may take long: its thread closes that one. If the flush fails, the player hears of it,
 	   and the new opening does not count it as its own (port_flush_failed) */
-	flusher_closes_it = port_flusher_file == file && port_flusher_closes < 0;
-	if (flusher_closes_it)
+	flusher_closes_beside = port_flusher_file == file && port_flusher_closes < 0;
+	if (flusher_closes_beside)
 	{
 		port_flusher_closes = beside;
 		port_flusher_discard = 1;
@@ -453,9 +464,9 @@ void port_behind_move(struct port_file *file, int descriptor)
 	file->behind = 0;
 	file->owed = 0;
 	pthread_mutex_unlock(&port_flusher_lock);
-	if (beside >= 0 && beside != before && !flusher_closes_it)
+	if (beside >= 0 && beside != before && !flusher_closes_beside)
 		close(beside);
-	if (beside != before || !flusher_closes_it)
+	if (beside != before || !flusher_closes_beside)
 		close(before);
 }
 

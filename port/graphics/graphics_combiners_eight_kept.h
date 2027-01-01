@@ -1,16 +1,21 @@
 /* port/graphics/graphics_combiners_eight_kept.h: the programs for eight pixels
-   kept from draw to draw. A part of graphics_combiners_eight.c. */
+   kept from draw to draw. A part of graphics_combiners_eight.c.
+   Start at port_mix_key_of, which builds the key of a draw's program.
+   port_mix_find looks the key up and port_mix_remember keeps a new program.
+   port_mix_of in graphics_combiners_eight.c calls all three. */
 
 /* Cache compiled programs across draws. The key records the draw's inputs to
-   port_mix_make, including constants by value, but omits the program form
-   and region size. A lookup compares the full key and skips entries
-   another thread holds.
+   port_mix_make, including constants by value, but omits the region size.
+   It includes the form (a list or machine code), since one run can have both:
+   once the host has refused a thread memory for code, all later programs are
+   lists (port_code_region), while kept ones may be code already. A lookup
+   compares the full key and skips entries another thread holds.
 
    An entry with zero bytes records a draw that needs the four-pixel
    combiners. HALO2_PORT_PIXEL_WIDE=check rebuilds each cache hit and
    compares both the program bytes and the description in port_mix_made. */
 #define PORT_MIX_KEPT_SETS 128
-#define PORT_MIX_KEPT_WAYS 2
+#define PORT_MIX_KEPT_WAYS 2   /* entries in a set. It must stay 2: the code finds the other entry as 1 - i */
 #define PORT_MIX_KEY_WORDS 1022
 #define PORT_MIX_KEPT_BYTES 8128
 
@@ -37,10 +42,14 @@ static unsigned long port_mix_kept_asked, port_mix_kept_found, port_mix_kept_che
 
 struct port_mix_key
 {
+	/* Once the count stops, later writes land in the extra word. This keeps
+	   each append in the draw free of a branch. The extra word is never hashed. */
 	uint32_t word[PORT_MIX_KEY_WORDS + 1];
 	unsigned count;
 };
 
+/* Append a word to the key. The count stops at PORT_MIX_KEY_WORDS. A key with that
+   count is too long, so port_mix_find and port_mix_remember do not use it. */
 static inline __attribute__((always_inline)) void port_mix_key_word(struct port_mix_key *k, uint32_t word)
 {
 	k->word[k->count] = word;
@@ -87,7 +96,7 @@ static inline __attribute__((always_inline)) void port_mix_append_textures(struc
 		if (!(plan->wide_zero & (1u << (PORT_REG_T0 + i))))
 		{
 			port_mix_key_word(k, modes[i] | (plan->alike & (1u << i) ? 0x100u : 0));
-			port_mix_key_word(k, (uint32_t)plan->textures[i].grey << 1 | (uint32_t)!!plan->textures[i].alpha_one |
+			port_mix_key_word(k, (uint32_t)plan->textures[i].gray << 1 | (uint32_t)!!plan->textures[i].alpha_one |
 				(uint32_t)plan->textures[i].signs << 4);
 			for (part = 0; part < 4 && (plan->alike & (1u << i)); part++)
 				port_mix_key_number(k, plan->alike_value[i][part]);
@@ -143,7 +152,7 @@ static inline __attribute__((always_inline)) void port_mix_append_final(struct p
 {
 	int j, part;
 	port_mix_key_slot(k, plan, plan->g_slot, plan->g_lane);
-	for (j = 0; j < 6; j++)
+	for (j = 0; j < PORT_FINAL_INPUTS; j++)
 	{
 		struct port_plan_final_input in = plan->final[j];
 		port_mix_key_word(k, (uint32_t)in.kind | (uint32_t)in.slot << 8 | (uint32_t)in.alpha << 16 |
@@ -160,9 +169,10 @@ static inline __attribute__((always_inline)) void port_mix_append_final(struct p
 }
 
 /* Build the key in the order used to hash and compare cached programs. */
-static void port_mix_key_of(struct port_mix_key *k, struct port_pixel_plan const *plan, DWORD const *modes)
+static void port_mix_key_of(struct port_mix_key *k, struct port_pixel_plan const *plan, DWORD const *modes, int form)
 {
 	k->count = 0;
+	port_mix_key_word(k, (uint32_t)form);
 	port_mix_append_draw_flags(k, plan);
 	port_mix_append_textures(k, plan, modes);
 	port_mix_append_stages(k, plan);
@@ -227,6 +237,9 @@ static void port_mix_remember(struct port_mix_set *set, struct port_mix_key cons
 	__atomic_store_n(&into->busy, 0, __ATOMIC_RELEASE);
 }
 
+/* so many checked programs go by between two lines of the check in the log */
+enum { PORT_MIX_CHECKS_PER_REPORT = 65536 };
+
 /* the check: a kept program written again and compared, leaving the new
    program and description in place */
 static void port_mix_check(struct port_pixel_plan const *plan, DWORD const *modes, unsigned char *region, size_t bytes,
@@ -242,6 +255,6 @@ static void port_mix_check(struct port_pixel_plan const *plan, DWORD const *mode
 	checked = __atomic_add_fetch(&port_mix_kept_checked, 1, __ATOMIC_RELAXED);
 	if (checked == 1)
 		atexit(port_mix_kept_last_report);
-	if (!(checked & 0xffff))
+	if (checked % PORT_MIX_CHECKS_PER_REPORT == 0)
 		port_mix_kept_report("");
 }

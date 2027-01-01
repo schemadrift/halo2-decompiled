@@ -12,8 +12,9 @@
    own size call, as the window system's would be, and the full-screen
    switch through its keys in the event queue; the picture and its bars
    are checked against the rule docs/picture.md gives for them, worked out here
-   again. One mode a run, the first argument (README.md, "Tests", has a table of
-   them); each check prints "PASS <part> <what>" or "FAIL <part> <what>".
+   again. One mode a run, the first argument: g_modes, run_mode and main
+   have them all, and README.md, "Tests", says what most of them check.
+   Each check prints "PASS <part> <what>" or "FAIL <part> <what> (line <number>)".
 
    Start at main. It handles the library checks and the tests that need
    no working window. It passes the other modes to run_mode, which finds
@@ -53,7 +54,9 @@ extern "C" host_handler __cdecl host_signal(int number, host_handler handler) __
    the calls wrapped by the linker: test.py) */
 extern "C" void __cdecl window_test_calls(unsigned long *clock_reads, unsigned long *lock_takings);
 
-/* a notch as a backend hands it on, and the library backend's 2-D renderer, for tests (window_backend.h) */
+/* Calls of window_backend.h that the tests use: a notch of the wheel as a backend hands it on, the name of the
+   library backend's 2-D renderer, and the read-back of the frames it drew. They are written out here with __cdecl
+   because that header names no calling convention, and this file's default is fast call (test.py). */
 extern "C" void __cdecl port_window_on_wheel(int steps);
 extern "C" const char *__cdecl port_window_library_renderer(void);
 extern "C" void __cdecl port_window_library_keep_drawn(int on);
@@ -124,7 +127,7 @@ static unsigned int (__cdecl *g_window_flags)(void *window);
 static int (__cdecl *g_usable)(int display, library_rect *rect);
 static int (__cdecl *g_screen_saver_on)(void);
 /* the window hidden and shown again, as the window system would (the
-   test's drivers cannot minimise a window; hidden is the same to the
+   test's drivers cannot minimize a window; hidden is the same to the
    window) */
 static void (__cdecl *g_hide)(void *window);
 static void (__cdecl *g_show)(void *window);
@@ -156,9 +159,17 @@ static bool load_library()
 	return g_push && g_window_from_id && g_window_surface && g_set_size && g_desktop_mode && g_window_flags;
 }
 
+/* Read the size and refresh rate of the test driver's only display. */
+static library_mode desktop_mode()
+{
+	library_mode mode = {};
+	g_desktop_mode(0, &mode);
+	return mode;
+}
+
 /* whether SDL 2 is only a layer over SDL 3 here, as on newer Linux systems: its version's third number is 50 or more
    then. Its software renderer misses the first change of the window's size */
-static bool made_on_3()
+static bool library_is_layer_over_sdl3()
 {
 	void (__cdecl *ask)(unsigned char *version) = 0;
 	unsigned char version[3] = { 0, 0, 0 };
@@ -182,6 +193,13 @@ static void push_key(int position, bool down)
 	event.key.pressed = down ? 1 : 0;
 	event.key.position = position;
 	push(&event);
+}
+
+/* Queue a complete key press between reads. */
+static void push_key_tap(int position)
+{
+	push_key(position, true);
+	push_key(position, false);
 }
 
 static void push_button(int button, bool down)
@@ -211,7 +229,7 @@ static void push_motion(int dx, int dy)
 static void push_wheel(int y)
 {
 	library_event event;
-	if (made_on_3())
+	if (library_is_layer_over_sdl3())
 	{
 		port_window_on_wheel(y);
 		return;
@@ -268,29 +286,6 @@ static void *test_window()
 	return g_window_from_id(status.window_id);
 }
 
-/* the window's surface against the frame, each frame pixel scale x scale;
-   the pixels that differ, or -1 when the surface cannot be read or is the wrong size */
-static long compare_window(unsigned int width, unsigned int height, unsigned int pitch, unsigned int scale)
-{
-	void *window = test_window();
-	library_surface *surface = window ? g_window_surface(window) : 0;
-	if (!surface || !surface->pixels || !surface->format ||
-		(surface->format->format != LIBRARY_XRGB32 && surface->format->format != LIBRARY_ARGB32))
-		return -1;
-	if ((unsigned int)surface->width != width * scale || (unsigned int)surface->height != height * scale)
-		return -1;
-	long wrong = 0;
-	for (unsigned int y = 0; y < height * scale; y++)
-		for (unsigned int x = 0; x < width * scale; x++)
-		{
-			const unsigned char *s = (const unsigned char *)surface->pixels + y * surface->pitch + x * 4;
-			const unsigned char *f = g_frame + (y / scale) * pitch + (x / scale) * 4;
-			if (s[0] != f[0] || s[1] != f[1] || s[2] != f[2])
-				wrong++;
-		}
-	return wrong;
-}
-
 static bool library_mapped()
 {
 	/* the program's own map of its memory: the library's file among it? */
@@ -324,10 +319,11 @@ static bool read_pad(HANDLE pad)
 	return SUCCEEDED(XInputGetState(pad, &g_state));
 }
 
-static bool analog_is(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7)
+static bool analog_is(int a, int b, int x, int y, int black, int white, int left_trigger, int right_trigger)
 {
-	const BYTE *b = g_state.Gamepad.bAnalogButtons;
-	return b[0] == a0 && b[1] == a1 && b[2] == a2 && b[3] == a3 && b[4] == a4 && b[5] == a5 && b[6] == a6 && b[7] == a7;
+	const BYTE *buttons = g_state.Gamepad.bAnalogButtons;
+	return buttons[0] == a && buttons[1] == b && buttons[2] == x && buttons[3] == y &&
+		buttons[4] == black && buttons[5] == white && buttons[6] == left_trigger && buttons[7] == right_trigger;
 }
 
 static bool sticks_are(int lx, int ly, int rx, int ry)
@@ -350,7 +346,7 @@ static void start_input()
 static int present_test_frame()
 {
 	make_frame(320, 240, 320 * 4, 9);
-	return port_window_present(g_frame, 320, 240, 320 * 4, PORT_WINDOW_FORMAT_LINEAR_A);
+	return port_window_present(g_frame, 320, 240, 320 * 4, PORT_WINDOW_FORMAT_LINEAR_ARGB8888);
 }
 
 /* Present a frame to open the window and open its gamepad for the game.
@@ -442,6 +438,8 @@ static bool run_mode(const char *mode, int words, char **word)
 		mode_walk(word[0], word[1]);
 	else if (test_same(mode, "aim") && words > 0)
 		mode_aim(test_same(word[0], "1"));
+	else if (test_same(mode, "aim-zoom") && words > 1)
+		mode_aim_zoom(test_same(word[0], "1"), decimal_argument(word[1]) / 10.0);
 	else if (test_same(mode, "scale-auto") && words > 1)
 		mode_scale_auto(word[0], word[1]);
 	else if (test_same(mode, "close") || test_same(mode, "quit"))
@@ -462,7 +460,7 @@ int main(int argc, char **argv)
 	{
 		/* what this host has, for test.py */
 		if (test_same(mode, "library"))
-			printf("LIBRARY %s\n", !load_library() ? "no" : made_on_3() ? "yes, made on version 3" : "yes");
+			printf("LIBRARY %s\n", !load_library() ? "no" : library_is_layer_over_sdl3() ? "yes, made on version 3" : "yes");
 		else
 			printf("ACCELERATES %s\n", library_accelerates() ? "yes" : "no");
 		return 0;

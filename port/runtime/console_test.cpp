@@ -7,7 +7,7 @@
    save signatures (saved_preferences.cpp, saved_game_file_tasks.cpp). The last check leaves through the dashboard, which
    ends the program, with launch data for the online menu as
    xbox_open_system_menu fills it; the runtime's line about it on the standard
-   error is test.py's to check.
+   error is output_checks.py's to check.
 
    Start at main for the order of the tests. The tests on u: create, list,
    delete and order saves. Those on w: run out of open files or have two
@@ -62,9 +62,10 @@ static bool starts_with(const char *text, const char *prefix)
 	return true;
 }
 
-/* with no variable that names a language: on Windows, which sets none, the
-   language its own windows are in (test.py has one run on a German
-   Windows); on Linux English */
+/* Checks the language the game gets when no environment variable names one.
+   Linux defaults to English. Windows normally sets no language variable,
+   so the game uses the user's Windows display language if it supports it.
+   Otherwise it uses English. test.py includes a run under Wine with a German locale. */
 static void host_language_check()
 {
 #ifdef __ELF__
@@ -219,7 +220,6 @@ static long flushes;
 static int flush_error; /* what the next one fails with */
 extern "C" int __cdecl unlinkat(int folder, const char *path, int flags);
 extern "C" int __cdecl chmod(const char *path, unsigned int mode);
-extern "C" int *__cdecl __errno_location(void);
 extern "C" int __cdecl fdatasync(int file);
 /* the runtime's calls of these come here: a program's own come before
    the C library's */
@@ -227,7 +227,7 @@ extern "C" int __cdecl unlink(const char *path)
 {
 	if (held_from_delete && test_same(path, held_path))
 	{
-		*__errno_location() = 13; /* EACCES */
+		host_errno() = 13; /* EACCES */
 		return -1;
 	}
 	return unlinkat(-100 /* the current folder */, path, 0);
@@ -237,7 +237,7 @@ extern "C" int __cdecl rename(const char *from, const char *to)
 {
 	if (held_from_delete && test_same(from, held_path))
 	{
-		*__errno_location() = 13;
+		host_errno() = 13;
 		return -1;
 	}
 	return renameat(-100, from, -100, to);
@@ -247,7 +247,7 @@ extern "C" int __cdecl fsync(int file)
 	flushes++;
 	if (flush_error)
 	{
-		*__errno_location() = flush_error;
+		host_errno() = flush_error;
 		flush_error = 0;
 		return -1;
 	}
@@ -285,13 +285,16 @@ extern "C" long __cdecl read(int file, void *data, unsigned long size)
 #endif
 	if (read_error)
 	{
-		*__errno_location() = read_error;
+		host_errno() = read_error;
 		return -1;
 	}
 	return readv(file, &piece, 1);
 }
 #endif
 
+/* Holds the file NAME in a folder of v: as another program would, until let_go.
+   With FROM_READING the file cannot be read. Without it the file can be read,
+   but not deleted or renamed. Returns true if the hold is in place. */
 static bool hold_file(const char *folder, const char *name, bool from_reading)
 {
 	test_copy(held_path, getenv("HALO2_PORT_ROOT"));
@@ -348,10 +351,12 @@ static long count_saves(XGAME_FIND_DATA *data)
 	return visit_saves("v:\\", data, [](const XGAME_FIND_DATA &, long) {});
 }
 
-/* another copy of the game in the middle of a save call on v:, for so many
-   milliseconds: the folder's lock, taken as the runtime takes it (Linux: a
-   lock on the folder itself; Windows: a file in it that nobody else may
-   open) */
+/* Simulate another copy of the game working on a save on v: by taking
+   the same lock the runtime takes. Linux locks the folder itself.
+   Windows opens a file in it that nobody else may open.
+   other_copy_begins returns true if it gets the lock. other_copy_ends
+   releases it, either directly or after a thread sleeps for the requested
+   number of milliseconds. */
 #ifdef __ELF__
 extern "C" int __cdecl open(const char *path, int flags, ...);
 extern "C" int __cdecl flock(int file, int how);
@@ -432,10 +437,11 @@ static void delete_second()
 
 enum { minimum_release_wait_ms = 250, minimum_timeout_ms = 1900, maximum_timeout_ms = 10000 };
 
-/* A wait for the 300 ms release should finish before the two-second timeout. */
-static bool waited(long took)
+/* Whether a call of so many milliseconds waited until the other copy let the lock go, which it does after 300 ms. One that
+   went on at once is shorter, and one that gave up waiting took two seconds. */
+static bool waited(long call_ms)
 {
-	return took >= minimum_release_wait_ms && took < minimum_timeout_ms;
+	return call_ms >= minimum_release_wait_ms && call_ms < minimum_timeout_ms;
 }
 
 /* Checks that creating, listing and deleting saves wait for another copy
@@ -469,10 +475,13 @@ static void saves_of_two_copies()
 #ifdef __ELF__
 	saves = count_names("v:\\*");
 	read_error = 5; /* EIO */
+	start = GetTickCount();
 	TEST_CHECK("XCreateSaveGame", "makes no second save of a name when the disk does not give the first's",
 		XCreateSaveGame("v:\\", second_name, OPEN_ALWAYS, 0, again, sizeof(again)) != ERROR_SUCCESS &&
 		XCreateSaveGame("v:\\", second_name, CREATE_NEW, 0, again, sizeof(again)) != ERROR_SUCCESS &&
 		count_names("v:\\*") == saves);
+	TEST_CHECK("XCreateSaveGame", "nor waits then for the drives of the maps' copies, which this program has not used",
+		GetTickCount() - start < minimum_timeout_ms);
 	read_error = 0;
 #endif
 	count_saves(&beside_data); /* Starting a search clears the record of the failed creation.
@@ -500,13 +509,15 @@ static void saves_met_half_made()
 #ifdef __ELF__
 	flushes = 0;
 #endif
-	TEST_CHECK("XCreateSaveGame", "makes a save beside half-made ones",
-		XCreateSaveGame("v:\\", first_name, CREATE_NEW, 0, path, sizeof(path)) == ERROR_SUCCESS &&
-		test_same(path, "v:\\00000003\\") && count_saves(&found_save) == 1 && same_wide(found_save.szSaveGameName, first_name));
+	const bool made = XCreateSaveGame("v:\\", first_name, CREATE_NEW, 0, path, sizeof(path)) == ERROR_SUCCESS;
 #ifdef __ELF__
-	char again[64];
 	/* the file, the save's folder and the folder of all saves */
 	TEST_CHECK("XCreateSaveGame", "has the save's name and its folder on the disk when it returns", flushes == 3);
+#endif
+	TEST_CHECK("XCreateSaveGame", "makes a save beside half-made ones", made && test_same(path, "v:\\00000003\\") &&
+		count_saves(&found_save) == 1 && same_wide(found_save.szSaveGameName, first_name));
+#ifdef __ELF__
+	char again[64];
 	/* a full disk that shows only as the name is flushed; and a file system
 	   that has no flush */
 	flush_error = 28; /* ENOSPC */
@@ -519,7 +530,9 @@ static void saves_met_half_made()
 #endif
 }
 
-/* a delete is seen whole or not at all */
+/* Checks two deletes while another program holds a file of the save. If the
+   name file is held, the whole save stays. If another file is held, the save
+   is gone and its name is free. A delete is seen whole or not at all. */
 static void deletes_beside_a_hold()
 {
 	char path[64], again[64];
@@ -542,7 +555,9 @@ static void deletes_beside_a_hold()
 	let_go();
 }
 
-/* a name that cannot be read just now may be the one asked for */
+/* Checks that no second save of a name is made while the first save's name
+   cannot be read, since that name may be the one asked for. Other saves still
+   open. An unreadable folder that is none of the saves stops no new save. */
 static void names_beside_a_hold()
 {
 	char path[64], again[64];
@@ -596,8 +611,10 @@ static void longest_name()
 	XDeleteSaveGame("v:\\", first_name);
 }
 
-/* Linux's list of languages, LANGUAGE: a player whose desktop speaks one
-   language may have another country's dates and numbers */
+/* Checks that Linux uses the first language the runtime recognizes in LANGUAGE
+   and falls back to the locale if none match. The C locale ignores
+   the list. A player may use one language on the desktop and another
+   country's formats for dates and numbers. */
 static void language_list_check()
 {
 #ifdef __ELF__
@@ -675,7 +692,10 @@ static void test_campaign_players()
 	setenv("HALO2_PORT_CAMPAIGN_PLAYERS", "", 1);
 }
 
-/* what the game asks before its first picture of a level (include/split_screen_detail.h) */
+/* Checks that the split-screen detail setting is off by default
+   and can be turned on to request the single-player scale for material and shader detail.
+   The game asks before it draws the first picture of a level
+   (include/rendering/split_screen_detail.h). */
 static void test_split_screen_detail()
 {
 	TEST_CHECK("port_split_screen_full_detail", "a split screen has the console's detail by default", !port_split_screen_full_detail());
@@ -685,7 +705,7 @@ static void test_split_screen_detail()
 	TEST_CHECK("port_split_screen_full_detail", "and 0 the console's", !port_split_screen_full_detail());
 }
 
-/* what the game says in the log (include/game_notes.h): two texts, the first twice. output_checks.py looks for them */
+/* what the game says in the log (game_notes.h): two texts, the first twice. output_checks.py looks for them */
 static void test_game_notes()
 {
 	static char const first[] = "a first note of the test's";
@@ -694,7 +714,9 @@ static void test_game_notes()
 	port_game_note(first);
 }
 
-/* launch data (launch_data_check_demo) */
+/* Checks that XGetLaunchInfo fails without launch data and returns
+   "XDEMOS" as a title launch when HALO2_PORT_LAUNCH_DATA is "XDEMOS".
+   The game reads it in launch_data_check_demo. */
 static void test_launch_data()
 {
 	DWORD type = 99;
@@ -866,7 +888,7 @@ static void test_saves_order()
 				named = named && same_wide(save.szSaveGameName, g_names[i]);
 	});
 	/* The 13 saves appear in ascending folder order. The newest takes the fifth save's freed folder. */
-	TEST_CHECK("XFindNextSaveGame", "lists the saves by their folders' names, the order they were made in "
+	TEST_CHECK("XFindNextSaveGame", "lists the saves in the order of their folders' names "
 		"(13: the one left above and 12 of these)", found == 13 && ascending && named);
 	if (found != 13 || !ascending || !named)
 		printf("NOTE the search's order: %ld saves, ascending %d, names %d; first %s, second %s\n", found,
@@ -876,7 +898,9 @@ static void test_saves_order()
 			XDeleteSaveGame("u:\\", g_names[i]);
 }
 
-/* save signatures */
+/* Checks that signing the same bytes in pieces gives the same signature.
+   Dropping the final zero or changing the non-roamable flag changes it.
+   Ending a calculation with NULL abandons it. Further updates must fail. */
 static void test_signatures()
 {
 	XCALCSIG_SIGNATURE whole, split, without_terminator, roamable;

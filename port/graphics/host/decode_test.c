@@ -16,6 +16,7 @@
    index and the limits of the two byte readers. */
 
 #define _GNU_SOURCE
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,8 +32,9 @@
 #define TEST_BYTES (4u << 20)     /* room for six faces of the largest side, with their levels */
 #define TEST_SIDE 256
 
-/* the formats, each with its channels' steps (0: it has no such bytes), a texel's or a block's bytes, and whether its
-   texels lie in rows */
+/* The formats by their code in a texture's format word. enum port_texel_kind in graphics_plan.h says what each code is.
+   Each has its channels' steps (0: it has no such bytes), a texel's or a block's bytes, and whether its texels lie
+   in rows. */
 static struct test_format
 {
 	DWORD format;
@@ -58,8 +60,8 @@ static int uses_compressed_blocks(DWORD format)
 	return format >= 0x0c && format <= 0x0f;
 }
 
-/* a level's bytes per slice, and its pitch */
-static DWORD test_level(struct test_format const *f, struct port_sampler_level *level)
+/* Fill in a level's pitch, size and slice from its width and height, with a depth of 1. Return the bytes of one slice. */
+static DWORD lay_out_level(struct test_format const *f, struct port_sampler_level *level)
 {
 	int const blocks = uses_compressed_blocks(f->format);
 	level->pitch = (blocks ? (level->width + 3) / 4 : level->width) * f->bytes;
@@ -70,7 +72,7 @@ static DWORD test_level(struct test_format const *f, struct port_sampler_level *
 
 /* The four texels a filtered read weighs, side by side: each with the one
    after it and the two below, the texture taken to repeat. */
-static void test_fours(uint32_t const *bytes, DWORD width, DWORD height, uint32_t *out)
+static void pack_texel_fours(uint32_t const *bytes, DWORD width, DWORD height, uint32_t *out)
 {
 	DWORD x, y;
 	for (y = 0; y < height; y++)
@@ -86,27 +88,28 @@ static void test_fours(uint32_t const *bytes, DWORD width, DWORD height, uint32_
 
 /* 1 where a level's images, of bytes and of fours, are made of its texels BYTES, and nothing is written past them,
    where the next face or level may start */
-static int test_image(struct port_sampler const *s, DWORD level, DWORD face, float const over[4], uint32_t const *bytes)
+static int test_image(struct port_sampler const *s, DWORD level, DWORD face, float const divisors[4], uint32_t const *bytes)
 {
 	static uint32_t wanted[4 * TEST_SIDE * TEST_SIDE], made[4 * TEST_SIDE * TEST_SIDE + 1];
 	DWORD const width = s->mips[level].width, height = s->mips[level].height;
 	size_t const count = (size_t)width * height;
 	memset(made, 0xa5, (count + 1) * sizeof(*made));
-	if (!port_vulkan_texture_level(s, level, face, over, 0, (BYTE *)made) || made[count] != 0xa5a5a5a5u ||
+	if (!port_vulkan_texture_level(s, level, face, divisors, 0, (BYTE *)made) || made[count] != 0xa5a5a5a5u ||
 		memcmp(made, bytes, count * sizeof(*made)))
 		return 0;
-	test_fours(bytes, width, height, wanted);
+	pack_texel_fours(bytes, width, height, wanted);
 	memset(made, 0xa5, (4 * count + 1) * sizeof(*made));
-	return port_vulkan_texture_level(s, level, face, over, 1, (BYTE *)made) && made[4 * count] == 0xa5a5a5a5u &&
+	return port_vulkan_texture_level(s, level, face, divisors, 1, (BYTE *)made) && made[4 * count] == 0xa5a5a5a5u &&
 		!memcmp(made, wanted, 4 * count * sizeof(*made));
 }
+
+static float const byte_divisors[4] = { 255, 255, 255, 255 };
 
 /* 1 where a texture whose palette and then a texel change between its three fillings is filled anew each time, and
    the fillings made before stay as they were: the card may not have taken them yet */
 static int test_rewrite(void)
 {
 	struct port_sampler s;
-	float const over[4] = { 255, 255, 255, 255 };
 	DWORD palette[PORT_PALETTE_ENTRIES] = { 0xff112233, 0xff445566 };
 	BYTE indices[4] = { 0, 1, 1, 0 };
 	uint32_t images[3][16], wanted[3][16], texels[4];
@@ -128,21 +131,26 @@ static int test_rewrite(void)
 			DWORD const c = palette[indices[k]];
 			texels[k] = (c & 0xff00ff00u) | (c >> 16 & 0xff) | (c & 0xff) << 16;
 		}
-		test_fours(texels, 2, 2, wanted[i]);
-		if (!port_vulkan_texture_level(&s, 0, 0, over, 1, (BYTE *)images[i]))
+		pack_texel_fours(texels, 2, 2, wanted[i]);
+		if (!port_vulkan_texture_level(&s, 0, 0, byte_divisors, 1, (BYTE *)images[i]))
 			return 0;
 	}
 	return !memcmp(images, wanted, sizeof(images)) && images[0][0] != images[1][0] && images[1][0] != images[2][0];
 }
 
-/* what the random textures came to */
+/* What the random textures came to. A level counts once for each of its faces.
+   levels: all of them. refused: those that port_sampler_decode_bytes refused, in formats without such bytes.
+   untouched: of these, the ones where nothing was written. past: those written past the last texel.
+   decoded_faces: those read as bytes. different: of these, the ones whose images for the card are wrong.
+   texels: those in formats with such bytes. seen: the textures of each format.
+   wrong: for each format, the texels that differ or were not read. For a format without such bytes, the
+   levels that a reader did not refuse. */
 static struct
 {
 	unsigned long long texels, wrong[TEST_FORMATS], levels, refused, untouched, past;
 	unsigned long seen[TEST_FORMATS], decoded_faces, different;
 	double values_seconds, bytes_seconds;
 } sums;
-static float const full[4] = { 255, 255, 255, 255 };
 static BYTE *memory;
 static DWORD palette[PORT_PALETTE_ENTRIES];
 static float *values;
@@ -154,7 +162,7 @@ static void random_texture(struct test_format const *f, struct port_sampler *s)
 	int const blocks = uses_compressed_blocks(f->format);
 	DWORD at = 0, level, faces, k;
 	memset(s, 0, sizeof(*s));
-	/* some of the memory anew, blocks of two like colours among it */
+	/* some of the memory anew, blocks of two like colors among it */
 	for (k = 0; k < TEST_BYTES / 256; k++)
 		((DWORD *)(void *)memory)[test_next() % (TEST_BYTES / 4)] = test_next() % 8 ? test_next() : 0x84108410u;
 	for (k = 0; k < PORT_PALETTE_ENTRIES; k++)
@@ -186,7 +194,7 @@ static void random_texture(struct test_format const *f, struct port_sampler *s)
 		l->width = s->width >> level ? s->width >> level : 1;
 		l->height = s->height >> level ? s->height >> level : 1;
 		l->offset = at;
-		at += test_level(f, l) * s->depth;
+		at += lay_out_level(f, l) * s->depth;
 		l->depth = s->depth;
 	}
 	s->pitch = s->mips[0].pitch;
@@ -203,8 +211,7 @@ static void random_texture(struct test_format const *f, struct port_sampler *s)
 static void check_level(int which, struct port_sampler const *s, DWORD level, DWORD face)
 {
 	struct test_format const *f = &test_formats[which];
-	int const steps[4] = { f->red, f->green, f->blue, f->alpha };
-	float const over[4] = { f->red, f->green, f->blue, f->alpha };
+	float const divisors[4] = { f->red, f->green, f->blue, f->alpha };
 	DWORD k;
 	int i;
 	DWORD const count = s->mips[level].width * s->mips[level].height;
@@ -221,7 +228,7 @@ static void check_level(int which, struct port_sampler const *s, DWORD level, DW
 	sums.past += bytes[count] != 0xa5a5a5a5u;
 	if (!f->red)
 	{
-		if (got || port_sampler_bytes(s, level, face, full, (BYTE *)bytes))
+		if (got || port_sampler_bytes(s, level, face, byte_divisors, (BYTE *)bytes))
 			sums.wrong[which]++;
 		sums.refused += !got;
 		for (k = 0; k <= count && bytes[k] == 0xa5a5a5a5u; k++)
@@ -236,7 +243,7 @@ static void check_level(int which, struct port_sampler const *s, DWORD level, DW
 		return;
 	}
 	sums.decoded_faces++;
-	if (!test_image(s, level, face, over, bytes))
+	if (!test_image(s, level, face, divisors, bytes))
 	{
 		sums.different++;
 		printf("format 0x%lx, level %lu, face %lu differs\n", (unsigned long)s->format,
@@ -245,7 +252,7 @@ static void check_level(int which, struct port_sampler const *s, DWORD level, DW
 	for (k = 0; k < count; k++)
 		for (i = 0; i < 4; i++)
 		{
-			float const value = (float)((bytes[k] >> (8 * i)) & 0xff) / (float)steps[i];
+			float const value = (float)((bytes[k] >> (8 * i)) & 0xff) / divisors[i];
 			if (memcmp(&value, &values[4 * k + (DWORD)i], sizeof(value)) != 0)
 			{
 				sums.wrong[which]++;
@@ -291,7 +298,7 @@ static int both_readers_refuse(struct port_sampler const *s)
 {
 	bytes[0] = refusal_marker;
 	return !port_sampler_decode_bytes(s, 0, 0, bytes) && bytes[0] == refusal_marker &&
-		!port_sampler_bytes(s, 0, 0, full, (BYTE *)bytes) && bytes[0] == refusal_marker;
+		!port_sampler_bytes(s, 0, 0, byte_divisors, (BYTE *)bytes) && bytes[0] == refusal_marker;
 }
 
 /* Which textures each byte reader refuses. The last case, a swizzled level seven
@@ -314,14 +321,14 @@ static void byte_reader_limits(void)
 	test_check("so is a volume", both_readers_refuse(&s));
 	s.volume = 0;
 	s.signs = 1;
-	test_check("and a texture with a part under the colour sign", both_readers_refuse(&s));
+	test_check("and a texture with a part under the color sign", both_readers_refuse(&s));
 	s.signs = 0;
 	s.swizzled = 1;
 	s.width = s.mips[0].width = 7;
 	s.height = s.mips[0].height = 3;
 	test_check("a swizzled width that is no power of two is read too, by the call that knows the divisors",
-		!port_sampler_bytes(&s, 0, 0, full, (BYTE *)bytes) && port_sampler_decode_bytes(&s, 0, 0, bytes) &&
-		test_image(&s, 0, 0, full, bytes));
+		!port_sampler_bytes(&s, 0, 0, byte_divisors, (BYTE *)bytes) && port_sampler_decode_bytes(&s, 0, 0, bytes) &&
+		test_image(&s, 0, 0, byte_divisors, bytes));
 }
 
 /* Compare every individual DXT read with the block decoder, including the short right and bottom edges. */
@@ -365,7 +372,9 @@ static void test_mip_weights(void)
 	s->kind = PORT_TEXEL_Y8;
 	s->bytes = s->width = s->height = s->depth = s->pitch = s->slice = 1;
 	s->mip_levels = 2;
-	s->mips[1] = (struct port_sampler_level){ 1, 1, 1, 1, 1, 1, 1 };
+	s->mips[1] = (struct port_sampler_level){
+		.offset = 1, .width = 1, .height = 1, .pitch = 1, .size = 1, .depth = 1, .slice = 1
+	};
 	s->mip_filter = D3DTEXF_LINEAR;
 	for (i = 0; i < sizeof(lod) / sizeof(lod[0]); i++)
 	{
@@ -380,6 +389,32 @@ static void test_mip_weights(void)
 	test_check("point mip filtering skips the blend", flat[0] == 0 && volume[0] == 0 && counts.mip_weighed == 2);
 }
 
+/* Only the lower right texel of the second face is white. Its weights are 1/4 across and 3/4 down.
+   Read the same bytes as two volume slices, with 1/4 of the first (all white) slice. */
+static void test_filter_weights(void)
+{
+	static BYTE const texels[] = { 255, 255, 255, 255, 0, 0, 0, 255 };
+	struct port_pixel_state state = { 0 };
+	struct port_sampler *s = &state.samplers[0];
+	float flat[4], volume[4];
+	s->bits = texels;
+	s->kind = PORT_TEXEL_Y8;
+	s->bytes = s->mip_levels = 1;
+	s->width = s->height = s->pitch = 2;
+	s->face_bytes = s->slice = 4;
+	s->cube = 1;
+	s->mag_filter = D3DTEXF_LINEAR;
+	s->min_filter = D3DTEXF_POINT;
+	port_sample_lod(&state, s, s->face_bytes, 0.375f, 0.625f, NAN, flat);
+	test_check("a NaN level magnifies the selected cube face", flat[0] == 3.0f / 16 && flat[3] == 1);
+	port_sample_lod(&state, s, s->face_bytes, 0.375f, 0.625f, 0.5f, flat);
+	test_check("a positive level uses the minifying filter even on level zero", flat[0] == 0);
+	s->cube = 0;
+	s->depth = 2;
+	port_sample3(s, 0.75f, 1.25f, 1.25f, 1, volume);
+	test_check("a volume blends across and down before blending slices", volume[0] == 25.0f / 64 && volume[3] == 1);
+}
+
 int main(void)
 {
 	int n;
@@ -392,6 +427,7 @@ int main(void)
 		((DWORD *)(void *)memory)[n] = test_next();
 	test_block_reads();
 	test_mip_weights();
+	test_filter_weights();
 	random_textures();
 	test_check("palette and index writes change only the next filling", test_rewrite());
 	byte_reader_limits();

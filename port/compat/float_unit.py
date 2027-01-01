@@ -7,13 +7,17 @@
 This script runs before clang in the game's usual PC build. It decides whether to apply the rounding rules.
 If the object cache is enabled, it asks kept_objects.py for a matching object before compiling.
 
-The game's compiler flags select the rounding rules unless an option overrides them.
+The game file's // @flags line has the flags of the console's compiler. With /arch:SSE there the script works as with
+--sse, otherwise as with --whole. Either option overrides that line.
 --whole treats all float arithmetic as x87 arithmetic. --sse allows both SSE and x87 arithmetic.
-In SSE mode, float_rules/ reorders sums of products before optimization and sums of squares after it.
-In both modes, it adjusts rounding in LLVM's text form before clang writes the object file.
+Any other option with -- ahead of clang++ is ignored. port/probe.py passes --version=DIGEST, so that its command changes
+when the rules do.
+In SSE mode, float_order.py reorders sums of products before optimization and sums of squares after it.
+In both modes, float_rules/ adjusts rounding in LLVM's text form before clang writes the object file.
 
 The script skips the rounding pass for commands that do not build an optimized object file.
-It also skips the pass with clang's runtime checks. Each run of clang would add the memory checks again.
+Without --whole or --sse it also skips the pass unless the file is a game source or includes one.
+It also skips the pass with clang's -fsanitize= options. Each run of clang would add the memory checks again.
 Other checks introduce branches that change the boundaries of basic blocks.
 -DPORT_PLAIN_FLOATS also skips the pass. Use port/link.py's --flag to set it for the whole game."""
 
@@ -30,20 +34,32 @@ PLAIN_FLOATS = "-DPORT_PLAIN_FLOATS"
 OVERRIDES = os.environ.get("CCC_OVERRIDE_OPTIONS", "").split()
 CHECKED = re.compile(r"\+?-fsanitize=")
 CONSOLE_FLAGS = re.compile(r"^\s*//\s*@flags\s+(.+?)\s*$")
-INCLUDED = re.compile(r'^#include "([^"]*/src/[^"/]+\.cpp)"', re.M)
+INCLUDED = re.compile(r'^#include "([^"]+\.cpp)"', re.M)
+
+
+def of_the_game(path):
+    """Whether a file lies under the src/ of the tree that the command runs in, and not among the stubs there."""
+    folders = os.path.relpath(path).split(os.sep)
+    return folders[0] == "src" and folders[1] != "stubs" and os.path.isfile(path)
+
+
+def source_arguments(arguments):
+    """List existing .cpp files in command order. The last is the file clang compiles."""
+    return [argument for argument in arguments if argument.endswith(".cpp") and os.path.isfile(argument)]
 
 
 def game_file(command):
-    """The game's source file that a command compiles: the file itself, or the one that a file of port/link.py's includes."""
-    for argument in reversed(command):
-        if argument.endswith(".cpp") and not argument.startswith("-") and os.path.isfile(argument):
-            if os.path.basename(os.path.dirname(os.path.abspath(argument))) == "src":
-                return argument
-            with open(argument, errors="replace") as file:
-                m = INCLUDED.search(file.read())
-            path = os.path.join(os.path.dirname(argument), m.group(1)) if m else ""
-            return path if os.path.isfile(path) else None
-    return None
+    """Return the game source that supplies the rounding flags, or None.
+    Ignore options and look inside a wrapper for the first game file it includes."""
+    sources = source_arguments(arg for arg in command if not arg.startswith("-"))
+    if not sources:
+        return None
+    source = sources[-1]
+    if of_the_game(source):
+        return source
+    with open(source, errors="replace") as file:
+        included = [os.path.join(os.path.dirname(source), name) for name in INCLUDED.findall(file.read())]
+    return next(filter(of_the_game, included), None)
 
 
 def without_sse(source):
@@ -72,7 +88,8 @@ def compile_or_find(command, whole):
         import float_rules
         return float_rules.compile_rounded(command, whole)
     import kept_objects
-    source = [w for w in command if w.endswith(".cpp") and os.path.isfile(w)][-1]
+    # The cache key covers the wrapper itself, even when an included file supplies the flags.
+    source = source_arguments(command)[-1]
     made_by = [os.path.join(HERE, name) for name in ("float_unit.py", "float_order.py", "float_returns.txt")] + sorted(
         glob.glob(os.path.join(HERE, "float_rules", "*.py")))
     try:
@@ -105,7 +122,7 @@ def main():
         import float_rules
         return float_rules.list_one(command[1:])
     if command and command[0].startswith("-print-"):
-        os.execvp("clang++", ["clang++"] + command)     # a question to clang, asked by the command's first argument
+        os.execvp("clang++", ["clang++"] + command)     # port/link/reach.py asks a command's first word for clang's opt
     while command and command[0].startswith("--"):
         whole = {"--whole": True, "--sse": False}.get(command.pop(0), whole)
     if any(argument.startswith("-fmacro-prefix-map") for argument in command) and "-fno-file-reproducible" not in command:

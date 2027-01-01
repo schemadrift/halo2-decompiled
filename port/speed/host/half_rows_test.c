@@ -3,10 +3,12 @@
    host C test of port/speed/test.py's. It takes graphics_raster.c in whole, to
    turn the setting on and off.
 
-   Each random draw is made twice on the same memory, whose rows are alike two
-   by two: with the setting off, then on. The draws are a few triangles on a
-   target of 400 rows, the least the setting works on. They are queued: a group
-   with the setting off, then the same group with it on.
+   Each random draw runs on separate copies of the same initial memory, whose
+   rows are alike two by two. The setting is off first, then on. With "count",
+   draws with a pixel stage and a depth test run a third time with stippling.
+   The draws are a few triangles on a target of 400 rows, the least the
+   setting works on. The test draws a group with the setting off, then
+   the same group with it on. Draws can be queued after the first group.
 
    A fourth of the draws are lights: a texture, half of it black, added to the
    picture, so that many spans leave the colors as they were.
@@ -17,7 +19,7 @@
    With "columns" the same rule also applies to pairs of columns.
    Draws outside these modes must match the first draw everywhere.
 
-   Argument 1: how many draws. Behind it, one of
+   The first argument gives the draw count, rounded up to a multiple of 24. It can be followed by
      whole    for a run whose other settings ask for a form of drawing that this
               one does not reach: every draw must be the first one's
      count    for a run without the queue, where each draw gives its count of
@@ -39,8 +41,10 @@
 #define TEST_HEIGHT 400
 #include "test_plain_draws.h"
 
-/* a draw's own memory: as it was, after the draw with the setting off and
-   after the one with it on (the colours, then the depth words) */
+/* One draw and its memory. BEFORE, WHOLE and HALF are the memory as it was, after
+   the draw with the setting off and after the one with it on (the colors, then the
+   depth words). The other fields are the draw itself, which test_again sets up once
+   more. */
 struct test_memory
 {
 	DWORD before[2][TEST_WORDS], whole[2][TEST_WORDS], half[2][TEST_WORDS];
@@ -52,12 +56,15 @@ struct test_memory
 };
 static struct test_memory test_memories[TEST_WAITING];
 static DWORD test_other[2][TEST_WORDS];
+/* what was found wrong; the words changed with the setting on; the draws that the setting reaches; and with "count"
+   the pixels of the even rows, of which there must be some */
 static unsigned long long test_wrong, test_words_changed, test_halves, test_counted;
 static int test_count_too;      /* "count": the draws' counts are compared as well */
 static int test_whole;          /* "whole": a form the setting does not reach */
 static int test_value = 1;      /* the setting's value: 2 with "columns" */
 
-/* Return the even row's word, also taking the even column in two-column mode. */
+/* Returns the index of the word that the word at index WORD must equal: the one in the even row, and with
+   "columns" in the even column too. */
 static inline __attribute__((always_inline)) unsigned test_source_word(unsigned word)
 {
 	if (word / TEST_WIDTH % 2)
@@ -96,7 +103,8 @@ static void test_again(struct test_memory const *m)
 }
 
 /* the stipple pattern that lets through what the setting works out: the even
-   rows, or their even columns (the top bit is column 0) */
+   rows, or their even columns (the first word is the lowest row, and the top
+   bit of each byte its first column) */
 static DWORD test_rows[32];
 
 /* Makes the draw just made a light's: a texture in rows added to the picture. Every other stretch of 32 texels is black.
@@ -127,12 +135,7 @@ static void test_as_light(void)
 	p->PSCombinerCount = TEST_SEPARATE_CONSTANTS | 1;
 	p->PSRGBInputs[0] = 0x08200000;        /* the texel by 1, */
 	p->PSRGBOutputs[0] = 0xc0;             /* into R0 */
-	p->PSFinalCombinerInputsABCD = 0x0c;   /* the pixel's color is R0's, */
-	p->PSFinalCombinerInputsEFG = 0x3000;  /* its alpha is 1 */
-	test_pixel.alpha_test = 0;
-	test_pixel.blend = 1;
-	test_pixel.source_factor = test_pixel.destination_factor = D3DBLEND_ONE;
-	test_pixel.operation = D3DBLENDOP_ADD;
+	test_add_light(&test_pixel);
 	test_plain = 0;
 	for (k = 0; k < test_count; k++)
 		for (i = 0; i < 3; i++)
@@ -212,7 +215,7 @@ int main(int argc, char **argv)
 		if (strcmp(argv[k], "columns") == 0)
 			test_value = 2;
 	for (k = 0; k < 32; k++)
-		test_rows[k] = k & 1 ? 0 : test_value == 2 ? 0xaaaaaaaau : ~(DWORD)0;
+		test_rows[31 - k] = k & 1 ? 0 : test_value == 2 ? 0xaaaaaaaau : ~(DWORD)0;
 	port_graphics.stipple = test_rows;
 	for (d = 0; d < draws; d += TEST_WAITING)
 	{

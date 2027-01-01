@@ -1,5 +1,5 @@
 /* port/speed/host/test_random_draws.h: random draws of a few triangles over
-   random textures, and random colour programs, for the host tests of what a
+   random textures, and random color programs, for the host tests of what a
    draw's plan makes of its program.
 
    Start with test_textures_made to fill the textures. test_random_draw
@@ -36,7 +36,7 @@ static void test_texture(unsigned which, int dark)
 	static unsigned const bytes[TEST_KINDS] = { 4, 4, 2, 2, 1, 1, 2, 1, 0, 0, 0, 4, 1, 2 };
 	struct port_sampler *s = &test_textures[which];
 	unsigned kind = which % TEST_KINDS, blocks = !bytes[kind], unit = blocks ? kinds[kind] == PORT_TEXEL_DXT1 ? 8 : 16 : bytes[kind];
-	unsigned i, one_colour = test_next(5) == 0, zeros = dark && test_next(4);
+	unsigned i, one_color = test_next(5) == 0, zeros = dark && test_next(4);
 	DWORD past;
 	memset(s, 0, sizeof(*s));
 	s->on = 1;
@@ -59,8 +59,9 @@ static void test_texture(unsigned which, int dark)
 	for (i = 0; i + unit <= past; i += unit)
 	{
 		BYTE *to = &test_bytes[which][i];
-		unsigned part, like = test_next(zeros ? 12 : 3);        /* 1 requests zero alpha where handled below. 2 clears all bytes. */
-		if (one_colour && i)
+		/* Unless copied, 1 requests zero alpha where handled. 2 clears the bytes. */
+		unsigned part, like = test_next(zeros ? 12 : 3);
+		if (one_color && i)
 		{
 			memcpy(to, test_bytes[which], unit);
 			continue;
@@ -73,7 +74,7 @@ static void test_texture(unsigned which, int dark)
 			to[1] &= kinds[kind] == PORT_TEXEL_ARGB1555 ? 0x7f : kinds[kind] == PORT_TEXEL_A8Y8 || kinds[kind] == PORT_TEXEL_PAIR ? 0 : 0x0f;
 		else if (like == 1 && kinds[kind] == PORT_TEXEL_DXT1)
 		{
-			/* the second colour the larger, and four texels of the last
+			/* the second color the larger, and four texels of the last
 			   index, which then is an alpha of 0 */
 			to[1] &= 0x7f;
 			to[3] |= 0x80;
@@ -91,8 +92,10 @@ static void test_textures_made(int dark)
 		test_texture(k, dark);
 }
 
-/* the memory before draw D: every word another, the depths near or far. Now
-   and then a texture's bytes change, as the device tells the drawing */
+/* Sets the color and depth words that draw D starts from: every color word
+   another, the depths near or far. Every 64th draw also fills one texture anew,
+   with DARK as in test_texture. It then raises port_memory_epoch, by which the
+   device tells the drawing that memory may have changed. */
 static void test_memory_before(unsigned d, int dark)
 {
 	unsigned k;
@@ -155,7 +158,7 @@ static struct port_sampler *test_random_sampler(unsigned stage)
 }
 
 /* triangles anywhere, WEIGHED through 1/w or not; with DARK some have a
-   colour of 0. Now and then a coordinate is NaN, or very far */
+   color of 0. Now and then a coordinate is NaN, or very far */
 static void test_random_triangles(unsigned stages, int weighed, int dark)
 {
 	unsigned k, i, part, stage;
@@ -196,14 +199,19 @@ static void test_random_triangles(unsigned stages, int weighed, int dark)
 
 /* ---- a draw of a random program
 
-   A stage of a colour program takes four inputs, A to D, a byte each: the
-   register in bits 0 to 3, 0x10 for its alpha, and in bits 5 to 7 a mapping
-   (1 turns a number into what it lacks to 1, so 0x20, that of register 0, is a
-   1). Its results are A times B, C times D and their sum. The registers
-   are 0 nothing, 1 and 2 the constants, 3 the fog's colour, 4 and 5 the first
-   and the second colour, 8 to 11 the texels, 12 (0xc) R0 and 13 R1. The final
-   step also has 14, the second colour and R0 added, and 15, its own E times F.
-   graphics_pixel_colour.c works a program out. */
+   A stage of a color program takes four inputs, A to D, a byte each: the
+   register in bits 0 to 3, 0x10 for its alpha, and in bits 5 to 7 a mapping.
+   Mapping 1 clamps the number to the range 0 to 1 and subtracts it from 1.
+   Thus 0x20, which is register 0 through it, is a 1. A stage normally gives
+   A times B, C times D and their sum. An RGB product can be a dot product.
+   R0's alpha can select one product in place of the sum. The registers
+   are 0 nothing, 1 and 2 the constants, 3 the fog's color, 4 and 5 the first
+   and the second color, 8 to 11 the texels, 12 (0xc) R0 and 13 R1. The final
+   step also has 14, the sum of the second color and R0, and 15, its own E times F.
+   The low byte of its second word holds flags. Before the addition each input
+   is clamped to the range 0 to 1. Flag 0x40 inverts the second color and 0x20
+   inverts R0. Flag 0x80 limits the sum in 14 to 1.
+   graphics_pixel_colors.c works a program out. */
 
 /* a register an input may read: often a texel */
 static unsigned test_register(void)
@@ -212,7 +220,7 @@ static unsigned test_register(void)
 	return test_next(5) < 2 ? 8 + test_next(4) : others[test_next(12)];
 }
 
-/* four inputs: any mapping in one of four, else the number as it is */
+/* four inputs: any mapping in one of four, else the number clamped to the range 0 to 1 */
 static DWORD test_inputs(unsigned alpha)
 {
 	DWORD out = 0;
@@ -246,15 +254,16 @@ static DWORD test_outputs(int alpha)
 }
 
 /* Builds a color program with one to four stages and a final calculation.
-   Ways 0 and 1 multiply texels and colors in R0 as the game's lights do.
-   The second stage sometimes adds a texel to the first product instead.
-   Ways 2 and 3 choose random inputs and outputs for each stage.
-   Ways 0 through 2 use a simple final calculation based on R0.
-   Way 3 chooses the final inputs at random. */
+   Half of the programs are a light's: they multiply texels and colors in R0
+   as the game's lights do, and sometimes the second stage adds a texel to the
+   first product instead. The others have random inputs and outputs in each
+   stage. Half of those have a random final calculation too. All the rest have
+   a simple one based on R0. */
 static void test_random_program(void)
 {
 	D3DPIXELSHADERDEF *p = &test_pixel.definition;
-	unsigned i, count = 1 + test_next(4), way = test_next(4), k;
+	unsigned i, count = 1 + test_next(4), kind = test_next(4), k;
+	int const is_light = kind < 2, random_end = kind == 3;
 	memset(p, 0, sizeof(*p));
 	p->PSCombinerCount = TEST_SEPARATE_CONSTANTS | count;
 	for (i = 0; i < count; i++)
@@ -265,15 +274,15 @@ static void test_random_program(void)
 		p->PSAlphaOutputs[i] = test_outputs(1);
 		p->PSConstant0[i] = test_next(4) ? test_word() : 0;
 		p->PSConstant1[i] = test_next(4) ? test_word() : 0;
-		if (way < 2)
+		if (is_light)
 		{
-			/* a light's: one product after another in R0 */
+			/* one product after another in R0 */
 			p->PSRGBInputs[i] = (i ? 0x0cu : 8 + test_next(4)) << 24 | (test_next(4) ? 8 + test_next(4) : 4) << 16;
 			p->PSAlphaInputs[i] = (i ? 0x1cu : 0x18 + test_next(4)) << 24 | (test_next(4) ? 0x18 + test_next(4) : 0x14) << 16;
 			p->PSRGBOutputs[i] = p->PSAlphaOutputs[i] = 0xc0;
 		}
 	}
-	if (way < 2 && count > 1 && test_next(3) == 0)
+	if (is_light && count > 1 && test_next(3) == 0)
 	{
 		/* two lights' sum: the second stage adds a texel to the product */
 		p->PSRGBInputs[1] = 0x0c200020u | (8 + test_next(4)) << 8;
@@ -285,7 +294,7 @@ static void test_random_program(void)
 			(test_next(4) ? 0 : 0x10) | (test_next(4) ? test_register() : 14 + test_next(2));
 	p->PSFinalCombinerInputsEFG = test_register() << 24 | test_register() << 16 |
 		(0x10u | (test_next(6) ? 0 : 0x20) | test_register()) << 8 | (test_next(4) ? 0x80u : test_next(8) << 5);
-	if (way < 3)
+	if (!random_end)
 	{
 		/* R0 itself, or R0 by its alpha with R1 added or not; the alpha is
 		   R0's or the first texel's */
@@ -294,8 +303,8 @@ static void test_random_program(void)
 	}
 }
 
-/* a random program over dark textures and colours, with any blend and
-   channels */
+/* a random program over dark textures and colors, with a choice of blend
+   factors and operations and one of four channel masks */
 static void test_random_draw(void)
 {
 	unsigned stages = 1 + test_next(4), stage;
@@ -308,16 +317,15 @@ static void test_random_draw(void)
 	if (test_next(16))
 	{
 		static DWORD const from[] = { D3DBLEND_ONE, D3DBLEND_ONE, D3DBLEND_SRCALPHA, D3DBLEND_SRCALPHA, D3DBLEND_SRCALPHA,
-			TEST_BLEND_INVDESTCOLOR, TEST_BLEND_ZERO, TEST_BLEND_DESTCOLOR, D3DBLEND_CONSTANTCOLOR, TEST_BLEND_DESTALPHA };
+			PORT_BLEND_INV_DEST_COLOR, PORT_BLEND_ZERO, PORT_BLEND_DEST_COLOR, D3DBLEND_CONSTANTCOLOR, PORT_BLEND_DEST_ALPHA };
 		static DWORD const to[] = { D3DBLEND_ONE, D3DBLEND_ONE, D3DBLEND_ONE, D3DBLEND_INVSRCALPHA, D3DBLEND_INVSRCALPHA,
-			TEST_BLEND_INVSRCCOLOR, TEST_BLEND_ZERO, TEST_BLEND_SRCCOLOR, D3DBLEND_SRCALPHA, TEST_BLEND_INVDESTALPHA };
+			PORT_BLEND_INV_SRC_COLOR, PORT_BLEND_ZERO, PORT_BLEND_SRC_COLOR, D3DBLEND_SRCALPHA, PORT_BLEND_INV_DEST_ALPHA };
+		static DWORD const operations[] = { PORT_BLEND_OP_MIN, PORT_BLEND_OP_MAX, D3DBLENDOP_ADD, PORT_BLEND_OP_SUBTRACT,
+			PORT_BLEND_OP_REVERSE_SUBTRACT };
 		test_pixel.blend = 1;
 		test_pixel.source_factor = from[test_next(10)];
 		test_pixel.destination_factor = to[test_next(10)];
-		/* The five codes from minimum through reverse subtraction have one unused slot. */
-		test_pixel.operation = test_next(6) ? D3DBLENDOP_ADD : TEST_BLEND_MIN + test_next(5);
-		if (test_pixel.operation == TEST_BLEND_UNUSED)
-			test_pixel.operation = D3DBLENDOP_ADD;
+		test_pixel.operation = test_next(6) ? D3DBLENDOP_ADD : operations[test_next(5)];
 		test_pixel.blend_color = test_word();
 	}
 	test_mask = test_next(2) ? 0xffffffu : test_next(4) ? 0xffffffffu : test_next(2) ? 0xff000000u : 0xff00ff00u;

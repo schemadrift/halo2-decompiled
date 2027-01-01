@@ -33,7 +33,8 @@ def test_symbols_and_static():
     names = {s.name: (s.va, s.section, s.static) for s in m.symbols}
     assert names['?checksum@@YIXPAKPBXJ@Z'] == (0x401000, 1, False)
     assert names['?build_table@@YIXPAK@Z'] == (0x401060, 1, True)
-    assert '___safe_se_handler_table' not in names  # section 0 is absolute, not code
+    assert names['?g_buffer@@3PAEA'] == (0x402008, 2, False)
+    assert '___safe_se_handler_table' not in names  # Section 0 denotes an absolute symbol outside the image sections.
 
 
 def test_fixups_each_line_starts_absolute_then_deltas():
@@ -66,13 +67,13 @@ def test_plain_name_of_a_this_adjustor_thunk_is_its_members_with_the_offset():
     # After the member name, VC7.1 encodes access and then the adjustment to this.
     # G/H mean private, O/P protected and W/X public.
     assert plain_name('??_Ec_object@@W7AEPAXI@Z') == "c_object::`deleting destructor'`adjustor{0x8}'"
-    assert plain_name('?f@c_havok_game_filter_view@@WM@AEPAV1@K@Z') == "c_havok_game_filter_view::f`adjustor{0xc}'"
+    assert plain_name('?f@c_physlib_game_filter_view@@WM@AEPAV1@K@Z') == "c_physlib_game_filter_view::f`adjustor{0xc}'"
     assert plain_name('?f@c@@GBA@AEXXZ') == "c::f`adjustor{0x10}'"
     assert plain_name('?f@c@@UAEXXZ') == 'c::f'
 
 
 def test_plain_name_of_a_vcall_thunk_is_its_vtable_offset():
-    # VC7.1 names the thunk by the offset alone: a digit d is d + 1, else hex digits A-P ended by '@'
+    # plain_name keeps only the vtable offset. A digit d is d + 1, else hex digits A-P ended by '@'.
     assert plain_name('??_9@$BFM@AE') == "`vcall'{0x5c}"
     assert plain_name('??_9@$B7AE') == "`vcall'{0x8}"
     assert plain_name('??_9@$BCI@AE') == "`vcall'{0x28}"
@@ -86,7 +87,7 @@ def test_plain_name_of_constructors_and_destructors():
     assert plain_name('??1inner@outer@@QAE@XZ') == 'outer::inner::~inner'
 
 
-def test_around_lists_the_neighbouring_symbols_of_the_same_section():
+def test_around_lists_the_neighboring_symbols_of_the_same_section():
     m = LinkMap(MAP)
     entry = m.symbol_at(0x4010a0)
     assert [s.name for s in m.around(entry, 1)] == ['?build_table@@YIXPAK@Z']

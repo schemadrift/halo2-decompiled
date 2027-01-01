@@ -13,7 +13,7 @@ import subprocess
 import time
 
 from winplay.image import IMAGE_BASE, pe_signature_offset, read_map
-from winplay.paths import ROOT
+from winplay.paths import source_tree
 
 STARTED_TEXT = "port windows: start-up done; calling main"
 TIME_STATUS, CRASH_STATUS = 5, 3    # the exit statuses of the time limit and of a crash
@@ -23,6 +23,7 @@ CRASH_RE = re.compile(r"port windows: crash: exception 0x([0-9a-f]+) at 0x([0-9a
 # a stand-in of the link's own (an image built with stand-ins)
 MISSING_RE = re.compile(r"port link: missing ([\w-]+): (.*) \[(.*)\]\nport link: called from "
                         r"0x([0-9a-f]{8}) \(image base 0x([0-9a-f]{8})\)")
+STOP_WORDS = ("port windows: crash: exception ", "port link: missing ")     # how the two begin
 EXCEPTIONS = {"c0000005": "an access violation", "c000001d": "an illegal instruction",
               "c0000094": "an integer division by zero", "c00000fd": "a stack overflow",
               "c0000096": "a privileged instruction", "80000003": "a breakpoint",
@@ -67,6 +68,11 @@ class ErrorReader:
             self.lines.append((now, text))
 
 
+def stop_lines(texts):
+    """Those lines of a program that say that it crashed or stopped at a missing function."""
+    return [text for text in texts if any(words in text for words in STOP_WORDS)]
+
+
 def plain_names(names, tool="llvm-undname"):
     """{decorated name: readable name}, for the C++ names by the compiler tools' own reader when it is there; a C name loses
     the underscore a Windows object puts in front of it."""
@@ -87,11 +93,11 @@ def plain_names(names, tool="llvm-undname"):
     return got
 
 
-def source_of(owner):
-    """The game source file an object of the map is named for, or the object's own name."""
+def source_of(owner, game_files):
+    """The game source file an object of the map is named for, or the object's own name. game_files: {name: path}"""
     base = os.path.basename(owner.replace("\\", "/")).split(":")[-1]
     stem = re.sub(r"\.(obj|o)$", "", base)
-    return next(("src/" + stem + ext for ext in (".cpp", ".c") if os.path.isfile(os.path.join(ROOT, "src", stem + ext))), base)
+    return game_files.get(stem + ".cpp", base)
 
 
 class Places:
@@ -100,7 +106,7 @@ class Places:
     def __init__(self, map_file):
         self.rows, self.owner = read_map(map_file)
         self.keys = [a for a, _ in self.rows]
-        self.plain = {}
+        self.plain, self.game_files = {}, source_tree.by_name()
 
     def raw(self, address):
         """(the decorated name, the offset from it), or None."""
@@ -119,7 +125,7 @@ class Places:
         if not found:
             return {"text": "0x%08x (outside the image's names)" % address}
         name, offset = found
-        source, shown = source_of(self.owner.get(name, "")), self.plain.get(name, name)
+        source, shown = source_of(self.owner.get(name, ""), self.game_files), self.plain.get(name, name)
         return {"text": "%s+0x%x (%s)" % (shown, offset, source), "function": shown, "offset": "0x%x" % offset, "source": source}
 
 
@@ -176,18 +182,21 @@ def caller_address(return_address):
     return return_address - 1
 
 
-def crash_stop(c, places, code):
-    """Return the crash details, fault location and possible callers from the crash line matched by C.
+def crash_stop(crash, places, code):
+    """Return the crash details, fault location and possible callers from the line matched by CRASH.
     Keep a possible return address unless the image's code rules it out."""
-    base, at = int(c.group(3), 16), int(c.group(2), 16)
-    own = [int(w, 16) - base + IMAGE_BASE for w in (c.group(6) or "").split() if 0 <= int(w, 16) - base < IMAGE_MOST]
+    exception, at, image_base, access, touched, stack = crash.groups()
+    base = int(image_base, 16)
+    offset = int(at, 16) - base
+    words = (int(word, 16) for word in (stack or "").split())
+    own = [word - base + IMAGE_BASE for word in words if 0 <= word - base < IMAGE_MOST]
     callers = [caller_address(a) for a in own if code is None or code.after_call(a) is not False]
-    in_image = 0 <= at - base < IMAGE_MOST
-    places.learn(([at - base + IMAGE_BASE] if in_image else []) + callers)
-    return {"kind": "crash", "exception": "0x" + c.group(1), "what": EXCEPTIONS.get(c.group(1), "exception 0x" + c.group(1)),
-            "at": places.where(at - base + IMAGE_BASE) if in_image else
-            {"text": "0x%s, outside the image (a system library's code)" % c.group(2)},
-            "access": "%s 0x%s" % (c.group(4), c.group(5)) if c.group(4) else "",
+    in_image = 0 <= offset < IMAGE_MOST
+    places.learn(([offset + IMAGE_BASE] if in_image else []) + callers)
+    return {"kind": "crash", "exception": "0x" + exception, "what": EXCEPTIONS.get(exception, "exception 0x" + exception),
+            "at": places.where(offset + IMAGE_BASE) if in_image else
+            {"text": "0x%s, outside the image (a system library's code)" % at},
+            "access": "%s 0x%s" % (access, touched) if access else "",
             "stack": [places.where(a) for a in callers], "stack words": len(own),
             "not after a call": len(own) - len(callers)}
 
@@ -203,10 +212,10 @@ def find_stop(status, outs, errs, places, seconds, harness_stop=None, code=None,
     if crash:
         stop.update(crash_stop(crash, places, code))
     elif missing:
-        caller = caller_address(int(missing.group(4), 16) - int(missing.group(5), 16) + IMAGE_BASE)
+        group, name, _, called_from, base = missing.groups()
+        caller = caller_address(int(called_from, 16) - int(base, 16) + IMAGE_BASE)
         places.learn([caller])
-        stop.update({"kind": "missing", "missing": missing.group(2), "group": missing.group(1),
-                     "called from": places.where(caller)})
+        stop.update({"kind": "missing", "missing": name, "group": group, "called from": places.where(caller)})
     elif harness_stop:
         stop.update({"kind": "stopped by the harness", "why": harness_stop})
     elif status == TIME_STATUS or TIME_RE.search(both):

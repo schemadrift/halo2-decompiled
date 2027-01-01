@@ -76,7 +76,9 @@ class Console:
         self.facts = {}
 
     def read_code(self, program):
-        """{function: [(address, instruction, operands)]}, without the tables of a switch, which lie behind its function's code"""
+        """Map each function's start address to a list of (address, instruction, operands).
+        Skip switch tables that follow the function's instructions.
+        """
         code, tables = collections.defaultdict(list), {}
         for address, word, operands in instructions(program):
             function = self.function_at(address)
@@ -127,7 +129,7 @@ class Console:
         return calls, variables, float_operations, ends.pop() if len(ends) == 1 else None
 
     def works_on(self, start):
-        """Map each global address to the largest byte offset used by this function or its callees.
+        """Map each global address to the largest byte offset named in an operand of this function or its callees.
         Return None if any function in the search cannot run in isolation.
         """
         seen, todo, variables = set(), [start], {}

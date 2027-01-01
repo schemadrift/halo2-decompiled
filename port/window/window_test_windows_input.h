@@ -6,8 +6,9 @@
    mode_keys runs a keyboard and mouse script. mode_script checks how
    the window shares gamepad ports with a gamepad script. */
 
-/* If the new window lacks focus, report it when requested and present a frame
-   so the window processes the change before the next read. */
+/* Give the test's window the keyboard focus if it lacks it. Then present a
+   frame so the window processes the change before the next read. If note is
+   not NULL, write it to the results before the focus changes. */
 static void focus_test_window(const char *note)
 {
 	if (system_get_focus() == test_window)
@@ -82,8 +83,8 @@ static void input_keys(void)
 static void input_taps(void)
 {
 	post_key_tap(SCAN_SPACE);
-	system_post(test_window, MESSAGE_LEFT_DOWN, 0, 0);
-	system_post(test_window, MESSAGE_LEFT_UP, 0, 0);
+	system_post(test_window, PORT_SYSTEM_LEFT_DOWN, 0, 0);
+	system_post(test_window, PORT_SYSTEM_LEFT_UP, 0, 0);
 	read_pad();
 	test_check("keyboard", "a key and a button tapped between two reads still read as held at the next one",
 		analog_is(255, 0, 0, 0, 0, 0, 0, 255));
@@ -101,19 +102,29 @@ static void input_taps(void)
 	test_check("keyboard", "and let go at the read after that", nothing_held());
 }
 
+/* Check which presses and releases between two reads reach the game. Two
+   taps must give two presses. A key let go for no time must stay held.
+   A key let go for 80 ms must read as let go once. */
 static void input_presses(void)
 {
+	enum { DISTINCT_PRESS_MS = 80 };
+	/* One letter for each read: D for held, a dot for nothing held and
+	   ? for anything else. The bounce test writes a dot for both of the
+	   last two. */
 	char found[5];
 	int i;
 	/* Separate the taps by 80 ms so their message timestamps show two
-	   distinct presses even if the window handles them together. */
+	   distinct presses. The window
+	   can ignore a release shorter than 33 ms as a worn contact
+	   (PORT_WINDOW_GAP in window_player.c). */
 	for (i = 0; i < 2; i++)
 	{
 		post_key_tap(SCAN_W);
 		post_key_tap(SCAN_Q);
-		system_post(test_window, MESSAGE_LEFT_DOWN, 0, 0);
-		system_post(test_window, MESSAGE_LEFT_UP, 0, 0);
-		test_sleep(80);
+		system_post(test_window, PORT_SYSTEM_LEFT_DOWN, 0, 0);
+		system_post(test_window, PORT_SYSTEM_LEFT_UP, 0, 0);
+		present_test_frame(); /* Stamp this tap before the next, without a gamepad read. */
+		test_sleep(DISTINCT_PRESS_MS);
 	}
 	for (i = 0; i < 5; i++)
 	{
@@ -124,29 +135,21 @@ static void input_presses(void)
 	test_check("keyboard", "a key of a stick, a key of a button and a mouse button tapped twice between two reads: two "
 		"presses, with a read between them that has all three let go",
 		memcmp(found, "D.D..", 5) == 0);
-	/* Simulate contact bounce by releasing and pressing Q immediately.
-	   Retry if posting the two messages takes 10 ms or more. Then try
-	   an 80 ms release, which must appear in one gamepad read. */
+	/* The release and press have the same timestamp, as for a worn contact. */
 	post_key(SCAN_Q, 1, 0);
 	read_pad();
-	for (i = 0; i < 20; i++)
+	post_key(SCAN_Q, 0, 0);
+	post_key(SCAN_Q, 1, 0);
+	for (i = 0; i < 2; i++)
 	{
-		double began = test_now(), took;
-		post_key(SCAN_Q, 0, 0);
-		post_key(SCAN_Q, 1, 0);
-		took = test_now() - began;
-		for (int sample = 0; sample < 2; sample++)
-		{
-			read_pad();
-			found[sample] = analog_is(0, 255, 0, 0, 0, 0, 0, 0) ? 'D' : '.';
-		}
-		if (took < 0.010)
-			break;
+		read_pad();
+		found[i] = analog_is(0, 255, 0, 0, 0, 0, 0, 0) ? 'D' : '.';
 	}
 	test_check("keyboard", "a held key let go for no time (a worn contact) is held at every read",
 		memcmp(found, "DD", 2) == 0);
 	post_key(SCAN_Q, 0, 0);
-	test_sleep(80);
+	present_test_frame();
+	test_sleep(DISTINCT_PRESS_MS);
 	post_key(SCAN_Q, 1, 0);
 	for (i = 0; i < 3; i++)
 	{
@@ -163,15 +166,15 @@ static void input_mouse(void)
 {
 	int first, second, third, presses, previous, i;
 	/* the mouse's buttons and wheel */
-	system_post(test_window, MESSAGE_LEFT_DOWN, 0, 0);
-	system_post(test_window, MESSAGE_RIGHT_DOWN, 0, 0);
-	system_post(test_window, MESSAGE_MIDDLE_DOWN, 0, 0);
+	system_post(test_window, PORT_SYSTEM_LEFT_DOWN, 0, 0);
+	system_post(test_window, PORT_SYSTEM_RIGHT_DOWN, 0, 0);
+	system_post(test_window, PORT_SYSTEM_MIDDLE_DOWN, 0, 0);
 	read_pad();
 	test_check("mouse", "left and right buttons: the right and left triggers; the middle: the right stick's press",
 		analog_is(0, 0, 0, 0, 0, 0, 255, 255) && test_pad.buttons == PAD_RIGHT_STICK);
-	system_post(test_window, MESSAGE_LEFT_UP, 0, 0);
-	system_post(test_window, MESSAGE_RIGHT_UP, 0, 0);
-	system_post(test_window, MESSAGE_MIDDLE_UP, 0, 0);
+	system_post(test_window, PORT_SYSTEM_LEFT_UP, 0, 0);
+	system_post(test_window, PORT_SYSTEM_RIGHT_UP, 0, 0);
+	system_post(test_window, PORT_SYSTEM_MIDDLE_UP, 0, 0);
 	read_pad();
 	test_check("mouse", "the buttons up: nothing held", nothing_held());
 	post_wheel(TEST_WHEEL_NOTCH);
@@ -208,7 +211,7 @@ static void input_focus(void)
 	char text[200];
 	/* the focus lost lets go of everything; back, the capture again */
 	post_key(SCAN_W, 1, 0);
-	system_post(test_window, MESSAGE_LEFT_DOWN, 0, 0);
+	system_post(test_window, PORT_SYSTEM_LEFT_DOWN, 0, 0);
 	read_pad();
 	test_check("focus", "held: W and the left button", w_and_left_held());
 	system_set_focus(NULL);
@@ -217,7 +220,7 @@ static void input_focus(void)
 	test_check("focus", "the focus lost: nothing stays held, the capture let go", nothing_held() &&
 		status.focused == 0 && status.capture_wanted == 0 && status.captured == 0);
 	post_key(SCAN_W, 0, 0);
-	system_post(test_window, MESSAGE_LEFT_UP, 0, 0);
+	system_post(test_window, PORT_SYSTEM_LEFT_UP, 0, 0);
 	system_set_focus(test_window);
 	read_pad();
 	port_window_read_status(&status);
@@ -231,6 +234,9 @@ static void input_focus(void)
 static void mode_input(void)
 {
 	struct port_window_status status;
+	test_clock_stop();
+	stamp_input = 1;
+	port_window_system_stand_in("PeekMessageA", (void *)pc_peek);
 	if (!present_test_frame())
 	{
 		test_check("gamepad", "the window opens", 0);
@@ -284,16 +290,19 @@ static void mode_script(void)
    consecutive reads show nothing held, or after 1400 reads.
    When Linux results are available, wine_test.py compares the two
    runs through the last step timed by read count. It always checks
-   the final press, timed in seconds, separately. */
+   the final press, timed in seconds, separately. The nine lines that the
+   window must refuse are KEYS_REFUSED in test_tools.py. */
 static void mode_keys(void)
 {
+	enum { EXPECTED_REFUSED_LINES = 9 };
 	struct port_window_status status;
 	int reads = 0, quiet = 0, held = 0;
+	test_clock_stop();
 	test_check("keys", "the first frame opens the window", present_test_frame() == 1);
 	port_window_read_status(&status);
 	test_check("keys", "the window read the key script by its Windows path: its steps, and the nine lines it "
-		"cannot read left out", status.key_script_steps > 0 && status.key_script_refused == 9 &&
-		status.key_script_made == 0 && status.port == 0);
+		"cannot read left out", status.key_script_steps > 0 &&
+		status.key_script_refused == EXPECTED_REFUSED_LINES && status.key_script_made == 0 && status.port == 0);
 	if (!test_pad.before_read)
 	{
 		test_check("keys", "the runtime calls the window before each read of its port", 0);
@@ -443,7 +452,7 @@ static void walking_leaves_other_controls_unchanged(void)
 	post_key(SCAN_L, 1, 0);
 	post_key(SCAN_SPACE, 1, 0);
 	post_key(SCAN_UP, 1, 0);
-	system_post(test_window, MESSAGE_LEFT_DOWN, 0, 0);
+	system_post(test_window, PORT_SYSTEM_LEFT_DOWN, 0, 0);
 	read_pad();
 	test_check("walk", "with left shift down the right stick's keys keep its end, and the buttons, the pad's "
 		"directions and the triggers are as without it", sticks_are(0, 0, 32767, 32767) &&
@@ -457,7 +466,7 @@ static void releasing_all_controls_leaves_pad_idle(void)
 	post_key(SCAN_L, 0, 0);
 	post_key(SCAN_SPACE, 0, 0);
 	post_key(SCAN_UP, 0, 0);
-	system_post(test_window, MESSAGE_LEFT_UP, 0, 0);
+	system_post(test_window, PORT_SYSTEM_LEFT_UP, 0, 0);
 	post_key(SCAN_LEFT_SHIFT, 0, 0);
 	read_pad();
 	test_check("walk", "every key up: nothing held", nothing_held());
@@ -570,13 +579,13 @@ static void mode_changes(void)
 	read_pad();
 	post_key(SCAN_F, 1, 0);
 	post_key(SCAN_V, 1, 0);
-	system_post(test_window, MESSAGE_RIGHT_DOWN, 0, 0);
+	system_post(test_window, PORT_SYSTEM_RIGHT_DOWN, 0, 0);
 	read_pad();
 	test_check("changes", "the two keys and the mouse button do what the line says, and not what they did",
 		analog_is(0, 0, 0, 0, 0, 255, 255, 0) && test_pad.buttons == PAD_RIGHT_STICK);
 	post_key(SCAN_F, 0, 0);
 	post_key(SCAN_V, 0, 0);
-	system_post(test_window, MESSAGE_RIGHT_UP, 0, 0);
+	system_post(test_window, PORT_SYSTEM_RIGHT_UP, 0, 0);
 	post_key(SCAN_SPACE, 1, 0);
 	post_key(SCAN_W, 1, 0);
 	read_pad();

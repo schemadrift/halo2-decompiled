@@ -11,8 +11,8 @@
 
 static DWORD const FLAT_BACKGROUND = 0x80102030u;
 
-/* Draw the framed glyph at (left, 100) with vertex colour color. Its opaque texels should give the RGB of expected
-   after the material colour is applied. Transparent texels and all destination alpha bytes stay unchanged. */
+/* Draw the framed glyph at (left, 100) with vertex color color. Its opaque texels should give the RGB of expected
+   after the material color is applied. Transparent texels and all destination alpha bytes stay unchanged. */
 static void draw_glyph_on_the_grid(long left, DWORD color, DWORD expected)
 {
 	glyph((float)left, 100, 10, 12, 1, 1, color);
@@ -22,26 +22,26 @@ static void draw_glyph_on_the_grid(long left, DWORD color, DWORD expected)
 				expect_pixel(left + x, 100 + y, 0x00ffffffu, expected);
 }
 
-/* Checks the colors and blending of text drawn on the pixel grid through the linear and point filters. Each pixel
-   center lands on a texel center, so both filters read the same texel. Transparent texels leave the frame unchanged,
-   and the draw preserves the destination alpha. */
-static void test_text_filters(void)
+/* Checks text drawn on the pixel grid: through the linear and point filters, with a black material color, after a change
+   to the caller's program words, and with partial alphas. Each pixel center lands on a texel center, so both filters
+   read the same texel. Transparent texels leave the frame unchanged, and the draw preserves the destination alpha. */
+static void test_text_on_the_grid(void)
 {
 	sampler_states(0, D3DTEXF_LINEAR);
 	text_program(0xffffffffu);
 	draw_glyph_on_the_grid(100, 0xff3080c0, 0xff3080c0);
-	TEST_CHECK("pixel", "interface_quad_set_material's text: the font's opaque texels in the glyph's colour, the "
+	TEST_CHECK("pixel", "interface_quad_set_material's text: the font's opaque texels in the glyph's color, the "
 		"transparent border and inside leave the frame, the alpha byte not written (write mask 0x10101)",
 		drawn_as_expected("text, linear"));
 	/* the point filter (material +0x96) */
 	sampler_states(0, D3DTEXF_POINT);
 	draw_glyph_on_the_grid(120, 0xffc08030, 0xffc08030);
 	TEST_CHECK("pixel", "the same glyph through the point filter: the same texels", drawn_as_expected("text, point"));
-	/* the material's colour (C0, pack_color4f's word) multiplies */
+	/* the material's color (C0, pack_color4f's word) multiplies */
 	sampler_states(0, D3DTEXF_LINEAR);
 	text_program(0xff000000u);
 	draw_glyph_on_the_grid(140, 0xffffffff, 0xff000000);
-	TEST_CHECK("pixel", "the material's colour (the program's first constant) multiplies the texel: black gives black",
+	TEST_CHECK("pixel", "the material's color (the program's first constant) multiplies the texel: black gives black",
 		drawn_as_expected("text, the material black"));
 	/* the copy: the caller's words change after the call */
 	text_program(0xffffffffu);
@@ -57,46 +57,56 @@ static void test_text_filters(void)
 		expect_pixel(180, 100 + y, 0x00ffffffu, 0xffffffff);
 	port_backend_read_back_buffer(g_read, g_width * g_height * 4);
 	bool blended = true;
-	for (long y = 0; y < 12; y++)
-		for (long x = 1; x < 3; x++)
+	for (long x = 1; x < 3; x++)
+	{
+		float const alpha = (float)(15 - 5 * x) / 15.0f;
+		DWORD wanted = FLAT_BACKGROUND & 0xff000000u;
+		for (int shift = 0; shift < 24; shift += 8)
 		{
-			DWORD got = read_pixel(180 + x, 100 + y);
-			float a = (float)(15 - 5 * x) / 15.0f;
-			for (int c = 0; c < 3; c++)
-			{
-				long d = (long)((FLAT_BACKGROUND >> (16 - 8 * c)) & 0xff);
-				long want = (long)(255.0f * a + (float)d * (1.0f - a) + 0.5f);
-				long have = (long)((got >> (16 - 8 * c)) & 0xff);
-				if (have < want - 1 || have > want + 1)
-					blended = false;
-			}
-			if ((got >> 24) != (FLAT_BACKGROUND >> 24))
+			DWORD const background = (FLAT_BACKGROUND >> shift) & 0xff;
+			DWORD const channel = (DWORD)(255.0f * alpha + (float)background * (1.0f - alpha) + 0.5f);
+			wanted |= channel << shift;
+		}
+		for (long y = 0; y < 12; y++)
+		{
+			DWORD const got = read_pixel(180 + x, 100 + y);
+			if ((got >> 24) != (FLAT_BACKGROUND >> 24) || !words_near(got, wanted))
 				blended = false;
 			g_expected[(100 + y) * g_width + 180 + x] = got;
 		}
+	}
 	TEST_CHECK("pixel", "a glyph's partial alphas blend: source alpha, one minus source alpha, added "
 		"(render_state_set_blend_mode mode 0), within one step", drawn_as_expected("shades") && blended);
 }
 
+/* Build a color texture in swizzled order, with the bits of x and y interleaved in each texel's address. */
+static inline __attribute__((always_inline)) D3DTexture *make_swizzled_texture(DWORD width, DWORD height,
+	DWORD (*texel)(DWORD, DWORD))
+{
+	D3DTexture *texture = D3DDevice_CreateTexture2(width, height, 1, 1, 0, D3DFMT_A8R8G8B8, D3DRTYPE_TEXTURE);
+	D3DLOCKED_RECT locked;
+	D3DTexture_LockRect(texture, 0, &locked, NULL, 0);
+	for (DWORD y = 0; y < height; y++)
+		for (DWORD x = 0; x < width; x++)
+			((DWORD *)locked.pBits)[swizzled(x, y, width, height)] = texel(x, y);
+	D3DTexture_UnlockRect(texture, 0);
+	return texture;
+}
+
 /* the texel of the 8 x 4 texture below: the column in the red, the row in the green, both in the blue */
-static DWORD eight_by_four_texel(DWORD x, DWORD y)
+static inline __attribute__((always_inline)) DWORD eight_by_four_texel(DWORD x, DWORD y)
 {
 	return 0xff000000u | (x * 32 << 16) | (y * 64 << 8) | (x * 8 + y);
 }
 
-/* A swizzled 32-bit texture, 8 x 4, in bitmap_get_swizzled_offsets's order, through the point filter; the program gives
-   T0. With the scale in register 85 (1/8, 1/4) a quad gives its coordinates in texels, so each quad of 16 x 8 pixels
-   reaches over twice the texture's size both ways, a texel a pixel: the address mode shows in its right and lower
-   halves */
+/* Checks that a swizzled texture is read in bitmap_get_swizzled_offsets's order, and what the clamp and the wrap address
+   modes give past its edge. The texture is 8 x 4 with 32 bits a texel, read through the point filter. The program gives
+   T0.
+   With the scale in register 85 (1/8, 1/4) a quad gives its coordinates in texels. Each quad of 16 x 8 pixels is twice
+   the texture's size both ways, a texel a pixel, so the address mode shows in its right and lower halves. */
 static void test_swizzled_texture(void)
 {
-	D3DTexture *texture = D3DDevice_CreateTexture2(8, 4, 1, 1, 0, D3DFMT_A8R8G8B8, D3DRTYPE_TEXTURE);
-	D3DLOCKED_RECT locked;
-	D3DTexture_LockRect(texture, 0, &locked, NULL, 0);
-	for (DWORD y = 0; y < 4; y++)
-		for (DWORD x = 0; x < 8; x++)
-			((DWORD *)locked.pBits)[swizzled(x, y, 8, 4)] = eight_by_four_texel(x, y);
-	D3DTexture_UnlockRect(texture, 0);
+	D3DTexture *texture = make_swizzled_texture(8, 4, eight_by_four_texel);
 	D3DDevice_SetRenderState(D3DRS_ALPHABLENDENABLE, 0);
 	D3DDevice_SetRenderState(D3DRS_COLORWRITEENABLE, WRITE_ALL);
 	set_text_registers(1.0f / 8.0f, 1.0f / 4.0f);
@@ -121,24 +131,19 @@ static void test_swizzled_texture(void)
 }
 
 /* the texel of the 4 x 4 sprite below */
-static DWORD sprite_texel(DWORD x, DWORD y)
+static inline __attribute__((always_inline)) DWORD sprite_texel(DWORD x, DWORD y)
 {
 	return 0xff000000u | ((x * 80 + 10) << 16) | ((y * 70 + 5) << 8) | (x * 16 + y * 4);
 }
 
-/* Checks the size and texture coordinates of a point sprite drawn as in view_projection_and_weather.cpp.
-   The vertex program takes the size from v3.x. The pixel program from weather_particles_set_shader multiplies
+/* Checks the size and texture coordinates of a point sprite.
+   The test's vertex program takes the size from v3.x. view_projection_and_weather.cpp supplies the scaled size
+   in v0.w. The pixel program from weather_particles_set_shader multiplies
    the vertex color by the stage 3 texel, with texture coordinates starting at the top left of the sprite. */
 static void test_point_sprite(void)
 {
 	static own_move const size_program[1] = { { 3, 6 } };
-	D3DTexture *sprite = D3DDevice_CreateTexture2(4, 4, 1, 1, 0, D3DFMT_A8R8G8B8, D3DRTYPE_TEXTURE);
-	D3DLOCKED_RECT locked;
-	D3DTexture_LockRect(sprite, 0, &locked, NULL, 0);
-	for (DWORD y = 0; y < 4; y++)
-		for (DWORD x = 0; x < 4; x++)
-			((DWORD *)locked.pBits)[swizzled(x, y, 4, 4)] = sprite_texel(x, y);
-	D3DTexture_UnlockRect(sprite, 0);
+	D3DTexture *sprite = make_swizzled_texture(4, 4, sprite_texel);
 	load_own_program(size_program, 1);
 	set_text_registers(1.0f, 1.0f);
 	/* weather_particles_set_shader (points) */
@@ -146,7 +151,7 @@ static void test_point_sprite(void)
 	g_program.PSCombinerCount = COMBINER_FLAGS | 1;
 	enum
 	{
-		UNUSED_CONSTANTS = 0xffffffffu, FINAL_CONSTANT_SETTINGS = 0x1ff,
+		UNUSED_CONSTANTS = 0xffffffffu,
 		CLAMP_V1_R0_SUM = 0x80, SPRITE_COLOR = SIGNED_INPUT | V0, SPRITE_TEXEL = SIGNED_INPUT | T3
 	};
 	g_program.PSTextureModes = pack_texture_modes(0, 0, 0, MODE_FLAT);
@@ -159,7 +164,7 @@ static void test_point_sprite(void)
 	g_program.PSC1Mapping = UNUSED_CONSTANTS;
 	g_program.PSFinalCombinerInputsABCD = combiner_inputs(R0, INPUT_ONE);
 	g_program.PSFinalCombinerInputsEFG = FINAL_ALPHA_FROM_R0 | CLAMP_V1_R0_SUM;
-	g_program.PSFinalCombinerConstants = FINAL_CONSTANT_SETTINGS;
+	g_program.PSFinalCombinerConstants = GAME_FINAL_CONSTANTS;
 	D3DDevice_SetPixelShaderProgram(&g_program);
 	D3DDevice_SetTexture(3, (D3DBaseTexture *)sprite);
 	sampler_states(3, D3DTEXF_POINT);
@@ -178,18 +183,26 @@ static void test_point_sprite(void)
 	D3DDevice_SetTexture(3, NULL);
 	D3DResource_Release(sprite);
 	/* the vertex program and the pixel program the next test draws with */
-	use_game_program(game_program);
+	load_and_select_program(game_program);
 	plain_program(MODE_FLAT, FIRST_TEXTURE_REGISTER);
 }
 
-/* the palette's colour of an index below */
+/* Give each texel of the 4 x 4 texture a distinct palette entry. */
+static inline __attribute__((always_inline)) BYTE palette_index(DWORD x, DWORD y)
+{
+	return (BYTE)(y * 60 + x * 13);
+}
+
+/* the palette's color of an index below */
 static DWORD palette_color(DWORD index)
 {
 	return 0xff000000u | (index << 16) | ((255 - index) << 8) | (index ^ 0x5a);
 }
 
-/* A palette texture (0x0b, swizzled 4 x 4) through the stage's palette (palette_create_from_colors's 256 colors, index
-   3, device size 0), and a compressed 4 x 4 block (0x0c): red and blue ends, the thirds between */
+/* Checks a texture of palette indices, then a compressed texture.
+   The first (format 0x0b, swizzled 4 x 4) reads its colors from the stage's palette. The palette has 256 colors, as
+   palette_create_from_colors fills it for index 3 of g_palette_color_count_table. The second (format 0x0c) is one block
+   of 4 x 4 texels: its two ends are red and blue, and its other two colors lie at the thirds between them. */
 static void test_palette_and_block(void)
 {
 	D3DPalette *palette = D3DDevice_CreatePalette2(D3DPALETTE_256);
@@ -202,7 +215,7 @@ static void test_palette_and_block(void)
 	D3DTexture_LockRect(indexed, 0, &locked, NULL, 0);
 	for (DWORD y = 0; y < 4; y++)
 		for (DWORD x = 0; x < 4; x++)
-			((BYTE *)locked.pBits)[swizzled(x, y, 4, 4)] = (BYTE)(y * 60 + x * 13);
+			((BYTE *)locked.pBits)[swizzled(x, y, 4, 4)] = palette_index(x, y);
 	D3DTexture_UnlockRect(indexed, 0);
 	set_text_registers(1.0f / 4.0f, 1.0f / 4.0f);
 	D3DDevice_SetTexture(0, (D3DBaseTexture *)indexed);
@@ -211,8 +224,8 @@ static void test_palette_and_block(void)
 	glyph(250, 100, 4, 4, 0, 0, 0xffffffff);
 	for (DWORD y = 0; y < 4; y++)
 		for (DWORD x = 0; x < 4; x++)
-			expect_pixel(250 + x, 100 + y, 0xffffffffu, palette_color(y * 60 + x * 13));
-	TEST_CHECK("pixel", "a palette texture's index reads the colour from the stage's palette",
+			expect_pixel(250 + x, 100 + y, 0xffffffffu, palette_color(palette_index(x, y)));
+	TEST_CHECK("pixel", "a palette texture's index reads the color from the stage's palette",
 		drawn_as_expected("palette"));
 	D3DTexture *block = D3DDevice_CreateTexture2(4, 4, 1, 1, 0, (D3DFORMAT)FORMAT_DXT1, D3DRTYPE_TEXTURE);
 	D3DTexture_LockRect(block, 0, &locked, NULL, 0);
@@ -231,7 +244,7 @@ static void test_palette_and_block(void)
 	for (DWORD y = 0; y < 4; y++)
 		for (DWORD x = 0; x < 4; x++)
 			expect_pixel(260 + x, 100 + y, 0xffffffffu, wanted[x]);
-	TEST_CHECK("pixel", "a compressed block: its two ends and the two colours a third and two thirds between",
+	TEST_CHECK("pixel", "a compressed block: its two ends and the two colors a third and two thirds between",
 		drawn_as_expected("block"));
 	D3DDevice_SetTexture(0, NULL);
 	D3DDevice_SetPalette(0, NULL);
@@ -241,7 +254,7 @@ static void test_palette_and_block(void)
 }
 
 /* render_state_set_blend_mode's modes 1, 3, 4, 5 and 6 over a known ground, one square each. Modes 3 to 6 give whole
-   bytes; mode 1 multiplies the two colours, where a byte that is not whole may be rounded either way */
+   bytes; mode 1 multiplies the two colors, where a byte that is not whole may be rounded either way */
 static void test_blend_modes(void)
 {
 	static struct { int mode; DWORD source, destination, operation; } const blends[5] = {
@@ -269,12 +282,12 @@ static void test_blend_modes(void)
 		if (mode == 1)
 		{
 			/* Check one pixel, allowing one step of rounding in red and green. Blue must match the ground
-			   exactly because the source blue is 0xff. Use this pixel as the expected colour of the square. */
+			   exactly because the source blue is 0xff. Use this pixel as the expected color of the square. */
 			port_backend_read_back_buffer(g_read, g_width * g_height * 4);
 			result = read_pixel((long)x + 2, 102);
 			long r = (long)((result >> 16) & 0xff), g = (long)((result >> 8) & 0xff);
 			long want_r = (long)(0x60 * 0x30 / 255.0f + 0.5f), want_g = (long)(0x40 * 0xc0 / 255.0f + 0.5f);
-			TEST_CHECK("pixel", "blend mode 1 (the destination's colour, zero): the two colours multiplied",
+			TEST_CHECK("pixel", "blend mode 1 (the destination's color, zero): the two colors multiplied",
 				r >= want_r - 1 && r <= want_r + 1 && g >= want_g - 1 && g <= want_g + 1 && (result & 0xff) == 0xa0);
 		}
 		else
@@ -312,8 +325,9 @@ static void test_alpha_test(void)
 		drawn_as_expected("alpha test"));
 }
 
-/* The cull mode: 0x901 (the text's) keeps the corners clockwise on the screen and drops the others; 0x900 the reverse;
-   0 keeps both. Under each a clockwise square, then the other way round */
+/* Checks the three cull modes. D3DCULL_CCW (0x901, the text's) keeps the corners clockwise on the screen and drops the
+   others. D3DCULL_CW (0x900) does the reverse, and 0 keeps both. Under each mode the test draws a clockwise square, then
+   one the other way round. */
 static void test_cull_mode(void)
 {
 	DWORD modes[3] = { D3DCULL_CCW, D3DCULL_CW, 0 };
@@ -330,7 +344,7 @@ static void test_cull_mode(void)
 	}
 	D3DDevice_SetRenderState(D3DRS_CULLMODE, D3DCULL_CCW);
 	TEST_CHECK("pixel", "the cull mode 0x901 keeps text_draw_glyph_quad's clockwise corners and drops the "
-		"anticlockwise; 0x900 the reverse; 0 keeps both", drawn_as_expected("cull"));
+		"counterclockwise; 0x900 the reverse; 0 keeps both", drawn_as_expected("cull"));
 }
 
 /* Pass R0's alpha through stage 1 and select the program with R0 as the final color and alpha. */
@@ -382,7 +396,8 @@ static void test_program_mappings(void)
    shader_submit_changed_pixel_constants sets C0 and C1 through states 10 + stage and 18 + stage.
    Stage 0 adds C0 (red) and C1 (green). Stage 1 multiplies the sum by stage 0's alpha and adds its own C0 (blue).
    States 10, 18 and 11 each change one channel. State 25 sets an unused constant. State 26 falls past both arrays
-   and must leave PSAlphaOutputs[0] intact, or stage 0 loses its alpha. */
+   and must leave PSAlphaOutputs[0] intact. If 0xc overwrites that word, stage 0 sends C*D (zero) to R0
+   instead of A*B. The next stage then loses the red and green channels. */
 static void test_stage_constants(void)
 {
 	static struct { DWORD state, value, color; } const steps[5] = {
@@ -418,11 +433,14 @@ static void test_stage_constants(void)
 		drawn_as_expected("constants as states"));
 }
 
-/* A color halfway between two bytes becomes the lower one, for each of the 255 halves: a quad of 2 x 4 pixels each. The
-   game's glow averages a picture several times, and with halves rounded up each pass would make it brighter. The lighter
-   way has to do the same, so its pixels are compared here without the steps that it is allowed elsewhere. Only a chip
-   that keeps marked numbers in 16-bit floats (WATCH_HALF=1) may give either of the two bytes, as nothing adds up here:
-   test_picture_averaged_often has the program that averages */
+/* Checks that all 255 colors halfway between adjacent byte values round down. Each fills a 2 x 4 pixel quad.
+   The game's glow averages a picture several times. Rounding halves up would brighten it on each pass.
+   The lighter Vulkan shading path normally allows small differences in the frame comparison. A second check
+   here requires every pixel in these quads to match exactly.
+   WATCH_HALF=1 simulates a chip that rounds shader results marked for half precision to 16-bit floats
+   (host/vulkan_watch_half.c). The second check accepts either adjacent byte value when WATCH_HALF
+   starts with 1.
+   This test draws each color directly. test_picture_averaged_often checks the program that averages colors. */
 static void test_halves_go_down(void)
 {
 	char const *half_chip = getenv("WATCH_HALF");
@@ -438,8 +456,8 @@ static void test_halves_go_down(void)
 		float const xs[4] = { left, left + 2.0f, left + 2.0f, left }, ys[4] = { 440.0f, 440.0f, 444.0f, 444.0f };
 		for (int i = 0; i < 4; i++)
 		{
-			D3DDevice_SetVertexData4f(9, half, half, half, half);
-			D3DDevice_SetVertexData2f(0, xs[i], ys[i]);
+			D3DDevice_SetVertexData4f(TEST_COLOR_INPUT, half, half, half, half);
+			D3DDevice_SetVertexData2f(D3DVSDE_POSITION, xs[i], ys[i]);
 		}
 		expect_rectangle(64 + 2 * byte, 440, 66 + 2 * byte, 444, 0xffffffffu, byte * 0x01010101u);
 	}
@@ -464,7 +482,7 @@ static void draw_flat_frame(void)
 	set_text_registers(1.0f, 1.0f);
 	text_states();
 	D3DDevice_SetTexture(0, (D3DBaseTexture *)g_font);
-	test_text_filters();
+	test_text_on_the_grid();
 	test_swizzled_texture();
 	test_point_sprite();
 	test_palette_and_block();
@@ -506,7 +524,7 @@ static void draw_text_off_the_grid(void)
 	for (long x = 0; x < (long)g_width; x++)
 		if (read_pixel(x, 150) != 0xff202020 || read_pixel(x, 400) != 0xff202020)
 			untouched = false;
-	TEST_CHECK("pixel", "text among glyphs off the grid: a glyph on the grid keeps its exact colour", exact);
+	TEST_CHECK("pixel", "text among glyphs off the grid: a glyph on the grid keeps its exact color", exact);
 	TEST_CHECK("pixel", "rows no glyph covers keep the clear", untouched);
 	/* With checking on, the lock reads the software frame. Allow one step per byte when the card blends.
 	   All other comparisons must match exactly. */

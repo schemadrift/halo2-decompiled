@@ -5,7 +5,9 @@ import re
 import shutil
 from pathlib import Path
 
-from .common import NAME, ROOT, first, linux_program, made, script
+from test_discs import game_files, make_folder
+
+from .common import AWKWARD_NAME, ROOT, first, linux_program, make_linux_folder, script
 from .pc import PC
 
 FLATPAK = (Path("/var/lib/flatpak/runtime"), Path.home() / ".local" / "share" / "flatpak" / "runtime")
@@ -84,7 +86,8 @@ print("started with status %d, %s" % (started, "it did not end" if game() else "
 
 
 def other_system(desktop):
-    """[the folders of a flatpak platform, its 32-bit part and that one's drivers], or None"""
+    """[the folders of a Flatpak platform, a 32-bit runtime and that runtime's drivers], or None.
+    The platform and the 32-bit runtime may come from different releases."""
     for base in FLATPAK:
         for platform in sorted(base.glob(PLATFORMS[desktop] + "/x86_64/*/active/files")):
             for part in sorted(base.glob("org.freedesktop.Platform.Compat.i386/x86_64/*/active/files"), reverse=True):
@@ -108,10 +111,10 @@ class OtherPC(PC):
         (own / "kde.py").write_text(KDE_RULES)
         (own / "session.py").write_text(SESSION)
 
-    def system(self, lacks):
+    def sandbox_words(self, lacks):
         platform, part, drivers = self.parts
         there = "/app/lib/i386-linux-gnu"
-        words = self.ANY + ["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run", "--tmpfs", "/var", "--tmpfs", "/" + "home",
+        words = self.BWRAP + ["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run", "--tmpfs", "/var", "--tmpfs", "/" + "home",
                             "--tmpfs", "/app", "--ro-bind", str(platform), "/usr", "--ro-bind", str(part), there, "--tmpfs", there + "/GL",
                             "--ro-bind", str(drivers), there + "/GL/default", "--dir", "/etc/vulkan",
                             "--ro-bind", str(drivers / "vulkan" / "icd.d"), "/etc/vulkan/icd.d"]
@@ -125,7 +128,8 @@ class OtherPC(PC):
         return words + ["--ro-bind", str(self.base / "folders"), "/tmp/folders"]
 
     def click(self, seconds, **env):
-        """the entry in the desktop's menu, started by the desktop's own rules"""
+        """Start the entry in the desktop's menu by the desktop's own rules. A game that still runs after this many seconds is
+        interrupted. Return the finished process: the last line that SESSION prints says how the start went."""
         # (the display is one that is not there: the start file looks for the names alone, and the stand-in opens nothing)
         return self.run("python3", self.OWN + "/session.py", str(seconds), *RULES[self.desktop],
                         self.OWN + "/.local/share/applications/halo2-port.desktop", DISPLAY=":none", XDG_CURRENT_DESKTOP=self.desktop, **env)
@@ -133,6 +137,11 @@ class OtherPC(PC):
     def text(self, name):
         file = self.base / "own" / name
         return file.read_text(errors="replace") if file.exists() else ""
+
+
+def menu_start_succeeded(pc, click):
+    """Check that the launcher returned zero, the game is no longer running and the stand-in logged one file request."""
+    return "status 0, it ended" in click.stdout and pc.text("asked").count("--file-selection") == 1
 
 
 def check_other_one(check, desktop, folder, copy):
@@ -152,11 +161,11 @@ def check_other_one(check, desktop, folder, copy):
         valid = pc.run("desktop-file-validate", pc.OWN + "/.local/share/applications/halo2-port.desktop")
         good = good and valid.returncode == 0 and not (valid.stdout + valid.stderr).strip()
     check(said + "the entry in the menu", good, p, entry)
-    # (the stand-in's own part knows no home)
+    # (stand_in_game.c takes the saves' folder from HALO2_PORT_ROOT and does not look for one under HOME)
     p = pc.click(20, HALO2_PORT_ROOT=pc.OWN + "/saves")
     data = pc.text("saves/data-folder.txt")
-    check(said + "a click on it: the copy is asked for, the game starts", "status 0, it ended" in p.stdout and
-          pc.text("said.txt") == "main ran [%s]\n" % pc.COPY and data == pc.COPY + "\n" and pc.text("asked").count("--file-selection") == 1,
+    check(said + "a click on it: the copy is asked for, the game starts", menu_start_succeeded(pc, p) and
+          pc.text("said.txt") == "main ran [%s]\n" % pc.COPY and data == pc.COPY + "\n",
           p, pc.text("said.txt"), pc.text("asked"))
     (pc.base / "own" / "asked").unlink(missing_ok=True)
     p = pc.click(20, HALO2_PORT_ROOT=pc.OWN + "/saves")
@@ -167,11 +176,11 @@ def check_other(check):
     desktops = [desktop for desktop in PLATFORMS if other_system(desktop)] if shutil.which("bwrap") else []
     if not desktops:
         return "skipped (no bubblewrap, or no flatpak platform with its 32-bit part)"
-    folder = made(NAME, linux_program())
+    folder = make_linux_folder(AWKWARD_NAME, linux_program())
     # (the first start's program can need a newer C library than the maker allows)
     (folder / "halo2-port").write_bytes(first.build(ROOT / "port").read_bytes())
-    PC.FOLDER = PC.FOLDER.replace("Halo 2", NAME)                # (the entry's reader has every sign to undo; later PCs keep this name)
-    copy = first.make_folder(first.OUT / "copy", first.game_files())
+    PC.FOLDER = PC.FOLDER.replace("Halo 2", AWKWARD_NAME)                # (the entry's reader has every sign to undo; later PCs keep this name)
+    copy = make_folder(first.OUT / "copy", game_files())
     with concurrent.futures.ThreadPoolExecutor(2) as pool:
         for done in [pool.submit(check_other_one, check, desktop, folder, copy) for desktop in desktops]:
             done.result()

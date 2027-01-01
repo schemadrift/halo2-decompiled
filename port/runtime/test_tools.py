@@ -1,5 +1,9 @@
 """port/runtime/test_tools.py: what the runtime's tests share: how a game object is built, a folder of its own and a bare
-environment for each test, the results by call, and programs under Wine. test.py has the tests."""
+environment for each test, the results by call, and programs under Wine. test.py has the tests.
+
+Start at test_environment and StandIns, which keep the tests away from the player's folders. Results holds the checks of
+a test, and Part adds up the runs of a report. linux_start, run_under_wine and run_under_wine_terminal start a program.
+game_cxx gives the command for a game object, and game_units the game's files that a test is linked with."""
 
 import importlib.util
 import os
@@ -12,9 +16,14 @@ import tempfile
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+sys.path.append(str(ROOT / "tools"))
+import source_tree  # noqa: E402
 RUNTIME = ROOT / "port" / "runtime"
 OUT = ROOT / "build" / "port" / "runtime"
-# what test.py was started with
+# What test.py was started with, for the test of saves that are cut off
+# (saves_test.py): how many times it ends the program at a random moment, None
+# for that file's own number (KILLS); and whether it tries every simulated disk
+# under Wine too, not every fourth
 SAVE_KILLS = None   # --kills
 EVERY_CUT = False   # --every-cut
 
@@ -67,7 +76,7 @@ class Results:
 
 def run_faults(results, output, code, status=0):
     """What is wrong with a finished run beside the checks that failed: another exit status than the one it is to have, no
-    last line (test.h's test_done), or no check at all. RESULTS has the checks that OUTPUT tells of."""
+    last line (the "done ..." that each test prints), or no check at all. RESULTS has the checks that OUTPUT tells of."""
     ended_early = "\ndone " not in "\n" + output
     if results.bad and not ended_early:
         return []                   # (its checks say what is wrong, and give it that status)
@@ -94,7 +103,7 @@ class Part:
         self.failed = self.failed or wrong
 
     def count(self, results, wrong, name):
-        """a run with these results"""
+        """Adds one run to the counts. wrong: whether the run failed. name: what wrong_runs calls it then."""
         self.runs += 1
         self.wrong_runs += [name] * bool(wrong)
         self.checks += results.count
@@ -194,9 +203,11 @@ class StandIns:
 
 
 def refusal_checks(start, prefix=""):
-    """a test program given a folder that is not its own: it has to end at
-    once with TEST_ROOT_STATUS and leave that folder as it is. start: runs
-    the program with settings, (its output, its status)"""
+    """Checks that a test program refuses a folder that is not its own, given
+    as the root and then as a drive. It has to end at once with
+    TEST_ROOT_STATUS and leave that folder as it is. start(settings) runs the
+    program and returns (its output, its status). prefix is what the program
+    needs before a host path. Returns the checks as Results.add takes them."""
     checks = []
     with tempfile.TemporaryDirectory(prefix="refused-", dir=OUT) as top:
         own, other = pathlib.Path(top) / "own", pathlib.Path(top) / "own of the player"
@@ -219,8 +230,8 @@ DRIVES_SMALL_DISKS = ("/run/lock", "/dev/shm", "/tmp")
 
 
 def small_disk():
-    """a folder with less free room than the copies of the maps may take (they
-    take 1.5 GB), or None"""
+    """a folder with less than 1 GB of free room, or None. That is too little
+    for the copies of the maps, which take 1.5 GB"""
     for folder in DRIVES_SMALL_DISKS:
         try:
             disk = os.statvfs(folder)
@@ -232,7 +243,9 @@ def small_disk():
 
 
 def small_folder():
-    """a folder of a test's own on the small disk"""
+    """Makes a marked folder of a test's own on the small disk and returns its
+    path. Ask small_disk first: without a small disk the folder is made in
+    the system's temporary folder. The caller removes it."""
     folder = tempfile.mkdtemp(prefix="port-runtime-test-", dir=small_disk())
     mark_test_root(folder)
     return folder
@@ -250,9 +263,10 @@ KEPT_TIMES_FOLDER = {"files_test": "y/times", "host_layer_test": "times"}
 
 
 def make_kept_times(root, stem):
-    """the mark of a test's fresh root; and the files of KEPT_TIMES for the
-    two tests that read them (KEPT_TIMES_FOLDER), and for the file test a
-    folder with a link whose file is gone"""
+    """Prepares a test's fresh root. Every test's root gets the mark that lets
+    the test write there. The two tests in KEPT_TIMES_FOLDER also get the
+    files of KEPT_TIMES, and the file test a folder with a link whose file is
+    gone."""
     mark_test_root(root)
     if stem not in KEPT_TIMES_FOLDER:
         return
@@ -273,7 +287,7 @@ def make_kept_times(root, stem):
 # ---------------------------------------------------------------------------
 # How a test's program is started
 
-# Windows tests that run with the host's address randomisation off. With it
+# Windows tests that run with the host's address randomization off. With it
 # on something of the host's sits in one of the program's fixed places
 # (host_memory.h) in about 1 start in 11 under Wine, whose own host side
 # shares the program's 32-bit space, and in 1 in 14 on Linux.
@@ -284,9 +298,10 @@ FIXED_LAYOUT = {"places_test.cpp"}
 ADDR_NO_RANDOMIZE = 0x0040000
 
 
-def no_randomisation():
-    """in the test's process, before it starts: the host's address
-    randomisation off (personality(2), Linux)"""
+def no_randomization():
+    """Turns the host's address randomization off (personality(2), Linux).
+    Call it in the test's process before the program starts. The value
+    0xffffffff changes nothing and only asks for the present setting."""
     import ctypes
     libc = ctypes.CDLL(None, use_errno=True)
     persona = libc.personality(0xffffffff)
@@ -295,10 +310,11 @@ def no_randomisation():
 
 
 def stack_limit(room):
-    """in the test's process, before it starts: the stack's soft limit, and
-    the randomisation off"""
+    """Sets the stack's soft limit to room bytes and turns the address
+    randomization off. Call it in the test's process before the program
+    starts. A hard limit below room leaves the stack's limit as it is."""
     import resource
-    no_randomisation()
+    no_randomization()
     hard = resource.getrlimit(resource.RLIMIT_STACK)[1]
     if hard == resource.RLIM_INFINITY or hard >= room:
         resource.setrlimit(resource.RLIMIT_STACK, (room, hard))
@@ -318,6 +334,20 @@ def windows_path(path):
     return "Z:" + str(path).replace("/", "\\")
 
 
+def wine_error_path(out_path):
+    """The file of a Wine run's standard error, beside that of its output."""
+    return pathlib.Path(str(out_path) + ".err")
+
+
+def take_wine_output(out_path, log, start):
+    """Take the carriage returns out of a finished Wine run's output file, and return the output. The log gets START, the
+    line on how the program was started, the output and the standard error."""
+    output = out_path.read_text(errors="replace").replace("\r", "")
+    log.append(start + output + wine_error_path(out_path).read_text(errors="replace"))
+    out_path.write_text(output)
+    return output
+
+
 def run_under_wine(cmd, log, out_path, **kw):
     """Runs a Windows program with its output in files (out_path and
     out_path.err), not pipes, and waits for the program alone. Wine may
@@ -326,37 +356,36 @@ def run_under_wine(cmd, log, out_path, **kw):
     output and outlive it; a pipe would then stay open after the program
     has ended. Returns the output without carriage returns and the exit
     status ("timeout" when it did not end in time)."""
-    err_path = pathlib.Path(str(out_path) + ".err")
-    with open(out_path, "wb") as stdout_file, open(err_path, "wb") as err_file:
+    with open(out_path, "wb") as stdout_file, open(wine_error_path(out_path), "wb") as err_file:
         try:
             code = subprocess.run(cmd, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=stdout_file, stderr=err_file,
                                   **kw).returncode
         except subprocess.TimeoutExpired:
             code = "timeout"
-    output = out_path.read_text(errors="replace").replace("\r", "")
-    log.append("$ " + " ".join(str(c) for c in cmd) + "\n" + output + err_path.read_text(errors="replace"))
-    out_path.write_text(output)
-    return output, code
+    return take_wine_output(out_path, log, "$ %s\n" % " ".join(str(c) for c in cmd)), code
 
 
 def run_under_wine_terminal(cmd, log, out_path, wait_line, presses, timeout=120, delay=0.3, before_start=None,
                             key=b"\x03", then=(), **kw):
-    """As run_under_wine, for a run in which Ctrl+C is typed. The program's
-    standard input is a terminal of its own (a pseudo-terminal, in a session
-    of its own), which makes Wine give the program a console; its output
-    still goes to the two files. When wait_line shows in the output (either
-    file), the byte 03 is written to the terminal, as a keyboard's Ctrl+C:
-    presses times, delay seconds after the line and then 1 s apart. Only
-    that terminal's own program gets the key (key: another one than Ctrl+C,
-    typed once Wine's console has the terminal, which it takes from line
-    mode as it begins to read: a key typed before that is thrown away).
-    then: more of the kind, (line, key), each typed once after the ones before.
+    """Runs a Windows program as run_under_wine does, and types keys while it
+    runs. The program's standard input is a terminal of its own (a
+    pseudo-terminal, in a session of its own), which makes Wine give the
+    program a console. Its output still goes to the two files.
+    When wait_line shows in either file, key is typed presses times: first
+    delay seconds after the line, then 1 s apart. Only that terminal's own
+    program gets it. The default key is the byte 03, a keyboard's Ctrl+C.
+    Any other key also waits until Wine's console has taken the terminal from
+    line mode, which it does as it begins to read: a key typed before that is
+    thrown away.
+    then: more keys, (line, key), each typed once after the ones before.
+    timeout: the seconds after which the program is killed.
     before_start, if given, runs in the program's process before it starts.
-    Returns the output, the exit status and the number of presses typed."""
+    Returns the output, the exit status ("timeout" when it did not end in
+    time) and the number of keys typed."""
     import fcntl
     import pty
     import termios
-    err_path = pathlib.Path(str(out_path) + ".err")
+    err_path = wine_error_path(out_path)
     master, slave = pty.openpty()
 
     def own_terminal():
@@ -391,11 +420,8 @@ def run_under_wine_terminal(cmd, log, out_path, wait_line, presses, timeout=120,
             p.wait()
             code = "timeout"
     os.close(master)
-    output = out_path.read_text(errors="replace").replace("\r", "")
-    log.append("$ " + " ".join(str(c) for c in cmd) + " (a terminal of its own; %s typed %d times)\n" % (
-        "Ctrl+C" if key == b"\x03" else "a key", typed) +
-               output + err_path.read_text(errors="replace"))
-    out_path.write_text(output)
+    output = take_wine_output(out_path, log, "$ %s (a terminal of its own; %s typed %d times)\n" % (
+        " ".join(str(c) for c in cmd), "Ctrl+C" if key == b"\x03" else "a key", typed))
     return output, code, typed
 
 
@@ -433,25 +459,27 @@ def game_cxx(target="msvc-elf"):
 # The game's files a test is linked with; it needs the compiler layer's runtime then. (file, names): a file with inline
 # functions that others call, which the compiler keeps only where their addresses are taken.
 GAME_SOURCES = {
-    "time_stamp_test.cpp": ["src/timing_counters_and_fixups.cpp", "src/havok_processor_clock.cpp"],
-    "game_files_test.cpp": ["src/files.cpp", "src/file_search.cpp"],
-    "game_input_test.cpp": ["src/input_gamepads.cpp"],
-    "gamepad_range_test.cpp": ["src/input_gamepads.cpp", "src/input_gamepad_mapping.cpp"],
-    "game_async_test.cpp": [("src/async.cpp", ["async_task_submit", "async_wait_until_done"]),
-                            "src/async_file_tasks.cpp", "src/string_append.cpp", "src/file_reference_path.cpp",
-                            "src/file_search.cpp"],
+    "time_stamp_test.cpp": ["timing_counters_and_fixups.cpp", "physlib_processor_clock.cpp"],
+    "game_files_test.cpp": ["files.cpp", "file_search.cpp"],
+    "game_input_test.cpp": ["input_gamepads.cpp"],
+    "gamepad_range_test.cpp": ["input_gamepads.cpp", "input_gamepad_mapping.cpp"],
+    "game_async_test.cpp": [("async.cpp", ["async_task_submit", "async_wait_until_done"]),
+                            "async_file_tasks.cpp", "string_append.cpp", "file_reference_path.cpp",
+                            "file_search.cpp"],
     # the five socket calls among the names are port/online's
-    "namesakes_test.cpp": ["port/online/online_offline.cpp"],
+    "namesakes_test.cpp": ["port/online/online_offline.cpp", "port/online/online_service_offline.cpp"],
 }
 
 
 def game_units(test, folder):
-    """(a game file a test is linked with, the file to compile for it) for each"""
-    for source in GAME_SOURCES.get(test, ()):
-        if isinstance(source, str):
+    """Yields (the game file, the file to compile for it) for each game file a test is linked with. The two are the same
+    unless GAME_SOURCES gives names: then a file that takes the addresses of those functions is written into folder."""
+    for file in GAME_SOURCES.get(test, ()):
+        file, names = (file, ()) if isinstance(file, str) else file
+        source = file if file.startswith("port/") else source_tree.path_of(file)
+        if not names:
             yield source, source
             continue
-        source, names = source
         stem = pathlib.Path(source).stem
         unit = folder / ("keep_%s_%s.cpp" % (pathlib.Path(test).stem, stem))
         unit.write_text('/* generated by test_tools.py: %s with its inline functions kept */\n#include "%s"\n'
@@ -468,7 +496,8 @@ def nm_tool():
 
 
 def symbols(obj, defined):
-    """the names an object defines, or the ones it needs"""
+    """the names an object defines, or the ones it needs when defined is false. nm's letters: T, D, B and R are code, data,
+    zeroed data and read-only data that other objects can use, and U is a name the object needs"""
     names = []
     for line in subprocess.run([nm_tool(), obj], capture_output=True, text=True).stdout.splitlines():
         parts = line.split()

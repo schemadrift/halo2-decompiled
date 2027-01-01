@@ -1,9 +1,9 @@
 /* port/runtime/host_paths.h: console paths as the host has them, and the
    time since a save was written, as plain C calls for the port's host code.
    The game opens some files through the C library (fopen of "d:\launch.txt"
-   in game_loop.cpp, the streams of havok_stdio_reader.cpp and
-   havok_stdio_writer.cpp). The compiler layer's fopen maps the name with this
-   call first, so those files are where CreateFileA finds them.
+   in game_loop.cpp, the streams of physlib_stdio_reader.cpp and
+   physlib_stdio_writer.cpp). The compiler layer's fopen maps the name with
+   port_host_path first, so those files are where CreateFileA finds them.
 
    C calling convention on both sides, since a game object has another one by
    default, and no platform type, so host code and a game object can include
@@ -42,14 +42,21 @@ extern "C" {
    EINVAL means either pointer is NULL or size is zero. ENOENT means the
    path is empty. ENAMETOOLONG means a component exceeds 255 bytes or the
    host path does not fit. If the host cannot list a folder to look for
-   another spelling of the name, its own error applies.
+   another spelling of the name, the runtime ignores ENOENT and ENOTDIR.
+   Other listing errors apply.
    Any thread may call this function. */
 int PORT_HOST_CALL port_host_path(const char *console_path, char *host_path, size_t size);
 
-/* The milliseconds since the last file or folder of a save was done; 0
-   while one is being written or made, and -1 where this program has made
-   none. A save is several files, one soon after the other, so the app
-   waits for a quarter second of quiet. The game's map copies, its lists on
+/* Returns the milliseconds since the last file or folder operation
+   counted as a save. The result is 0 during one and -1 before the first.
+   Write-only file opens outside z: and n: count through close. Attempts
+   to create a save folder count even on failure. Deletion counts once
+   the runtime has a name and finds the save root.
+   The count stops at 0x7fffffff milliseconds (files.c).
+   A save is several files, one soon after the other, so the phone app
+   waits for a quarter second of quiet before it pauses the game.
+   The wait ends early if the deadline shared with drawing passes or
+   the host requests a stop (port/compat/not_x86/app_clock.h). The game's map copies, its lists on
    z: and n: and the settings beside them are no saves. Any thread may call
    it, but not a signal handler. */
 int PORT_HOST_CALL port_host_saves_rest(void);

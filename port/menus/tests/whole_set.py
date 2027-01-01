@@ -1,4 +1,7 @@
-"""suite.py with a stand-in for the runner, docs/paths.md's lists of paths and screens, and test.py itself."""
+"""Check suite.py on a stand-in for run.py, the lists of paths and screens in docs/paths.md, and test.py itself.
+Start with the_set_plays_every_path_three_copies_at_most. It plays a whole set through play_stand_in_set, in which
+SET_RUNNER takes the place of run.py and starts no game."""
+import collections
 import glob
 import json
 import os
@@ -8,7 +11,6 @@ import subprocess
 import sys
 import tempfile
 import textwrap
-import time
 
 import suite
 from runner import MENUS, ROOT, SCRIPTS
@@ -41,18 +43,9 @@ def the_set_has_every_path_with_its_partners():
         for n in g["names"]:
             # (a host that waits for more than one guest in turn does not name each)
             assert len(g["names"]) == 1 or any(x in said[n] or n in said[x] for x in g["names"] if x != n), (n, g)
-    # (a path on saves that nobody has laid out is left out, unless it is asked for by its name)
-    apart = [g["names"][0] for g in groups for o in [script_settings(os.path.join(SCRIPTS, g["names"][0] + ".txt"))[0]]
-             if "--saves-given" in o]
-    assert apart
-    for there in (False, True):
-        for g in groups:
-            g["given"] = there or g["names"][0] not in apart
-        parts = dict((part, suite.chosen(groups, [], [part])) for part in suite.PARTS)
-        left = 0 if there else len(apart)
-        assert (sum(g["part"] == part for part, v in parts.items() for g in v) == len(groups) - left
-                and all(parts.values())), parts
-        assert [g["names"] for g in suite.chosen(groups, apart[:1], [])] == [apart[:1]]
+    parts = dict((part, suite.chosen(groups, [], [part])) for part in suite.PARTS)
+    assert (sum(g["part"] == part for part, v in parts.items() for g in v) == len(groups)
+            and all(parts.values())), parts
     # a path on kept saves brings the one that makes them, from any part
     for g in (g for g in groups if g["needs"]):
         maker = [x for x in groups if x["makes"] == g["needs"]]
@@ -70,8 +63,10 @@ def the_set_has_every_path_with_its_partners():
             raise AssertionError("%s was taken" % wrong)
 
 
-# a stand-in for run.py as suite.py starts it: each path's table is written as its plan asks (NAME: a letter a run: g
-# good, w a press read on another screen, n no table at all), and each run's start and end are noted
+# A stand-in for run.py as suite.py starts it. It writes each path's table as the path's plan asks and notes the start and
+# the end of each run (set_log reads the notes). A plan has a letter for each run, and its last letter stands for all
+# later runs: g good, w a press read on another screen, n no table at all, s waits until it is stopped. A path without a
+# plan is good.
 SET_RUNNER = textwrap.dedent("""\
     import argparse, json, os, signal, sys, time
     ap = argparse.ArgumentParser()
@@ -134,9 +129,15 @@ def play_stand_in_set(d, plans, *extra, wait=True, env=None):
     return subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True, timeout=900)
 
 
+# One note of SET_RUNNER's. what is "start", "end", "stopped" or "relink", and second the time of the note. names, caches,
+# tags, pace and windows are the options of the run. began is the kernel's own start time of the run.
+Note = collections.namedtuple("Note", "what second names caches tags pace windows began")
+
+
 def set_log(d):
+    """The notes that SET_RUNNER made in D, in their order."""
     with open(os.path.join(d, "log")) as f:
-        return [json.loads(line) for line in f]
+        return [Note(*json.loads(line)) for line in f]
 
 
 @check
@@ -144,36 +145,36 @@ def the_set_plays_every_path_three_copies_at_most():
     """The whole set on a stand-in runner: every group once and its copies in one run, never more than three copies at a
     time, each place's cache and link tag in one run at a time, the path that fills the cache before any other that
     starts a game and its cache copied for the other places; a path that went wrong once is played again with its
-    partners, after all the others and at the longer waits, and is good; one that goes wrong twice is WRONG in the table
-    with its first wrong step, which comes first, and the status is 1. The caches go at the end."""
+    partners, after all the others and at the longer waits, and is good; one that goes wrong twice is WRONG in the first
+    row of the table, with its first wrong step, and the status is 1. The caches go at the end."""
     with tempfile.TemporaryDirectory(dir=scratch_root()) as d:
         p = play_stand_in_set(d, {"settings": "wg", "game-link-guest": "ww", "online": "wg"})
         assert p.returncode == 1, p.stdout[-3000:] + p.stderr
         log = set_log(d)
-        groups = [g for g in suite.all_groups() if g["given"]]
-        starts = [e for e in log if e[0] == "start"]
+        groups = suite.all_groups()
+        starts = [e for e in log if e.what == "start"]
         want = sorted([g["names"] for g in groups] + [["settings"], ["online"], ["game-link-host", "game-link-guest"]])
-        assert sorted(e[2] for e in starts) == want, len(starts)
+        assert sorted(e.names for e in starts) == want, len(starts)
         live, most = {}, 0
-        for what, _, names, caches, tags, *_ in log:
-            if what == "end":
-                del live[tuple(names)]
+        for e in log:
+            if e.what == "end":
+                del live[tuple(e.names)]
                 continue
-            places = caches.split(",") + tags.split(",")
-            assert len(places) == 2 * len(names), (names, places)
+            places = e.caches.split(",") + e.tags.split(",")
+            assert len(places) == 2 * len(e.names), (e.names, places)
             for other in live.values():
-                assert not set(places) & set(other), (names, places, other)
-            live[tuple(names)] = places
+                assert not set(places) & set(other), (e.names, places, other)
+            live[tuple(e.names)] = places
             most = max(most, sum(len(n) for n in live))
         assert most == suite.PLACES and not live, (most, live)
         games = [g["names"] for g in groups if g["game"]]
-        ended = next(e[1] for e in log if e[0] == "end" and e[2] == [suite.FILLER])
-        assert all(e[1] >= ended or e[2] == [suite.FILLER] for e in starts if e[2] in games)
-        again = [e for i, e in enumerate(starts) if e[2] in [x[2] for x in starts[:i]]]
-        assert sorted(e[2] for e in again) == [["game-link-host", "game-link-guest"], ["online"], ["settings"]], again
+        ended = next(e.second for e in log if e.what == "end" and e.names == [suite.FILLER])
+        assert all(e.second >= ended or e.names == [suite.FILLER] for e in starts if e.names in games)
+        again = [e for i, e in enumerate(starts) if e.names in [x.names for x in starts[:i]]]
+        assert sorted(e.names for e in again) == [["game-link-host", "game-link-guest"], ["online"], ["settings"]], again
         # (by the kernel's times: a run notes its start once its own Python is up, later on a busy machine)
-        assert min(e[7] for e in again) >= max(e[7] for e in starts if e not in again), (again, starts)
-        assert set(e[5] for e in again) == {"%g" % suite.PACE_AGAIN}, again
+        assert min(e.began for e in again) >= max(e.began for e in starts if e not in again), (again, starts)
+        assert set(e.pace for e in again) == {"%g" % suite.PACE_AGAIN}, again
         table = p.stdout[p.stdout.index("\npath "):].strip().splitlines()
         assert table[1].split()[:2] == ["game-link-guest", "WRONG"], table[:3]
         assert table[1].endswith("line 7, main menu [0x6 1/5]: up: read on screen 0x9"), table[1]
@@ -190,8 +191,8 @@ def the_set_plays_every_path_three_copies_at_most():
         # a path on kept saves starts when the one that makes them is over
         for g in (g for g in groups if g["needs"]):
             maker = next(x["names"] for x in groups if x["makes"] == g["needs"])
-            over = next(i for i, e in enumerate(log) if e[0] == "end" and e[2] == maker)
-            assert over < next(i for i, e in enumerate(log) if e[0] == "start" and e[2] == g["names"]), g
+            over = next(i for i, e in enumerate(log) if e.what == "end" and e.names == maker)
+            assert over < next(i for i, e in enumerate(log) if e.what == "start" and e.names == g["names"]), g
 
 
 @check
@@ -217,43 +218,48 @@ def a_stopped_set_goes_on_where_it_was():
         said = p.communicate(timeout=300)[0]
         assert p.returncode == 130 and "--resume goes on from here" in said, said
         assert "3 of 4 paths went as written" in said and "not played" in said, said
-        assert set_log(d)[-1][0] == "stopped", set_log(d)[-1]
+        assert set_log(d)[-1].what == "stopped", set_log(d)[-1]
         before = len(set_log(d))
         refused = play_stand_in_set(d, {}, "--resume", "settings")
         assert refused.returncode == 2 and "give none" in refused.stdout, refused.stdout
         p = play_stand_in_set(d, {"game-split-screen": "sg"}, "--resume")
         assert p.returncode == 0 and "4 of 4 paths went as written" in p.stdout, p.stdout + p.stderr
-        after = [e for e in set_log(d)[before:] if e[0] == "start"]
-        assert [e[2] for e in after] == [["game-split-screen"]] and after[0][5] == "0.2", after
+        after = [e for e in set_log(d)[before:] if e.what == "start"]
+        assert [e.names for e in after] == [["game-split-screen"]] and after[0].pace == "0.2", after
 
 
 @check
 def a_set_that_cannot_play_says_so():
     """Three runs one after another that leave no table end the set (no data, a fault of the runner's) with what the
-    last of them said, not 98 failures; without the player's executable the paths that start a game are refused and the
-    others are played; the Windows set links its images first, gives no link tags and has a state of its own."""
+    last of them said, and not with a failure for each path; without the player's executable the paths that start a game
+    are refused and the others are played; the Windows set links its images first, gives no link tags and has a state of
+    its own."""
     with tempfile.TemporaryDirectory(dir=scratch_root()) as d:
+        log_file = os.path.join(d, "log")
         menus_only = [g["names"][0] for g in suite.chosen(suite.all_groups(), [], ["menus"])]
         p = play_stand_in_set(d, dict((n, "n") for n in menus_only), "--part", "menus")
         assert p.returncode == 2 and "nothing can be played" in p.stdout, p.stdout
         assert "it left no table: the stand-in says no" in p.stdout, p.stdout[-800:]
-        assert sum(e[0] == "start" for e in set_log(d)) < 9, len(set_log(d))
+        # (PLACES runs begin at once. Each of the NO_TABLES runs that end the set but the last makes room for one more)
+        most = suite.PLACES + suite.NO_TABLES - 1
+        assert sum(e.what == "start" for e in set_log(d)) <= most, len(set_log(d))
         for part, status, words in (("games", 2, "HALO2_PORT_XBE"), ("lobbies", 0, "went as written")):
-            os.path.exists(os.path.join(d, "log")) and os.unlink(os.path.join(d, "log"))
+            if os.path.exists(log_file):
+                os.unlink(log_file)
             p = play_stand_in_set(d, {}, "--part", part, env={"HALO2_PORT_XBE": ""})
             assert p.returncode == status and words in p.stdout, (part, p.stdout + p.stderr)
-        os.unlink(os.path.join(d, "log"))
+        os.unlink(log_file)
         p = play_stand_in_set(d, {}, "--windows", "settings", "online-native")
         assert p.returncode == 0 and "on the Windows program" in p.stdout, p.stdout + p.stderr
         log = set_log(d)
-        assert log[0][0] == "relink" and [e[0] for e in log].count("relink") == 1, log
-        assert all(e[6] and e[4] is None for e in log if e[0] == "start"), log
+        assert log[0].what == "relink" and [e.what for e in log].count("relink") == 1, log
+        assert all(e.windows and e.tags is None for e in log if e.what == "start"), log
         assert sorted(n for n in os.listdir(os.path.join(d, "set")) if n.endswith("jsonl")) == [
             "linux.jsonl", "windows.jsonl"]
 
 
 @check
-def every_path_is_in_the_readmes_table():
+def every_path_is_in_the_table_of_paths():
     """The table of paths in docs/paths.md names each script once at least, and no script that is not there. A name that
     begins with a hyphen takes the place of the last word of the name before it, and the table of the games of two and
     three copies leaves out the beginning all its names share."""
@@ -291,8 +297,9 @@ def every_screen_is_named_or_accounted_for():
 
 @check
 def the_checks_are_forked_by_one_thread():
-    """test.py with two checks, one after the other. Python 3.12 and later warn of a fork beside another thread, after which
-    the new process can wait for good for a lock that the thread held."""
+    """test.py forks each check's process while it has no second thread itself. Two checks run one after the other, and
+    Python gives no warning. Python 3.12 and later warn of a fork beside another thread, after which the new process can
+    wait for good for a lock that the thread held."""
     p = subprocess.run([sys.executable, "-W", "always::DeprecationWarning", os.path.join(MENUS, "test.py"), "-k", "scripts_start",
                         "-j", "1"], capture_output=True, text=True, timeout=120)
     assert p.returncode == 0 and p.stdout.endswith("2 passed, 0 failed, 0 skipped\n"), p.stdout + p.stderr

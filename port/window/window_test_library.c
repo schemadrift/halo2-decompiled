@@ -4,8 +4,8 @@
 
    Start at main for the list of checks in the headers included just
    above it. With no argument, run_part runs each part in its own process
-   because the window opens once per program. Then every tests missing
-   and failing library calls. Checks print "PASS <part> <what>" or
+   because the window opens once per program. Then test_every_call() tests
+   missing and failing library calls. Checks print "PASS <part> <what>" or
    "FAIL <part> <what>". Only the threads test runs separately.
 
    test.py links the port's own window objects and directs their loader
@@ -15,7 +15,7 @@
    This file also answers the window's runtime calls and keeps the
    gamepad state in memory.
 
-   With the argument threads, threads runs the window on three threads.
+   With the argument threads, main calls threads(), which uses three threads.
    One opens the window and presents frames, one reads the gamepad and
    one calls port_window_answer and queries the window. The compiler's
    race detector reports what it finds. For this run test.py builds the
@@ -36,6 +36,7 @@
 
 #include "window.h"
 #include "window_backend.h"
+#include "window_test_screen.h"
 #include "../runtime/host_input.h"
 #include "../runtime/host_faults.h"
 #include "../runtime/host_player.h"
@@ -49,12 +50,12 @@ static void check(const char *part, const char *what, int passed)
 	failures += !passed;
 }
 
-/* ---- the clock: a microsecond passes at each reading, and what a check
-   says at once ---- */
+/* ---- the simulated clock, in nanoseconds. Each reading advances it by a
+   microsecond. Tests can also advance it by a given number of seconds. ---- */
 
 static long long clock_now = 1000000000000ll;
 
-static void pass(double seconds)
+static void advance_test_clock(double seconds)
 {
 	__atomic_add_fetch(&clock_now, (long long)(seconds * 1e9), __ATOMIC_RELAXED);
 }
@@ -93,6 +94,13 @@ static struct
 	int unread;
 } pad;
 static unsigned long interrupts;
+
+static int keyboard_seat;
+
+int PORT_HOST_CALL port_gamepad_seat(int port)
+{
+	return keyboard_seat;
+}
 
 int PORT_HOST_CALL port_gamepad_claim(void)
 {
@@ -161,14 +169,15 @@ void PORT_HOST_CALL port_player_say_end(const char *prefix, const char *text)
 	fprintf(stderr, "message: %s%s\n", prefix, text);
 }
 
-/* the ports whose gamepad the window says the player is away from */
+/* The ports whose gamepads the window last told the runtime to ignore, as a
+   bit mask. Bit 0 is port 0. */
 static unsigned pads_away;
 void PORT_HOST_CALL port_gamepad_away(unsigned ports)
 {
 	pads_away = ports;
 }
 
-/* the game's read of the window's port */
+/* Run the window's callback before marking the current state as read by the game. */
 static void read_pad(void)
 {
 	void (PORT_HOST_CALL *before)(int port);
@@ -194,18 +203,10 @@ static int nothing_held(void)
 
 /* ---- events and frames ---- */
 
-static uint32_t *event_of(uint32_t kind)
-{
-	uint32_t *event = library.events[library.next_event++ % EVENT_CAPACITY];
-	memset(event, 0, sizeof(library.events[0]));
-	event[EVENT_KIND] = kind;
-	return event;
-}
-
 /* Queue a window event and return its record for any size data. */
 static uint32_t *push_window(int what)
 {
-	uint32_t *event = event_of(WINDOW_EVENT);
+	uint32_t *event = queue_event(WINDOW_EVENT);
 	event[EVENT_SUBTYPE] = (uint32_t)what;
 	return event;
 }
@@ -213,7 +214,7 @@ static uint32_t *push_window(int what)
 static void push_cross(void)
 {
 	push_window(WINDOW_CLOSE);
-	event_of(QUIT_EVENT);
+	queue_event(QUIT_EVENT);
 }
 static void push_focus(int gained)
 {
@@ -222,7 +223,7 @@ static void push_focus(int gained)
 }
 static void push_key(unsigned position, int down)
 {
-	event_of(down ? KEY_DOWN : KEY_UP)[KEY_POSITION] = position;
+	queue_event(down ? KEY_DOWN : KEY_UP)[KEY_POSITION] = position;
 }
 
 /* Queue both halves of a key tap before the next read. */
@@ -234,17 +235,11 @@ static void tap(unsigned key)
 
 static void push_button(int button, int down)
 {
-	event_of(down ? BUTTON_DOWN : BUTTON_UP)[MOUSE_BUTTON] = (uint32_t)button;
-}
-static void push_motion(int x, int y)
-{
-	uint32_t *event = event_of(MOUSE_MOTION);
-	event[MOTION_X] = (uint32_t)x;
-	event[MOTION_Y] = (uint32_t)y;
+	queue_event(down ? BUTTON_DOWN : BUTTON_UP)[MOUSE_BUTTON] = (uint32_t)button;
 }
 static void push_wheel(int y)
 {
-	event_of(MOUSE_WHEEL)[WHEEL_Y] = (uint32_t)y;
+	queue_event(MOUSE_WHEEL)[WHEEL_Y] = (uint32_t)y;
 }
 
 #define KEY_D 7
@@ -257,11 +252,11 @@ static void push_wheel(int y)
 static unsigned char frame[WIDTH * HEIGHT * 4];
 
 /* Advance the test clock by one sixtieth of a second and present a frame.
-   Return 1 if the window shows the frame and 0 otherwise. */
+   Return 1 if the window reports success on its last attempt to show the frame and 0 otherwise. */
 static int present(void)
 {
-	pass(1.0 / 60);
-	return port_window_present(frame, WIDTH, HEIGHT, WIDTH * 4, PORT_WINDOW_FORMAT_LINEAR_A);
+	advance_test_clock(1.0 / 60);
+	return port_window_present(frame, WIDTH, HEIGHT, WIDTH * 4, PORT_WINDOW_FORMAT_LINEAR_ARGB8888);
 }
 
 /* ---- a part in its own process, its lines on the standard error kept ---- */
@@ -323,7 +318,7 @@ static void run_part(void (*part)(void))
 		failures += WEXITSTATUS(status);
 }
 
-/* ---- a player's first hour ---- */
+/* ---- frames for a length of time, and a trip into full screen and back ---- */
 
 static void frames(double seconds)
 {
@@ -339,7 +334,7 @@ static void full_screen_and_back(void)
 	frames(1);
 	tap(KEY_F11);
 	frames(3);
-	my_get_size(NULL, &width, &height); /* the desktop's change made by now, looked at or not */
+	my_get_size(NULL, &width, &height); /* this call makes the simulated desktop restore the old size, if still due */
 }
 
 /* ---- the parts ---- */
@@ -356,7 +351,7 @@ static void part_held_keys(void)
 	const char *name = file_of("0 press space 6r\n0 press q 3r\n0 press space 8r\n"
 		"1r up space\n2r down space\n10r up space\n");
 	setenv("HALO2_PORT_WINDOW_KEY_SCRIPT", name, 1);
-	check("keys", "a new press survives both cancelled releases and the other key expires once",
+	check("keys", "a new press survives both canceled releases and the other key expires once",
 		play_on(1) == 9 && said("space up") == 2 && said("q up") == 1 && nothing_held());
 	unlink(name);
 }
@@ -368,7 +363,7 @@ static void part_scale_limits(void)
 	struct port_window_picture fit;
 	static unsigned char picture[640 * 480 * 4];
 	setenv("HALO2_PORT_WINDOW_SCALE", "auto", 1);
-	port_window_present(picture, 640, 480, 640 * 4, PORT_WINDOW_FORMAT_LINEAR_A);
+	port_window_present(picture, 640, 480, 640 * 4, PORT_WINDOW_FORMAT_LINEAR_ARGB8888);
 	port_window_first_size(16000, 16000, &width, &height);
 	check("scale", "auto limits the window to 8192 pixels per axis even on a larger display",
 		width == 12 * 640 && height == 12 * 480);
@@ -401,21 +396,23 @@ int main(int argc, char **argv)
 {
 	static void (*const parts[])(void) = {part_focus, part_pads, part_pads_beside, part_pads_fourth,
 		part_pads_no_focus, part_script, part_held_keys, part_scale_limits, part_read_back,
-		part_notes, part_hours, part_no_size, part_no_size_later, part_no_surface, part_sharp_half, part_needs_another,
-		part_wrong_kind, part_missing, part_system,
-		part_tap, part_loads, part_dark, part_loads_rate, part_loads_without,
-		part_place, part_place_without, part_unplugged, part_unplugged_without,
+		part_notes, part_hours, part_no_size, part_no_size_later, part_no_surface, part_sharp_texture, part_sharp_half,
+		part_needs_another, part_wrong_kind, part_missing, part_system,
+		part_tap, part_menus, part_actions, part_crouch, part_mouse_crouch, part_mouse_zoom,
+		part_loads, part_disk, part_dark, part_loads_rate, part_loads_without,
+		part_place, part_place_without, part_unplugged, part_unplugged_without, part_desktop_switches,
 		part_display_gone, part_display_gone_without,
 		part_late_mouse, part_mouse_plugged_in, part_mouse_plugged_in_fails_once, part_placed_pointer, part_pointer_back,
 		part_freed_pointer, part_freed_pointer_not, part_freed_pointer_without, part_capture_fails_once,
-		part_minimised_rest, part_minimised_rest_wayland, part_minimised_rest_asked, part_size_while_minimised,
+		part_minimized_rest, part_minimized_rest_wayland, part_minimized_rest_asked, part_size_while_minimized,
 		part_scaled, part_scaled_card, part_scaled_processor, part_scaled_surface,
 		part_software_only, part_software_only_asked, part_missed_size, part_renderer_long_reason,
 		part_return_click,
 		part_follow, part_close_level, part_close_twice, part_close_elsewhere, part_close_shared, part_close_loading,
 		part_close_opening, part_sleep,
 		part_unseen, part_unseen_asked, part_unseen_asked_here, part_unseen_not, part_unseen_none,
-		part_refresh, part_refresh_unknown, part_refresh_unseen, part_refresh_opened_unseen, part_refresh_not_asked,
+		part_refresh, part_refresh_highest, part_refresh_limit, part_refresh_unknown,
+		part_refresh_unseen, part_refresh_opened_unseen, part_refresh_not_asked,
 		part_wayland, part_wayland_not_there, part_wayland_no_opengl, part_wayland_no_opengl_no_x, part_wayland_no_opengl_asked,
 		part_wayland_other, part_wayland_driver, part_no_wayland};
 	unsigned i;
@@ -423,7 +420,7 @@ int main(int argc, char **argv)
 		return threads();
 	for (i = 0; i < sizeof(parts) / sizeof(parts[0]); i++)
 		run_part(parts[i]);
-	every();
+	test_every_call();
 	printf("done %d\n", failures);
 	return failures != 0;
 }

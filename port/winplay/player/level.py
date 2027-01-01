@@ -10,12 +10,17 @@ when the game returns to a checkpoint and when another level begins.
 
 Each class in PARTS supplies behavior and state from a neighboring module. Its fresh() method
 sets up all its state. Where the class defines begin_again(), fresh() calls it to set up the state
-that resets when the game goes back to a checkpoint."""
+that resets when the game goes back to a checkpoint.
+
+The parts share their fields. self.target identifies the current wait. self.current_way holds the route
+the unit is walking (walking.py). self.trip records the most recent trip to a wait (choosing.py).
+While the unit stands for a script, self.stand_for holds the script number and the run second when
+its current step timer began (waits.py)."""
 
 import collections
 import math
 
-from winplay.geometry import box_parts, flat, off, turned_to, volume_inside, world_to_frame
+from winplay.geometry import angle_change, box_parts, flat, turned_to, volume_inside, world_to_frame
 from winplay.player.common import (
     LEVEL_BACK_SAME, LEVEL_CELL, LEVEL_RETREAT_MOST, LEVEL_SHIELD_FULL, LEVEL_VOLUME_TESTS, REVERT_BACK, VOLUME_SETTLED,
     WAY_STILL, WAY_STILL_PART)
@@ -47,8 +52,8 @@ from winplay.player.saves import Saves
 from winplay.player.progress import Progress
 from winplay.player.choosing import Choosing
 
-PARTS = (Vitals, Movers, Steering, Doors, Arms, Pickups, Sight, Aim, Fight, Deck, Retreat, Structures, Waits, Goals, Walking, Stands, Hunts,
-         Switches, Riding, Blades, Searching, Plans, Saves, Progress, Choosing)
+PARTS = (Vitals, Movers, Steering, Doors, Arms, Pickups, Sight, Aim, Fight, Deck, Retreat, Structures, Waits, Goals,
+         Walking, Stands, Hunts, Switches, Riding, Blades, Searching, Plans, Saves, Progress, Choosing)
 
 VIEW_NEAR = 1.0                 # the camera this near the player's unit (flat): the player's own view
 LOOK_VIEW_BACK, LOOK_VIEW_NEAR = 3.0, 0.6   # or this near a place the unit had within so many seconds, for a picture may be old
@@ -56,25 +61,30 @@ WAIT_GONE = 3                   # new reads of the scripts in a row without the 
 BACK_SETTLE = 30.0              # so long after a set back a unit found out of the box was moved by it, not carried
 FRAME_WAIT = 10.0               # seconds waited for a settled read of the player's start before the first push
 # A clock drop to PLAY_FROM or below can mark the start of a level or the end of its opening scene.
-# The scripts can show a new level later than the volume count does. Before any wait passes or a walk
-# moves the unit at least WALKED per read, such a drop resets the player without recording a death.
+# The scripts can show a new level later than the volume count does. Before any wait passes or the
+# estimated walking rate reaches WALKED per read, such a drop resets the player without recording a death
+# if the clock falls more than REVERT_BACK ticks below its highest reading.
 # The stick cannot move the unit during a scene.
 PLAY_FROM, WALKED = 150, 0.05
 # After a set back the unit stands longer after each one in a row to the same checkpoint, with extra time for its shield.
 # A hit ends the stand.
 BACK_REST, BACK_REST_MOST = 6.0, 45.0
-SETTLE = 0.3                    # seconds after a push's end before it is judged; two pictures at least
+LEVEL_SETTLE = 0.3              # later levels wait fewer seconds than pushes.SETTLE, still at least two frames
 QUICK_SETTLE = 0.1              # after a quick push, as in a fight or a dash, before the look's shorter wait applies
-LOOK_WALK_SETTLE = 0.12         # after a walk or a turn judged by the look's own record, which needs no picture
+LOOK_WALK_SETTLE = 0.12         # maximum settling time for a walk or turn with the player's own look record
 
-# what one look at the scripts gave. TESTS: the waits, [(script, volume)], None before the first read; FRESH: whether it is a
-# new read
-Scripts = collections.namedtuple("Scripts", "threads tests fresh")
+# One script reading. The waits are (script, volume) pairs, or None before the first reading.
+# A reading is fresh if its timestamp differs from the previous one.
+Scripts = collections.namedtuple("Scripts", "threads waits fresh")
 
 
 class LevelAnswer(*PARTS, VolumeAnswer):
-    """Driven by ViewAnswer once the volume answer has seen another level. COLS: the camera's columns, and "unit centre", the
-    first player's unit's; SCRIPTS: the run's ScriptReader; WATCHER: the run's Watcher, by which all else is read."""
+    """Driven by ViewAnswer once the volume answer has seen another level or a saved level is ready.
+    COLS: the camera's columns, and "unit center", the first player's unit's; SCRIPTS: the run's ScriptReader;
+    WATCHER: the run's Watcher, by which all else is read.
+    TESTS contains the numbers of the script functions that check trigger volumes. Scripts.waits holds the resulting waits.
+    CELL and FINE: the widths of the cells in the search's two grids, 0 for no such search.
+    WAYS: the way files, as a list, one or None."""
 
     name = "level"
     by_look = False             # whether the newest read gave the player's look by its own record
@@ -88,21 +98,21 @@ class LevelAnswer(*PARTS, VolumeAnswer):
         for part in PARTS:
             part.fresh(self)
         self.take_ways(ways)
-        self.state = "reading"          # reading (no wait gone for), scene (the player's view not yet given), walk, inside,
-                                        # carried
+        self.state = "reading"          # reading (no wait gone for), scene (waiting to begin or resume the walk),
+                                        # walk, inside, carried
         self.target = None              # the wait gone for now: (script, volume)
         self.scripts_at = None          # the run second of the newest read of the scripts
-        self.fresh_before, self.fresh_at = None, None   # the run seconds of the last two new ones
+        self.fresh_before, self.fresh_at = None, None   # the last two poll times that saw new script readings
         self.time_high = None           # the highest game time since the last fall judged a reset
         self.level_count, self.count_new = None, None   # the level's trigger volumes; another count as just read
         self.levels, self.backs = [], []    # each change of level and each set back, for the report
-        self.play_began = False         # whether a walk has moved the unit in this level
+        self.play_began = False         # whether the estimated walking rate has reached WALKED in this level
         self.back_at = None             # when the level was last set back
         self.back_times = []            # the game times of the set backs in a row to one checkpoint
         self.back_rest, self.back_rests = None, []      # the stand after one: {"until", "from", "of"}; each one's note
-        self.taken = False              # whether the volume answer's learnt turn and walk were taken over
-        self.resumed = False            # whether this is a run from a kept save
-        self.unit_at = None             # the unit's centre as last read
+        self.taken = False              # whether the volume answer's learned turn and walk were taken over
+        self.resumed = False            # whether this level began from a kept save
+        self.unit_at = None             # the unit's center as last read
 
     # ---- what is read
 
@@ -110,7 +120,7 @@ class LevelAnswer(*PARTS, VolumeAnswer):
         """Return the latest camera and unit reading with the target box, or None if no reading qualifies.
         Use the player's own yaw when available because the camera can lag by a picture.
         Keep the camera's pitch and save its original direction under "camera" when replacing the yaw."""
-        r = self.newest_read(samples, after, ("unit centre",))
+        r = self.newest_read(samples, after, ("unit center",))
         if r is None:
             return None
         r.update(self.box or {})
@@ -120,11 +130,11 @@ class LevelAnswer(*PARTS, VolumeAnswer):
 
     def view_given(self, samples, r):
         """Whether the view is the player's own, and no scene's."""
-        if flat(r["point"], r["unit centre"]) <= VIEW_NEAR:
+        if flat(r["point"], r["unit center"]) <= VIEW_NEAR:
             return True
         if not self.by_look:
             return False
-        col = self.cols["unit centre"]
+        col = self.cols["unit center"]
         for second, v in reversed(samples):
             if second < r["second"] - LOOK_VIEW_BACK:
                 return False
@@ -134,12 +144,12 @@ class LevelAnswer(*PARTS, VolumeAnswer):
 
     def read_scripts(self, second):
         threads, at = self.scripts.newest()
-        tests = self.note_waits(threads, second) if at is not None else None
+        waits = self.note_waits(threads, second) if at is not None else None
         fresh = at is not None and at != self.scripts_at
         self.scripts_at = at
         if fresh:
             self.fresh_before, self.fresh_at = self.fresh_at, second
-        return Scripts(threads, tests, fresh)
+        return Scripts(threads, waits, fresh)
 
     # ---- one look at the level
 
@@ -161,19 +171,19 @@ class LevelAnswer(*PARTS, VolumeAnswer):
             self.let_go(view, pad, now, "the fight is over")
         if self.save_step(view, pad, now, second):
             return None
-        self.take_learnt(view)
+        self.take_learned(view)
         scripts = self.read_scripts(second)
         if scripts.fresh and self.clock_went_back(view, pad, now, second):
             return None
         if scripts.fresh and self.target is not None and self.change is None:
-            self.gone = 0 if self.target in scripts.tests else self.gone + 1
+            self.gone = 0 if self.target in scripts.waits else self.gone + 1
         self.read_vitals(second)
         self.read_doors(second)
         self.service_plan_file()
         r = self.read(samples)
         if r is None:
             return None
-        self.unit_at = r["unit centre"]
+        self.unit_at = r["unit center"]
         self.read_carrier(second)
         if self.fly_step(view, pad, now, second, r):
             return None
@@ -182,8 +192,8 @@ class LevelAnswer(*PARTS, VolumeAnswer):
             r = self.after_push(view, pad, now, second, samples, r)
             if r is None:
                 return None
-        if scripts.tests:
-            scripts = scripts._replace(tests=self.standing_boxes(scripts.tests, second, r))
+        if scripts.waits:
+            scripts = scripts._replace(waits=self.standing_boxes(scripts.waits, second, r))
         if self.target is not None and self.wait_over(second, r, scripts.fresh):
             return None
         return r, scripts
@@ -195,7 +205,7 @@ class LevelAnswer(*PARTS, VolumeAnswer):
             return
         if self.back_rest is not None and self.resting(second):
             return
-        if self.target is not None and self.search is not None and self.kept is None:
+        if self.target is not None and self.search is not None and self.current_way is None:
             self.reread_ways(second)            # (a search can last minutes)
         if seen and self.errand_step(view, pad, now, second, r):
             return
@@ -203,13 +213,13 @@ class LevelAnswer(*PARTS, VolumeAnswer):
             if not seen or self.no_frame_yet(second, r) or self.air_step(view, pad, now, second, r):
                 return
             standing, own = self.stand_step(view, pad, now, second, r, scripts)
-            if standing or not self.choose(view, pad, now, second, r, scripts.threads, scripts.tests, own):
+            if standing or not self.choose(view, pad, now, second, r, scripts.threads, scripts.waits, own):
                 return
             r = self.read(samples)
-        self.go_step(view, pad, now, second, samples, r, seen, scripts.tests)
+        self.go_step(view, pad, now, second, samples, r, seen, scripts.waits)
 
-    def take_learnt(self, view):
-        """What the volume answer has learnt of the sticks is taken over, once."""
+    def take_learned(self, view):
+        """What the volume answer has learned of the sticks is taken over, once."""
         if self.taken or view.volume is None:
             return
         v, self.taken = view.volume, True
@@ -217,11 +227,12 @@ class LevelAnswer(*PARTS, VolumeAnswer):
             v.walk_rate
 
     def after_push(self, view, pad, now, second, samples, r):
-        """Judge the pending push once it ends and a reading shows its effect.
+        """Judge the pending push after it ends and settles.
+        Use the newest available reading if no settled reading arrives within PUSH_LOST seconds.
         After a dash, return that reading so the next step can start in the same poll.
         Return None while waiting and after any other push."""
         p = self.push
-        settle = max(QUICK_SETTLE, view.frame_time) if p.get("quick") else max(SETTLE, 2.0 * view.frame_time)
+        settle = max(QUICK_SETTLE, view.frame_time) if p.get("quick") else max(LEVEL_SETTLE, 2.0 * view.frame_time)
         if self.by_look and p["kind"] in ("walk", "turn"):
             settle = min(settle, LOOK_WALK_SETTLE)
         # Level pushes can settle sooner than the minimum wait in Pushes.judge_push().
@@ -235,20 +246,24 @@ class LevelAnswer(*PARTS, VolumeAnswer):
         self.dash_at = second if p.get("dash") else None
         return after if p.get("dash") else None
 
+    def begin_way_to_target(self, second, r):
+        """Try to join the way to the current volume, using its box to identify the level when available."""
+        self.begin_way(self.index, (self.box or {}).get("volume count"), second, r)
+
     def unit_step(self, view, pad, now, second, r, scripts):
         """Handle the player's immediate needs before pursuing a script wait.
         Return True when riding, dodging, fighting, reloading or starting a save takes this turn.
         A save can also start recovery when the player is stuck. Return False to continue the turn."""
-        if self.deck_step(view, pad, now, second, r, scripts.tests) or \
+        if self.deck_step(view, pad, now, second, r, scripts.waits) or \
                 self.playing() and self.dodge_step(view, pad, now, second, r) or self.fight_step(view, pad, now, second, r) or \
                 self.load_step(view, pad, now, second, r):
             return True
-        self.turn_to_way(scripts.tests, second, r)
-        if self.shut_out and self.stand_for is None and self.kept is None:
-            wait = self.door_opened(scripts.tests, second, r)
+        self.turn_to_way(scripts.waits, second, r)
+        if self.shut_out and self.stand_for is None and self.current_way is None:
+            wait = self.door_opened(scripts.waits, second, r)
             if wait is not None and wait == self.target and self.state == "walk":
                 self.end_search("the door on the way is open", second)
-                self.begin_way(self.index, (self.box or {}).get("volume count"), second, r)
+                self.begin_way_to_target(second, r)
         if self.save_asked():
             self.begin_save(view, pad, now, second, None, r)
             return True
@@ -278,7 +293,8 @@ class LevelAnswer(*PARTS, VolumeAnswer):
         return False
 
     def no_frame_yet(self, second, r):
-        """Whether the player's start is still to be read, by which the way file's places are found: FRAME_WAIT seconds."""
+        """Whether to wait on for a settled read of the player's start, by which the way file's places are found.
+        After FRAME_WAIT seconds the wait is given up, and a row says what that means for the way file."""
         if not self.ways or self.frame_read is not None or self.frame_over:
             return False
         if self.frame_first is None:
@@ -296,22 +312,22 @@ class LevelAnswer(*PARTS, VolumeAnswer):
     def stand_step(self, view, pad, now, second, r, scripts):
         """The stand after a passed wait: (whether the stand goes on, that script's own waits once it ends or all the
         current waits if it has none)."""
-        if self.stand_for is None or scripts.tests is None:
+        if self.stand_for is None or scripts.waits is None:
             return False, None
-        if self.kept is None:
+        if self.current_way is None:
             self.reread_ways(second)
-        own = self.stand_by(scripts.threads, scripts.tests, second, r)
+        own = self.stand_by(scripts.threads, scripts.waits, second, r)
         if own is not None:
             self.end_stand_place("the stand ended", second, r)
-            if self.kept is not None and "through" not in self.kept:
+            if self.current_way is not None and "through" not in self.current_way:
                 self.end_way("the stand ended", second, r)
             return False, own
         self.walk_onward(second, r)
-        if self.kept is not None and "through" in self.kept:
+        if self.current_way is not None and "through" in self.current_way:
             going = self.follow_through(view, pad, now, second, r)
         else:
             going = self.retreat_step(view, pad, now, second, r) or \
-                self.kept is not None and self.follow_way(view, pad, now, second, r)
+                self.current_way is not None and self.follow_way(view, pad, now, second, r)
         if not (going or self.sally_step(view, pad, now, second, r) or self.stand_walk(view, pad, now, second, r) or
                 self.hunt_step(view, pad, now, second, r)):
             self.look_round(view, pad, now, second, r)
@@ -321,14 +337,15 @@ class LevelAnswer(*PARTS, VolumeAnswer):
 
     def drop_wait(self):
         """No wait is gone for any more."""
-        self.target, self.box, self.centre, self.state, self.gone = None, None, None, "reading", 0
+        self.target, self.box, self.center, self.state, self.gone = None, None, None, "reading", 0
         self.change = None
 
     def close_way(self, why, second):
         """The way that is walked ends with the note WHY."""
-        if self.kept is not None:
-            self.kept["note"]["ended"], self.kept["note"]["to"] = why, round(second, 1)
-            self.kept = None
+        if self.current_way is not None:
+            note = self.current_way["note"]
+            note["ended"], note["to"] = why, round(second, 1)
+            self.current_way = None
 
     def wait_over(self, second, r, fresh):
         """Whether the wait gone for has passed, or its structure change is done or given up. Clears the target then."""
@@ -339,19 +356,20 @@ class LevelAnswer(*PARTS, VolumeAnswer):
         script, vol = self.target
         count, out = (self.box or {}).get("volume count"), self.target in self.outs
         self.note_passed(second)
-        if self.kept is not None and not out and "through" not in self.kept:
+        if self.current_way is not None and not out and "through" not in self.current_way:
             self.close_way("the wait passed", second)
         self.begin_stand_place(vol, count, second)
         self._row(second, "script %d no longer tests volume %d: the wait passed" % (script, vol), r)
         self.end_search("the wait passed")
         on, seconds = self.way_on_from(vol)
-        late = on is not None and seconds <= 0.0 and self.kept is None and self.hop.get("through") is None and not out
+        late = on is not None and seconds <= 0.0 and self.current_way is None and \
+            self.trip.get("through") is None and not out
         self.drop_wait()
         if late:
             self._row(second, "volume %d's wait passed before the unit was seen in its box: the way file's way on to volume "
                               "%d is walked at once" % (vol, on), r)
             if self.go_through(on, count, vol, second, r):
-                self.hop["through"], self.hop["through at"] = on, round(second, 1)
+                self.trip["through"], self.trip["through at"] = on, round(second, 1)
         return True
 
     def note_passed(self, second):
@@ -360,33 +378,33 @@ class LevelAnswer(*PARTS, VolumeAnswer):
         script, vol = self.target
         self.went[vol] = self.time_high or 0
         self.stand_for, self.stand_doing = (script, second), None
-        self.hop["passed at"] = round(second, 1)
+        self.trip["passed at"] = round(second, 1)
 
-    def go_step(self, view, pad, now, second, samples, r, seen, tests):
+    def go_step(self, view, pad, now, second, samples, r, seen, waits):
         """One step toward the volume gone for, or in it."""
         if self.state == "walk" and not seen:
             self.state = "scene"
             self._row(second, "the camera %.2f from the unit (flat): a scene, the walk waits" % flat(
-                r["point"], r["unit centre"]), r)
+                r["point"], r["unit center"]), r)
             return
-        if self.kept is not None and "through" in self.kept:
+        if self.current_way is not None and "through" in self.current_way:
             # (on the way on already, the wait not yet seen gone)
             if not seen or self.follow_through(view, pad, now, second, r):
                 return
-            self.not_inside(r)
+            self.finish_stay(r)
             self.state = "scene"
         if self.state == "scene":
             # (at the end of that way: nothing until WAIT_GONE reads have shown the wait gone; one still tested is gone for)
-            if self.hop.get("through") is not None and (tests is None or self.target not in tests) or not seen:
+            if self.trip.get("through") is not None and (waits is None or self.target not in waits) or not seen:
                 return
             self.begin_walk(second, r)
         if self.state == "inside" and self.change is None and self.target not in self.outs and \
                 (self.leave_door(view, pad, now, second, r) or self.door_hunt(view, pad, now, second, r)):
             return
-        inside, self.last_local = volume_inside(r["unit centre"], *box_parts(r))
-        away = round(flat(r["unit centre"], self.centre), 2)
-        if self.hop.get("nearest") is None or away < self.hop["nearest"]:
-            self.hop["nearest"] = away
+        inside, self.last_local = volume_inside(r["unit center"], *box_parts(r))
+        away = round(flat(r["unit center"], self.center), 2)
+        if self.trip.get("nearest") is None or away < self.trip["nearest"]:
+            self.trip["nearest"] = away
         if inside and self.state != "inside":
             self.came_in(second, r, self.last_local)
             if self.walk_through(second, r):
@@ -394,7 +412,7 @@ class LevelAnswer(*PARTS, VolumeAnswer):
         elif not inside and self.state == "inside":
             self.came_out(second, r, self.last_local)
         if self.state == "carried":
-            self.carry_most = max(self.carry_most, flat(r["unit centre"], self.centre))
+            self.carry_most = max(self.carry_most, flat(r["unit center"], self.center))
         if self.change is None and self.target in self.outs:
             self.feed(samples)
             self.act_out(view, pad, now, second, r, inside, self.last_local)
@@ -405,41 +423,41 @@ class LevelAnswer(*PARTS, VolumeAnswer):
     def begin_walk(self, second, r):
         """The player's own view is given: the walk to the volume begins."""
         self.state = "walk"
-        if self.hop["view at"] is None:
-            self.hop["view at"] = self.hop["began"] = round(second, 1)
+        if self.trip["view at"] is None:
+            self.trip["view at"] = self.trip["began"] = round(second, 1)
         if self.began is None:
             self.began, self.began_why = round(second, 1), "the player's own view"
         self.walk_straight(second, r)
         self._row(second, "the player's own view (the camera %.2f from the unit, flat): the walk to volume %d begins, %.2f "
-                          "away" % (flat(r["point"], r["unit centre"]), self.index, flat(r["point"], self.centre)), r)
+                          "away" % (flat(r["point"], r["unit center"]), self.index, flat(r["point"], self.center)), r)
         if self.search is None:
-            self.begin_way(self.index, (self.box or {}).get("volume count"), second, r)
+            self.begin_way_to_target(second, r)
 
     def came_in(self, second, r, local):
         at = round(r["second"], 1)
         self.times_inside += 1
         self.inside_since = r["second"]
         self.inside_at = at if self.inside_at is None else self.inside_at
-        self.hop["inside at"] = at if self.hop["inside at"] is None else self.hop["inside at"]
+        self.trip["inside at"] = at if self.trip["inside at"] is None else self.trip["inside at"]
         if self.search is not None and self.search_note.get("inside at") is None:
             self.search_note["inside at"] = at
         self.state = "inside"
-        self._row(second, "inside volume %d (the unit's centre at %s of %s in its frame)" % (
+        self._row(second, "inside volume %d (the unit's center at %s of %s in its frame)" % (
             self.index, " ".join("%.2f" % x for x in local), " ".join("%.2f" % e for e in self.extents)), r)
 
     def came_out(self, second, r, local):
         """Out of the box: moved by a set back, carried by the level, or walked."""
-        self.not_inside(r)
+        self.finish_stay(r)
         if self.back_at is not None and second - self.back_at < BACK_SETTLE:
             self.state = "walk"
             self.walk_straight(second, r)
-            self.hop["inside at"] = None
+            self.trip["inside at"] = None
             self._row(second, "out of volume %d: the set back moved the unit, the walk begins again" % self.index, r)
             if self.search is None:
-                self.begin_way(self.index, (self.box or {}).get("volume count"), second, r)
+                self.begin_way_to_target(second, r)
         elif self.last_push_end is None or r["second"] - self.last_push_end >= VOLUME_SETTLED:
             self.state, self.carried_at = "carried", round(r["second"], 1)
-            self.carry_most = flat(r["unit centre"], self.centre)
+            self.carry_most = flat(r["unit center"], self.center)
             self._row(second, "carried out of volume %d with no push of ours: standing" % self.index, r)
         else:
             self.state, self.at = "walk", 0
@@ -447,14 +465,17 @@ class LevelAnswer(*PARTS, VolumeAnswer):
 
     def act(self, view, pad, now, second, r):
         """One push toward the volume: back from a fight, by the way file's way, by a planned one, straight, or by search."""
-        if self.retreat_step(view, pad, now, second, r) or \
-                self.kept is not None and self.search is None and self.follow_way(view, pad, now, second, r) or \
-                self.kept is None and (self.use_step(view, pad, now, second, r) or self.board_step(view, pad, now, second, r)):
+        if self.retreat_step(view, pad, now, second, r):
             return
-        before = self.kept
+        if self.current_way is not None and self.search is None and self.follow_way(view, pad, now, second, r):
+            return
+        if self.current_way is None and (self.use_step(view, pad, now, second, r) or
+                                         self.board_step(view, pad, now, second, r)):
+            return
+        before = self.current_way
         if self.plan_step(second, r):
             return
-        if self.kept is not None and self.kept is not before:
+        if self.current_way is not None and self.current_way is not before:
             # (a way that has just come is walked at once: the walks before it that gained nothing would begin a search)
             self.blocked = self.no_gain = 0
             if self.follow_way(view, pad, now, second, r):
@@ -469,8 +490,8 @@ class LevelAnswer(*PARTS, VolumeAnswer):
             self.search_step(view, pad, now, second, r)
 
     def judge(self, view, p, r, second):
-        """What a push did: to the walk's learnt size, and to the way or the search it was a step of."""
-        pace, before, after = self.walk_rate, p["before"].get("unit centre"), r.get("unit centre")
+        """What a push did: to the walk's learned size, and to the way or the search it was a step of."""
+        pace, before, after = self.walk_rate, p["before"].get("unit center"), r.get("unit center")
         if self.by_look and p["kind"] == "walk" and before and after:
             # (by the unit's own place: the camera's is a picture old)
             VolumeAnswer.judge(self, view, dict(p, before=dict(p["before"], point=before)), dict(r, point=after), second)
@@ -478,26 +499,27 @@ class LevelAnswer(*PARTS, VolumeAnswer):
             VolumeAnswer.judge(self, view, p, r, second)
         if p["kind"] != "walk" or before is None or after is None:
             return
-        # (a dash's push goes on while it is judged: no size of a walk is learnt from it)
+        # (a dash's push goes on while it is judged: no size of a walk is learned from it)
         if p.get("dash") or not self.learn_rate(flat(before, after), p["reads"]):
             self.walk_rate = pace
         if p.get("dodge") is not None and self.vital is not None:
             p["dodge"]["after"] = [self.vital["body"], self.vital["shield"]]
-        if p.get("retreat") is not None:
+        # A walk off the route still teaches the walking rate but says nothing about progress toward the volume.
+        if p.get("off_way"):
             self.blocked = 0
-        elif p.get("kept") is not None:
-            self.judge_way(p["kept"], before, after, p["reads"])
+        elif p.get("way_step") is not None:
+            self.judge_way(p["way_step"], before, after, p["reads"])
         elif p.get("step") is None:
-            if self.centre is not None:
-                gain = flat(before, self.centre) - flat(after, self.centre)
+            if self.center is not None:
+                gain = flat(before, self.center) - flat(after, self.center)
                 self.no_gain = 0 if gain >= SEARCH_MIN_GAIN else self.no_gain + 1
         elif p["grid"] in (self.search, self.fine):     # (else the search it was a step of has ended)
             self.judge_step(p["step"], p["grid"], before, after, p["reads"])
 
-    def judge_way(self, kept, before, after, reads):
-        """A push along a way: whether it came nearer its place, and whether it moved the unit at all."""
-        way, at = kept
-        if way is not self.kept or at >= len(way["places"]):
+    def judge_way(self, way_step, before, after, reads):
+        """Measure progress toward the last place targeted by this push. Ignore pushes from a previous way."""
+        way, at = way_step
+        if way is not self.current_way or at >= len(way["places"]):
             return
         self.blocked = 0
         gain, free = self.gained_on(way["places"][at], before, after, reads)
@@ -544,7 +566,7 @@ class LevelAnswer(*PARTS, VolumeAnswer):
             return True
         if back:
             if self.passed or self.left or self.track or any(
-                    one is not None for one in (self.target, self.stand_for, self.kept, self.cut)):
+                    one is not None for one in (self.target, self.stand_for, self.current_way, self.cut)):
                 self.set_back(view, pad, now, second, gt)
                 self.time_high = gt
                 return True
@@ -569,7 +591,8 @@ class LevelAnswer(*PARTS, VolumeAnswer):
         """Reset the player for game time GT. The scripts can repeat earlier waits, so forget
         which waits the player passed or skipped.
         Supply NONDEATH_REASON for a level change, the start of play or a reload after saving.
-        Otherwise record a death and schedule a rest at the checkpoint."""
+        Otherwise record the setback and schedule a rest at the checkpoint.
+        Record a death if a recent vitality reading qualifies."""
         why = "the level was set back"
         if nondeath_reason is None:
             self.note_death(second, gt)
@@ -588,8 +611,9 @@ class LevelAnswer(*PARTS, VolumeAnswer):
         self.close_way(why, second)
         self.end_holds(why, second)
         self.end_stand_place(why, second, None)
-        if self.stands and self.stands[-1]["to"] is None:
-            self.stands[-1]["to"], self.stands[-1]["why"] = round(second, 1), why
+        stand = self.open_stand()
+        if stand is not None:
+            stand["to"], stand["why"] = round(second, 1), why
         self.end_flight(why, second)
         self.end_deck(why, second)
         self.end_hunt(why, second)
@@ -640,7 +664,7 @@ class LevelAnswer(*PARTS, VolumeAnswer):
             "structure changes": [dict(c) for c in self.changes],
             "endless": dict((str(k), list(q)) for k, q in self.endless.items()),
             "searches": self.searches, "set back": self.backs, "levels": self.levels,
-            "saves": self.saves, "plans": self.plans, "sights": list(self.sights),
+            "saves": self.saves, "plans": self.plans, "sights": list(self.sight_counts),
             "planner": None if self.planner is None else self.planner.problem or "at work",
             "began at run second": None if self.first_polled_at is None else round(self.first_polled_at, 1),
             "waits": self.waits, "hops": self.hops, "passed": [list(t) for t in self.passed],
@@ -663,7 +687,8 @@ class LevelAnswer(*PARTS, VolumeAnswer):
         if self.frame_read is not None and self.frame is not None:
             place, way = self.frame_read
             _, facing = self.frame
-            first = [round(x, 2) for x in world_to_frame(self.frame, place)] + [round(off(math.degrees(facing), way), 1)]
+            first = [round(x, 2) for x in world_to_frame(self.frame, place)] + [
+                round(angle_change(math.degrees(facing), way), 1)]
         return {"file": ways.get("file"), "level": ways.get("level"), "not used": self.ways_off, "frame from": self.frame_from,
                 "ways": dict((str(v), len(q)) for v, q in sorted(ways["ways"].items())),
                 "holds": sorted(ways["holds"]), "avoid": sorted(ways["avoid"]), "holes": len(ways["holes"]),
@@ -682,10 +707,10 @@ class LevelAnswer(*PARTS, VolumeAnswer):
         arms = {"reads": self.arms_rows, "last": self.arms, "swaps": self.swaps, "blows": self.blows,
                 "weapons gone to": self.takes, "weapons fetched": self.fetches,
                 "weapons no player may take": sorted(self.arms_barred.values(), reverse=True),
-                "loaded": self.loaded, "grenades": self.grenades,
+                "loaded": self.reloads, "grenades": self.grenades,
                 "aim by the look rule": self.tracks + [round(self.tracked_for, 1)],
                 "told": [[*k, n, rounds, round(took, 2)]
-                         for k, (n, rounds, took) in sorted(self.told.items(), key=str)]}
+                         for k, (n, rounds, took) in sorted(self.damage_by_range.items(), key=str)]}
         return {"reads kept": self.vital_rows, "last": last, "hits": self.hits, "deaths": self.deaths,
                 "retreats": self.retreats, "retreat": self.retreat_on, "fight": self.fight_on, "fights": self.fights,
                 "hunts": self.hunts, "arms": arms, "dodges": self.dodges, "dodged": self.dodged,

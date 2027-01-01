@@ -7,25 +7,20 @@ import struct
 
 from driver import geometry, levels, other_player, shared_campaign, watches
 from driver.levels import level3
-from tests.common import AHEAD, ORIGIN, box_reads, check, facing, load_drive, walk_of
+from driver.pace import TICKS_PER_SECOND
+from tests.common import (AHEAD, AVAILABLE_SEAT, NINTH_LEVEL_VOLUMES, NO_SEAT, ORIGIN, SECOND, WALK_STEP, a_driver,
+                          box_reads, check, check_bad_options, facing, load_drive, player_reads, walk_of)
 from tests.driver_levels import level_reads
 
-SECOND = watches.other_specs(2)             # what is read of the second player
 STILL = (0.0, 0.0)          # the stick let go
-STEP = 0.26                 # a unit's way in the four ticks between two looks
 
 
 def step_from(at, stick, faces, free):
     """Where a unit's stick takes it from a place: what stops it lets it slide along, as the game does."""
+    # Converting the facing vector to yaw for worlds.walked can turn a zero component into a small sideways step.
     dx, dy = faces[1] * stick[0] + faces[0] * stick[1], -faces[0] * stick[0] + faces[1] * stick[1]
-    to = at[0] + STEP * dx, at[1] + STEP * dy, 0.0
+    to = at[0] + WALK_STEP * dx, at[1] + WALK_STEP * dy, 0.0
     return next((q for q in (to, (to[0], at[1], 0.0), (at[0], to[1], 0.0)) if free(q)), at)
-
-
-def reads_of(place, faces=AHEAD):
-    """What is read of the second player on foot."""
-    return {SECOND.index: 5, SECOND.place: struct.pack("<3f", *place),
-            SECOND.facing: struct.pack("<3f", *faces)}
 
 
 def second_pad_commands(batches, error_prefix=""):
@@ -54,11 +49,11 @@ class Follower:
     def run(self, ticks):
         for t in range(0, ticks, 4):
             self.at = self.own(t, self.at) if self.own else self.at
-            reads = reads_of(self.at or ORIGIN, self.faces)
+            reads = player_reads(self.at or ORIGIN, self.faces)
             if self.at is None:
                 reads.update({SECOND.index: -1, SECOND.place: None})
             del self.sent[:]
-            self.two.look(t / 30.0, self.ticks(t), reads, self.first(t), self.plays(t), **self.more)
+            self.two.look(t / TICKS_PER_SECOND, self.ticks(t), reads, self.first(t), self.plays(t), **self.more)
             for line, fields in second_pad_commands(self.sent, "a line for the first player's gamepad: "):
                 if fields[3] == "stick":
                     self.stick = walk_of(*fields[5:])
@@ -76,7 +71,10 @@ class Follower:
         return all(any(w in l for l in self.logs) for w in words)
 
 
-def walks_to(x, speed=0.066):
+WALK = 0.066                # how far a first player goes along x in a tick
+
+
+def walks_to(x, speed=WALK):
     """A first player who walks along x to a place."""
     return lambda t: (min(speed * t, x), 0.0, 0.0)
 
@@ -89,24 +87,17 @@ def stands_at(x):
 def third_and_fourth():
     """Each has a record, a unit, a gamepad and a name of its own; there are as many as the players option says."""
     for pad, name, record, offer in ((3, "third", 0x464, 0x1a8), (4, "fourth", 0x680, 0x23c)):
-        w, sent, logs = watches.other_specs(pad), [], []
-        assert w.index.endswith("->0x%x" % record) and w.offer.endswith("->0x%x" % offer), w
-        assert not set(w) & set(SECOND), w
-        reads = {w.index: 5, w.place: struct.pack("<3f", *ORIGIN), w.facing: struct.pack("<3f", *AHEAD)}
+        specs, sent, logs = watches.other_specs(pad), [], []
+        assert specs.index.endswith("->0x%x" % record) and specs.offer.endswith("->0x%x" % offer), specs
+        assert not set(specs) & set(SECOND), specs
+        reads = player_reads(ORIGIN, specs=specs)
         other_player.OtherPlayer(sent.extend, logs.append, pad).look(0.0, 100, reads, (9.0, 0.0, 0.0))
         assert sent == ["+0 pad %d stick left 0.00 1.00" % pad], sent
         assert "the %s player has a unit" % name in logs[0], logs
-    drive = load_drive()
     for players in (2, 3, 4):
-        d = drive.Driver(lambda lines: 1, lambda: "", lambda text: None,
-                         opts=drive.parse_opts(["players=%d" % players]))
-        assert [other.pad for other in d.beside_me()] == list(range(2, players + 1))
-    for bad in ("1", "5", "two"):
-        try:
-            drive.parse_opts(["players=" + bad])
-        except ValueError:
-            continue
-        raise AssertionError("taken: players=%s" % bad)
+        d, _, _ = a_driver(["players=%d" % players])
+        assert [other.pad for other in d.make_followers()] == list(range(2, players + 1))
+    check_bad_options(("players=1", "players=5", "players=two"))
 
 
 @check
@@ -124,21 +115,27 @@ def second_goes_round_a_wall():
         assert not w.presses and w.two.falls == w.two.puts == 0, (w.presses, w.two.words())
 
 
+def record_second_player():
+    """Return the second player and a list that collects its gamepad commands in send order."""
+    sent = []
+    return other_player.OtherPlayer(sent.extend, lambda text: None, 2), sent
+
+
 @check
 def second_on_ramps():
-    """A ramp that turns back over its own foot: up by its far end, not straight at the place overhead. Fallen off a
-    ramp onto the floor below: on where the trail comes down to that floor, not after the places overhead."""
-    sent = []
-    two = other_player.OtherPlayer(sent.extend, lambda text: None, 2)
+    """Check which part of the trail the second player follows on a ramp.
+    When the ramp doubles back overhead, the player follows it to the turn.
+    After a fall to the floor below, the player resumes the trail where it reaches that floor."""
+    two, sent = record_second_player()
     for x, y in [(0.5 * k, 0.0) for k in range(17)] + [(8.0 - 0.5 * k, 0.4) for k in range(27)]:
         up = 0.06 * x if y < 0.25 else 0.5 + 0.06 * (8.0 - max(x, 0.0))
-        two.look(0.0, 100, reads_of(ORIGIN), (x, y, up))
+        two.look(0.0, 100, player_reads(ORIGIN), (x, y, up))
     assert len(two.trail) >= 15 and two.trail[0][2] < 0.1, two.trail[:3]
     assert sent[-1] == "+0 pad 2 stick left 0.00 1.00", sent[-2:]
     two = other_player.OtherPlayer(lambda lines: None, lambda text: None, 2)
     down = [(0.0, 1.0 * k, -0.3 * k) for k in range(11)] + [(1.0 * k, 10.0, -3.0) for k in range(1, 6)]
     for k in range(200):
-        two.look(k * 0.13, 4 * k, reads_of((1.0, 2.0, -3.0)), down[min(k, 15)])
+        two.look(k * 0.13, 4 * k, player_reads((1.0, 2.0, -3.0)), down[min(k, 15)])
         if k == 20:
             assert two.trail[0] == down[0], two.trail
     assert abs(two.trail[0][2] + 3.0) < other_player.LEVEL and two.trail[0][1] >= 9.0, two.trail
@@ -146,17 +143,17 @@ def second_on_ramps():
 
 @check
 def second_at_a_deep_drop():
-    """With half a stick from the rim of a drop of 2.9 on until it is down, and at a run before and behind it; over a
-    drop of 1.0 at a run too."""
+    """Check that the second player goes over a deep drop with its stick pushed half way. It does so from the rim of a
+    drop of 2.9 until it is down. It runs before and after that drop and over a drop of 1.0. Each case gives the depth of
+    the drop, the second player's height and x, and how far its stick is then pushed."""
     for deep, low, at, pace in ((2.9, 0.0, 0.0, 1.0), (2.9, 0.0, 3.2, 0.5), (2.9, -1.8, 4.3, 0.5),
                                 (2.9, -2.9, 4.6, 1.0), (1.0, 0.0, 3.2, 1.0)):
-        sent = []
-        two = other_player.OtherPlayer(sent.extend, lambda text: None, 2)
+        two, sent = record_second_player()
         for x, z in [(0.6 * k, 0.0) for k in range(7)] + [(4.0, -deep / 2), (4.4, -deep), (5.0, -deep), (9.0, -deep)]:
-            two.look(0.0, 100, reads_of(ORIGIN), (x, 0.0, z))
+            two.look(0.0, 100, player_reads(ORIGIN), (x, 0.0, z))
         for x, z in ((3.2, 0.0), (at, low)) if at > 3.2 else ((at, low),):
             two.trail = [p for p in two.trail if p[0] > x or p[2] < z - 0.5]
-            two.look(0.1, 104, reads_of((x, 0.0, z)), (9.0, 0.0, -deep))
+            two.look(0.1, 104, player_reads((x, 0.0, z)), (9.0, 0.0, -deep))
         assert abs(math.hypot(*walk_of(*sent[-1].split()[-2:])) - pace) < 0.02, (deep, at, sent[-1])
 
 
@@ -178,12 +175,12 @@ def second_hops():
 @check
 def second_under_a_jump():
     """The first one jumps on the spot and goes on. The second one that comes to stand right under that jump goes on too."""
-    spot = 13 * STEP
+    spot, takes_off, lands = 13 * WALK_STEP, 60, 72
 
     def first(t):
-        if t < 72:
-            return min(0.066 * t, spot), 0.0, 0.73 if t >= 60 else 0.0
-        return min(4.2 + 0.066 * (t - 72), 9.0), 0.0, 0.0
+        if t < lands:
+            return min(WALK * t, spot), 0.0, 0.73 if t >= takes_off else 0.0
+        return min(4.2 + WALK * (t - lands), 9.0), 0.0, 0.0
     f = Follower(first).run(600)
     assert f.apart() < other_player.NEAR, (f.at, f.two.trail[:3])
 
@@ -217,10 +214,10 @@ def second_leaves_a_place_out():
     """A place of the trail that nobody gets to (the first one was thrown there) is left out after a while, and told."""
     def first(t):
         if t < 60:
-            return 0.066 * t, 0.0, 0.0
+            return WALK * t, 0.0, 0.0
         if t < 72:
             return 4.0, 4.0, 0.0
-        return min(6.0 + 0.066 * (t - 72), 12.0), 0.0, 0.0
+        return min(6.0 + WALK * (t - 72), 12.0), 0.0, 0.0
 
     w = Follower(first, lambda a, b: math.dist(b[:2], (4.0, 4.0)) < 1.5).run(1800)
     assert math.dist(w.two.own, (12.0, 0.0, 0.0)) < other_player.NEAR + 0.5 and w.told("next places"), w.logs
@@ -240,7 +237,7 @@ def second_goes_back_to_the_foot():
             return not beside or q[1] < 0.3
         return beside or q[1] < 0.3 or at[1] < 0.3
     for n in range(1000):
-        two.look(n * 0.13, 4 * n, reads_of(at), up[min(n // 4, len(up) - 1)])
+        two.look(n * 0.13, 4 * n, player_reads(at), up[min(n // 4, len(up) - 1)])
         at = step_from(at, two.stick, AHEAD, free)
         if not fell and at[1] > 3.0:
             at, fell = (4.0, 3.0, 0.0), True
@@ -288,17 +285,18 @@ def second_without_a_first():
 
 @check
 def second_goes_back_alone():
-    """The first one falls ahead of it and does not come back. After a while the second one goes back to where it began to
-    follow, and once the first is beside it again it goes on with that one."""
+    """The first one falls ahead of it and is gone for a long time. After ALONE ticks the second one goes back to where it
+    began to follow and stands there. Once the first is back beside it, it follows again."""
     falls, comes, approach = 200, 1100, walks_to(12.0)
+    gone = falls + 40
 
     def first(t):
         if t < falls:
             return approach(t)
-        if t < falls + 40:
+        if t < gone:
             return 12.0, 0.0, -2.0 * (t - falls)            # (8.0 from look to look, as if it had been put there)
-        return None if t < comes else (1.0 + min(0.066 * (t - comes), 9.0), 0.0, 0.0)
-    ahead = Follower(first).run(falls + 40 + other_player.ALONE)
+        return None if t < comes else (1.0 + min(WALK * (t - comes), 9.0), 0.0, 0.0)
+    ahead = Follower(first).run(gone + other_player.ALONE)
     assert ahead.at[0] > 9.0 and ahead.stick == STILL, ahead.at
     back = Follower(first).run(comes)
     assert back.at[0] < 0.6 + other_player.NEAR and back.stick == STILL and back.told("goes back over"), (back.at, back.logs)
@@ -313,9 +311,11 @@ def shared_driver():
 
 @check
 def second_comes_close_when():
-    """The driver keeps it off while the first one searches, needs room for a step or goes to a vehicle, but lets
-    it come close at goals and in volumes that wait for both."""
-    assert set(g for g in levels.FOR_BOTH if g < 1000) - {23} <= set(level3.GOALS)
+    """Check when the driver lets the second player come close to the first.
+    The second player gives the first room to search, take a step or approach a vehicle.
+    A goal or volume that waits for both players overrides that rule.
+    The first check excludes volume 23 because it waits for both players but is not a goal."""
+    assert {g for g in levels.FOR_BOTH if g < levels.thousand(4)} - {23} <= set(level3.GOALS)
     asked = []
     d = shared_driver()
     d.memory = d.play = d.moving = lambda *more: None
@@ -336,13 +336,14 @@ def second_comes_close_when():
 # ---- the seat beside the first one
 
 CAR = 0x50007               # the vehicle's handle
-AVAILABLE_SEAT = 5          # interaction kind in the low half of the offer
 SEAT_ONE_OFFER = (1 << 16) | AVAILABLE_SEAT
 
 
 class Rider:
     """Simulates the second player's attempt to take a seat beside the first in a vehicle. The seat is offered
-    only near the door and facing the chosen direction. With no door there is no offer. leaves gives the tick
+    only near the door and facing the chosen direction. door is the side of the vehicle that has the seat, in degrees to
+    the left of its front. view is how many degrees to the left of the unit's view the vehicle's middle must be.
+    With no door there is no offer. leaves gives the tick
     from which the first player appears outside the vehicle and away from it, and seats gives the known seat count."""
 
     PLACE = (3.0, 0.0, 0.0)
@@ -366,20 +367,20 @@ class Rider:
         sits = self.sits is not None
         ahead = facing(self.face)
         # (a seated unit's own place is one in its vehicle)
-        return dict(reads_of((0.1, 0.4, 0.2) if sits else self.at, ahead), **{
-            SECOND.ride: CAR if sits else 0xffffffff, SECOND.seat: self.sits if sits else 0xffff,
+        return dict(player_reads((0.1, 0.4, 0.2) if sits else self.at, ahead), **{
+            SECOND.ride: CAR if sits else other_player.NOBODY, SECOND.seat: self.sits if sits else NO_SEAT,
             SECOND.ride_place: struct.pack("<3f", *self.PLACE),
             SECOND.offer: SEAT_ONE_OFFER if self.offered() else 0})
 
-    def take(self, w, t):
+    def take(self, fields, t):
         """Apply a stick movement or a press to enter or leave the vehicle."""
-        if w[3:5] == ["stick", "left"]:
-            self.stick = walk_of(*w[5:])
-        elif w[3:5] == ["stick", "right"] and w[0] == "+0":
-            self.face += float(w[5])
-        elif w[3:5] == ["press", "x-button"] and self.sits is not None:
+        if fields[3:5] == ["stick", "left"]:
+            self.stick = walk_of(*fields[5:])
+        elif fields[3:5] == ["stick", "right"] and fields[0] == "+0":
+            self.face += float(fields[5])
+        elif fields[3:5] == ["press", "x-button"] and self.sits is not None:
             self.sits, self.at = None, (3.0, 1.6, 0.0)
-        elif w[3:5] == ["press", "x-button"]:
+        elif fields[3:5] == ["press", "x-button"]:
             assert self.offered(), (t, "pressed for nothing")
             self.sits = 1
 
@@ -387,7 +388,7 @@ class Rider:
         for t in range(0, ticks, 4):
             off = self.leaves is not None and t >= self.leaves
             del self.sent[:]
-            self.two.look(t / 30.0, t, self.reads(), (9.0, 0.0, 0.0) if off else self.PLACE,
+            self.two.look(t / TICKS_PER_SECOND, t, self.reads(), (9.0, 0.0, 0.0) if off else self.PLACE,
                           car=None if off else self.car,
                           turn=lambda side, up: ((side, 0.0), 4))
             for _, fields in second_pad_commands(self.sent):
@@ -426,9 +427,9 @@ def second_goes_for_its_own():
     for first, begun, flight, goes in (((3.0, -3.0, 0.0), None, None, False), ((3.0, 1.0, 0.0), None, None, True),
                                        ((3.0, -3.0, 0.0), {"handle": CAR}, None, True),
                                        ((60.0, 0.0, 20.0), None, "on", True)):
-        two.car = begun
+        two.boarding = begun
         assert two.goes_for(own, at, first, flight) == goes, (first, begun, flight)
-    two.car, two.trail = None, [(3.0 + 0.6 * k, 6.0, 0.0) for k in range(12)]
+    two.boarding, two.trail = None, [(3.0 + 0.6 * k, 6.0, 0.0) for k in range(12)]
     assert not two.goes_for(own, at, (3.0, 4.0, 0.0), None), "the first one is behind a wall"
     two.trail = []
     assert not two.goes_for(own, (3.0, 14.0, 0.0), (3.0, 13.0, 0.0), None)
@@ -442,11 +443,11 @@ def second_hops_beside_a_vehicle():
     """Held among loose things on the way round a vehicle it jumps, now and then; not while it gets on."""
     own = {"handle": CAR, "own": True, "place": (3.0, 0.0, 0.0), "forward": AHEAD}
     for held in (True, False):
-        sent = []
-        two = other_player.OtherPlayer(sent.extend, lambda text: None, 2)
+        two, sent = record_second_player()
         for t in range(0, 200, 4):
             at = (5.0, 1.0 if held else 1.0 + 0.02 * t, 0.0)
-            two.look(t / 30.0, t, reads_of(at), (4.0, 3.0, 0.0), car=own, turn=lambda side, up: ((side, 0.0), 4))
+            two.look(t / TICKS_PER_SECOND, t, player_reads(at), (4.0, 3.0, 0.0), car=own,
+                     turn=lambda side, up: ((side, 0.0), 4))
         hops = sum("tap a-button" in l for l in sent)
         assert hops == (3 if held else 0), (held, hops)
 
@@ -474,7 +475,7 @@ def seats_for_a_comrade():
     """Check how many seats players can use in three of the game's vehicles.
     Bits 11 and 16 in the seat flags exclude boarding positions and seats closed to players.
     The examples keep the other flags from each vehicle."""
-    d = load_drive().Driver(lambda lines: 1, lambda: "", lambda text: None)
+    d, _, _ = a_driver()
     for flags, seats in (((0x48014, 0x1070, 0x800, 0x800), 2), ((0x8801c, 0x10270, 0x10270, 0x800), 1),
                          ((0x8014, 0x801), 1)):
         records = b"".join(struct.pack("<I", f).ljust(watches.SEAT_SIZE, b"\0") for f in flags)
@@ -483,7 +484,7 @@ def seats_for_a_comrade():
     assert d.seats_for_players({}) is None
 
 
-# ---- volumes that wait for both
+# ---- left behind by a first player who flies, and volumes that wait for both
 
 LOW, SIZE = (4.9, -2.0, -1.0), (1.0, 4.0, 3.0)          # a volume 1.0 long; the first one stands at its near end
 NEAR_END = (5.0, 0.0, 0.0)
@@ -496,23 +497,24 @@ def second_stays_behind():
     w = Follower(walks_to(6.0)).run(300)
     stood, w.two.refused = w.two.own, [CAR]
     for t in range(304, 1200, 4):
-        w.two.look(t / 30.0, t, reads_of(stood), (6.0 + 0.12 * (t - 300), 0.0, 9.0), flight="on")
+        w.two.look(t / TICKS_PER_SECOND, t, player_reads(stood), (6.0 + 0.12 * (t - 300), 0.0, 9.0), flight="on")
     assert w.two.behind and w.two.stick == STILL and w.told("stays behind"), w.logs
-    w.two.look(41.0, 1230, reads_of(stood), (110.0, 0.0, 0.0), flight="over")
+    w.two.look(41.0, 1230, player_reads(stood), (110.0, 0.0, 0.0), flight="over")
     assert w.two.behind and w.two.stick == STILL
-    w.two.look(42.0, 1260, reads_of(stood), (stood[0] + 9.0, 0.0, 0.0), flight="over")
+    w.two.look(42.0, 1260, player_reads(stood), (stood[0] + 9.0, 0.0, 0.0), flight="over")
     assert not w.two.behind and w.two.stick != STILL and not w.two.refused, w.two.stick
 
 
 @check
 def second_goes_into_the_volume():
-    """It goes into it beside the first one, not up to its back."""
-    sent, stick, at = [], STILL, ORIGIN
+    """Check that the second player enters the volume beside the first player.
+    The first player blocks the direct path through the near end of the volume."""
+    stick, at = STILL, ORIGIN
     volume = geometry.level_box(LOW, SIZE)
-    two = other_player.OtherPlayer(sent.extend, lambda text: None, 2)
+    two, sent = record_second_player()
     for t in range(0, 900, 4):
         del sent[:]
-        two.look(t / 30.0, t, reads_of(at), NEAR_END, into=volume)
+        two.look(t / TICKS_PER_SECOND, t, player_reads(at), NEAR_END, into=volume)
         for l in sent:
             stick = walk_of(*l.split()[5:]) if "stick left" in l else stick
         at = step_from(at, stick, AHEAD, lambda q: math.dist(q, NEAR_END) >= 0.6)
@@ -523,12 +525,13 @@ def first_waits(d, comes):
     """Return how many ticks the first player waits in volume 27 of level 9.
     The second player enters after comes ticks. Check that the first player waits only once."""
     reads = box_reads({27: (LOW, SIZE)})
-    two = d.beside_me()[0]
-    assert not d.both(1.0, 1000, reads, ORIGIN), "outside the volume nobody is waited for"
+    two = d.make_followers()[0]
+    assert not d.waits_in_shared_volume(1.0, 1000, reads, ORIGIN), "outside the volume nobody is waited for"
     for t in range(0, 4000, 4):
         two.own = ORIGIN if t < comes else (5.2, 1.0, 0.0)
-        if not d.both(t / 30.0, 1000 + t, reads, NEAR_END):
-            assert not d.both(200.0, 9000, reads, NEAR_END) and d.s["both_now"] is None, "waited for once only"
+        if not d.waits_in_shared_volume(t / TICKS_PER_SECOND, 1000 + t, reads, NEAR_END):
+            assert not d.waits_in_shared_volume(200.0, 9000, reads, NEAR_END), "waited for once only"
+            assert d.s["both_now"] is None
             return t
         assert d.s["both_now"] is not None
     raise AssertionError("it waits for ever")
@@ -539,10 +542,10 @@ def first_stands_for_the_second():
     """Check that the first player waits once in the volume for the second player.
     The wait ends after both players stay inside for BOTH_FOR ticks or after BOTH_MOST ticks
     in total. A player alone never waits."""
-    assert 6027 in levels.FOR_BOTH
+    assert levels.thousand(9) + 27 in levels.FOR_BOTH
     for comes, most in ((300, 300 + shared_campaign.BOTH_FOR + 8), (10 ** 6, shared_campaign.BOTH_MOST + 8)):
         d = shared_driver()
-        d.s.update(later=112, level=9)
+        d.s.update(later=NINTH_LEVEL_VOLUMES, level=9)
         waited = first_waits(d, comes)
         assert most - 16 <= waited <= most, (comes, waited)
     d.o["menus"] = "new:easy"

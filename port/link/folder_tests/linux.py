@@ -5,6 +5,8 @@ import pty
 import shutil
 import subprocess
 
+from test_discs import game_files, make_folder, make_image, taken
+
 from .common import ROOT, first, maker, read_terminal, script
 
 
@@ -39,18 +41,18 @@ class Player(first.Place):
 
 def check_linux(check):
     image = first.build(ROOT / "port")
-    files = first.game_files()
+    files = game_files()
     copies = first.OUT / "cases" / "copies"
-    whole = first.make_folder(copies / "it's my game (1)", files)
+    whole = make_folder(copies / "it's my game (1)", files)
     iso = copies / "my disc.iso"
-    first.make_image(iso, files)
+    make_image(iso, files)
     p = Player("linux", image)
     got = p.play(**p.desktop(["0", "0 %s" % iso, "0"]))
-    check("play.sh: the first start, with an image", first.ran(got, p.root / "d") and p.copy() == first.taken(files), got)
+    check("play.sh: the first start, with an image", first.ran(got, p.root / "d") and p.copy() == taken(files), got)
     got = p.play(**p.desktop([]))
     check("play.sh: the next start", first.ran(got, p.root / "d") and not p.asked(), got)
     got = p.play(whole)
-    check("play.sh: a folder behind it", first.ran(got, whole) and p.memory() == "%s\n" % whole, got)
+    check("play.sh: a folder passed on the command line", first.ran(got, whole) and p.memory() == "%s\n" % whole, got)
     got = p.play()
     check("play.sh: and it is remembered", first.ran(got, whole), got)
     got = p.play("my disc.iso", cwd=copies)
@@ -65,7 +67,7 @@ def check_linux(check):
     got = p.play(copies, **p.desktop(["1"]))
     check("play.sh: a folder that is no copy", first.ended(got) and "There is no maps folder in %s" % copies in p.asked()[0], got, p.asked())
     p = Player("linux beside", image)
-    first.make_folder(p.folder, files)
+    make_folder(p.folder, files)
     got = p.play()
     check("play.sh: the maps folder beside it", first.ran(got, p.folder), got)
     p = Player("linux drives", image)
@@ -83,7 +85,8 @@ def check_linux(check):
     # the folder's check starts the program too: with no copy known that is no first start, which would ask the player
     p = Player("linux check", image)
     (p.folder / "check-pc.sh").write_bytes((ROOT / "port" / "runtime" / "linux" / "check-pc.sh").read_bytes())
-    # (without a folder's name the game's program becomes play.sh: port/runtime/start_beside.c)
+    # (the game's program runs play.sh in its place if HALO2_PORT_DRIVE_D is unset or empty:
+    # port/runtime/start_beside.c)
     os.replace(p.folder / "halo2-port", p.folder / "the program")
     (p.folder / "the program").chmod(0o755)
     script(p.folder / "halo2-port", 'here=$(dirname "$0")\n[ "$HALO2_PORT_DRIVE_D" ] || exec sh "$here/play.sh"\nexec "$here/the program"\n')

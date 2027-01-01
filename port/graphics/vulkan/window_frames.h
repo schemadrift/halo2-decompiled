@@ -4,11 +4,11 @@
    until the caller calls port_vulkan_window_shown, which must follow each success.
    Part of graphics_vulkan.c. */
 
-/* ---- the window's frame without a wait ----
+/* ---- when the window can take a frame ----
 
-   With the window on (port/window), the presented frame's image is copied into a buffer of host
-   memory by the present's own commands, and the frame goes to the window once the card has finished
-   it. At a present the window gets the newest earlier frame it has not had yet (its submission
+   With the window on (port/window), or when the frame file's writer thread wants the frame, the present's
+   own commands try to copy the image into a buffer of host memory. The frame is handed on
+   once the card has finished it. At a present the window gets the newest earlier frame it has not had yet (its submission
    waited for if need be), and otherwise this present's own frame if that one is known finished.
    So the window is usually a frame behind while presents go without a wait, at once while they
    wait. Frames reach it in order, and any older copies left are dropped.
@@ -29,32 +29,22 @@ struct port_vk_window_copy
 static struct port_vk_window_copy port_vk_window_copies[PORT_VULKAN_WINDOW_COPIES];
 
 /* waits for the submission numbered NUMBER (and everything before it) if
-   it is not known finished; 1 when finished */
+   it is not known finished; 1 when finished, 0 when it is not given to the
+   card yet or the wait failed */
 static int port_vk_wait_number(uint64_t number)
 {
 	int k, wait = -1;
 	if (number <= port_vk_finished)
 		return 1;
-	/* the buffer given with its fence soonest at or after that submission */
+	/* A fence signals that its submission and all earlier ones finished.
+	   Pick the earliest pending submission that covers the requested number. */
 	for (k = 0; k < PORT_VULKAN_SUBMITS; k++)
 		if (port_vk_pending[k] && port_vk_numbers[k] >= number &&
 			(wait < 0 || port_vk_numbers[k] < port_vk_numbers[wait]))
 			wait = k;
 	if (wait < 0)
 		return 0;   /* not given yet (still being recorded) */
-	port_slow_waits_for("something in an earlier picture");
-	port_time_enter(PORT_TIME_WAIT);
-	{
-		VkResult waited = port_vk_wait_fence(wait);
-		port_time_leave();
-		if (waited != VK_SUCCESS)
-			return port_vk_broke(waited, "the host device did not finish a frame's commands");
-	}
-	port_vk_pending[wait] = 0;
-	if (port_vk_finished < port_vk_numbers[wait])
-		port_vk_finished = port_vk_numbers[wait];
-	port_vk_fence_waits++;
-	return 1;
+	return port_vk_wait_submission(wait, "something in an earlier picture");
 }
 
 /* whether there are copies not handed on yet and all are finished: taking one
@@ -79,7 +69,7 @@ int port_vulkan_window_ready(void)
 	return ready;
 }
 
-/* the copy of a colour image into a free window buffer (made, or made
+/* the copy of a color image into a free window buffer (made, or made
    larger, when first needed), recorded into the current command buffer;
    1 when recorded */
 static int port_vk_window_record(struct port_vulkan_image *image, struct port_target const *target, unsigned long frame)
@@ -107,10 +97,9 @@ static int port_vk_window_record(struct port_vulkan_image *image, struct port_ta
 	{
 		if (copy->buffer)
 		{
-			/* the commands given are waited for before the old buffer
-			   is let go */
-			if (!port_vk_flush(PORT_DRAIN_BUFFER))
-				return 0;
+			/* A free slot's last copy has finished. For a filled slot
+			   we waited above. No other command uses this buffer, so
+			   growing it need not submit and wait for the new picture. */
 			vkDestroyBuffer(port_vk_device, copy->buffer, NULL);
 			vkFreeMemory(port_vk_device, copy->memory, NULL);
 			memset(copy, 0, sizeof(*copy));
@@ -142,6 +131,65 @@ static int port_vk_window_record(struct port_vulkan_image *image, struct port_ta
 	return 1;
 }
 
+#ifdef PORT_ANDROID_APP
+#define PORT_VK_WINDOW_RENDERER
+#include "window_direct.h"
+#undef PORT_VK_WINDOW_RENDERER
+
+/* The game thread is borrowing the device. Return 1 for a presented
+   picture, 2 if the window skipped it, 0 for ordinary delivery, or -1
+   to retry this picture. port_vulkan_present can still submit unfinished
+   commands after a failed attempt. */
+int port_vulkan_direct(struct port_target const *target, D3DGAMMARAMP const *curve)
+{
+	int shown = 0;
+	pthread_mutex_lock(&port_vulkan_lock);
+	if (port_vulkan_state > 0 && port_vk_can_present && !port_vk_window.unavailable && !port_vulkan_check)
+	{
+		if (port_vk_window.refused)
+		{
+			struct port_window_device retry = {.operation = PORT_WINDOW_RETRY};
+			port_vk_window.refused = !port_window_on_device(&retry, 0, 0);
+		}
+		struct port_vulkan_image *image = port_vk_window.refused ? NULL : port_vk_image_of(target, 0);
+		if (image && image->image_newer && !image->memory_newer && !image->depth && !image->swizzled)
+		{
+			shown = port_vk_show_direct(image, curve);
+			if (!shown)
+				shown = -1;
+		}
+		if (shown > 0)
+		{
+			port_vk_pipelines_give_back();
+			port_vk_corners_frame();
+			port_vk_window_frames += shown == 1;
+		}
+	}
+	pthread_mutex_unlock(&port_vulkan_lock);
+	return shown;
+}
+
+/* Called with the renderer lock, before the fences, device or instance go away. */
+static void port_vk_window_release(void)
+{
+	struct port_window_device job = {.operation = port_vk_hung ? PORT_WINDOW_ABANDON : PORT_WINDOW_RELEASE};
+	if (port_vk_can_present)
+		port_window_on_device(&job, 0, 0);
+	port_vk_can_present = 0;
+	port_vk_free_window_resources();
+}
+#else
+static void port_vk_window_release(void)
+{
+}
+#endif
+
+/* Brings the target's image up to date with memory and submits the frame's commands.
+   Returns 1 if both succeed, or 0 if they fail or there is no image.
+   With copy_frame set it also tries to record a copy of the image for the window or the
+   frame file, under the number frame. *copied is 1 if that copy was recorded, else 0.
+   Submission waits for the card only when the frame check is on (image->shadow).
+   Preparing the image or making room for the copy can also require a wait. */
 int port_vulkan_present(struct port_target const *target, int copy_frame, unsigned long frame, int *copied)
 {
 	struct port_vulkan_image *image;
@@ -172,14 +220,15 @@ int port_vulkan_present(struct port_target const *target, int copy_frame, unsign
 	return settled;
 }
 
+/* how many skipped frames had commands to submit (port_vulkan_give), for the notes */
+static unsigned long port_vk_given_left_out;
+
 /* Submits the commands recorded for a skipped frame without waiting for the card.
    A skipped frame can still draw (port_target_passed in graphics_target.c).
    Holding that work until the next drawn frame could make the program wait
    for hundreds of frames at once.
    Returns 1 if it submits commands successfully. Returns 0 if there is
    nothing to submit, the backend is inactive or submission fails. */
-static unsigned long port_vk_given_left_out;
-
 int port_vulkan_give(void)
 {
 	int given = 0;
@@ -196,8 +245,12 @@ unsigned long port_vulkan_given_left_out(void)
 	return port_vk_given_left_out;
 }
 
-int port_vulkan_window_frame(unsigned long now, unsigned long after, unsigned char const **pixels, DWORD *width,
-	DWORD *height, DWORD *format, unsigned long *frame)
+/* Hands on the next copied frame: returns 1 with its pixels (width * 4 bytes a row), size, format
+   and number, or 0 if there is none to hand on yet. The section comment at the top says which frame it picks.
+   A 1 leaves port_vk_window_lock held, so that the program's end does not free the pixels.
+   The caller must then call port_vulkan_window_shown, which releases it. */
+int port_vulkan_window_frame(unsigned long present_frame, unsigned long last_taken_frame, unsigned char const **pixels,
+	DWORD *width, DWORD *height, DWORD *format, unsigned long *frame)
 {
 	struct port_vk_window_copy *before = NULL, *own = NULL, *best = NULL;
 	int k;
@@ -210,16 +263,16 @@ int port_vulkan_window_frame(unsigned long now, unsigned long after, unsigned ch
 		for (k = 0; k < PORT_VULKAN_WINDOW_COPIES; k++)
 		{
 			struct port_vk_window_copy *copy = &port_vk_window_copies[k];
-			if (copy->filled && copy->frame <= after && copy->number <= port_vk_finished)
+			if (copy->filled && copy->frame <= last_taken_frame && copy->number <= port_vk_finished)
 				copy->filled = 0;   /* overtaken by a frame read back for the window, and finished */
-			if (!copy->filled || copy->frame <= after)
+			if (!copy->filled || copy->frame <= last_taken_frame)
 				continue;
-			if (copy->frame < now)
+			if (copy->frame < present_frame)
 			{
 				if (!before || copy->frame > before->frame)
 					before = copy;
 			}
-			else if (copy->frame == now)
+			else if (copy->frame == present_frame)
 				own = copy;
 		}
 		if (before)
@@ -249,6 +302,7 @@ int port_vulkan_window_frame(unsigned long now, unsigned long after, unsigned ch
 		}
 	}
 	pthread_mutex_unlock(&port_vulkan_lock);
+	port_vk_window_held = best != NULL;
 	if (!best)
 		pthread_mutex_unlock(&port_vk_window_lock);
 	return best != NULL;
@@ -256,5 +310,6 @@ int port_vulkan_window_frame(unsigned long now, unsigned long after, unsigned ch
 
 void port_vulkan_window_shown(void)
 {
+	port_vk_window_held = 0;
 	pthread_mutex_unlock(&port_vk_window_lock);
 }

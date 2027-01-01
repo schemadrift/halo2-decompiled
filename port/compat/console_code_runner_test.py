@@ -10,12 +10,13 @@ Needs clang with a 32-bit host C library."""
 
 import re
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
 SOURCE = Path(__file__).parent / "console_code" / "test.c"
 INPUTS = "500"
-SECONDS = 30        # for one run, which takes less than one
+SECONDS = 30        # time limit for one run, including the test that waits for a one-second alarm
 # Supply functions.h directly. Both sides call local functions, so the loader needs just one byte from a file.
 # After the name and two addresses, each row gives the argument types, result type,
 # calling convention, stack words popped, input register mask, globals and their count.
@@ -26,7 +27,15 @@ FUNCTIONS = r"""
 #define CONSOLE_SIZE 4096u
 static struct part const parts[] = {{CONSOLE_BASE, 0, 1, 1}};
 
-static int __attribute__((stdcall, used)) identity(int x) { return x; }
+/* Return the argument unchanged. With STANDS_STILL set, wait forever without using CPU time,
+   as a function waiting for a lock might do. */
+static int __attribute__((stdcall, used)) identity(int x)
+{
+	while (getenv("STANDS_STILL"))
+		pause();
+	return x;
+}
+
 /* Both pixels look like NaNs if the comparison mistakes a packed color for a float. */
 static unsigned __attribute__((stdcall, used)) pixel(unsigned red, unsigned green, unsigned blue)
 {
@@ -116,6 +125,7 @@ static pid_t wait_once_interrupted(int *status)
 #define fflush(stream) (getenv("FAIL_OUTPUT") ? (errno = EIO, EOF) : fflush(stream))
 #define sigaltstack(...) (getenv("FAIL_STACK") ? (errno = ENOMEM, -1) : sigaltstack(__VA_ARGS__))
 #define setrlimit(...) (getenv("FAIL_LIMIT") ? (errno = EPERM, -1) : setrlimit(__VA_ARGS__))
+#define alarm(seconds) alarm(getenv("STANDS_STILL") ? 1 : seconds)
 #define setitimer(...) (getenv("FAIL_TIMER") ? (errno = EINVAL, -1) : setitimer(__VA_ARGS__))
 """
 
@@ -131,27 +141,38 @@ def rows_match(result, differences, tried):
         re.fullmatch(rf"{name}\t{SOME}\t{differences[name]}\t{tried}", row) for name, row in zip(sorted(differences), rows))
 
 
+# The functions of the program, and how often each differs
+DIFFERENCES = {"identity": "0", "pixel": SOME, "guarded": SOME, "left": SOME}
+
+
 def compares(result):
-    return rows_match(result, {"identity": "0", "pixel": SOME, "guarded": SOME, "left": SOME}, INPUTS)
+    return rows_match(result, DIFFERENCES, INPUTS)
 
 
 def compares_nothing(result):
-    return rows_match(result, dict.fromkeys(("identity", "pixel", "guarded", "left"), NO_TIME), "0")
+    return rows_match(result, dict.fromkeys(DIFFERENCES, NO_TIME), "0")
+
+
+def leaves_one_out(result):
+    """The function that waits for ever has no row, and the others have theirs."""
+    return rows_match(result, {name: count for name, count in DIFFERENCES.items() if name != "identity"}, INPUTS)
 
 
 def refuses(result):
     return result.returncode == 2 and bool(result.stderr)
 
 
-# The count of inputs that the program is given, the variable that brings about a fault (FAULTS), and what has to come of it
-RUNS = ((INPUTS, "", compares), (INPUTS, "NO_TIME", compares_nothing),
+# The count of inputs that the program is given, the variable that brings about a fault (FAULTS), and what has to come of it.
+# The count (1 << 32) + 1 would be a valid 1 if it were cut to 32 bits.
+RUNS = ((INPUTS, "", compares), (INPUTS, "NO_TIME", compares_nothing), (INPUTS, "STANDS_STILL", leaves_one_out),
         ("0", "", refuses), (str((1 << 32) + 1), "", refuses), ("-1", "", refuses), (None, "", refuses),
         (INPUTS, "FAIL_FORK", refuses), (INPUTS, "FAIL_STACK", refuses), (INPUTS, "FAIL_LIMIT", refuses),
         (INPUTS, "FAIL_TIMER", refuses), (INPUTS, "FAIL_OUTPUT", refuses))
 
 
 def build(folder):
-    """Build the program with FUNCTIONS and FAULTS in it. Return it and a file of which it reads one byte."""
+    """Build the program with FUNCTIONS and FAULTS in it. Return it and the path of functions.h.
+    That file is also the stand-in for the console's program. The test reads one byte of it, so any file will do."""
     header, faults, program = (Path(folder) / name for name in ("functions.h", "faults.h", "runner"))
     header.write_text(FUNCTIONS)
     faults.write_text(FAULTS)
@@ -163,10 +184,10 @@ def build(folder):
 def main():
     failed = 0
     with tempfile.TemporaryDirectory() as folder:
-        program, one_byte = build(folder)
+        program, console_program = build(folder)
         for count, fault, good_result in RUNS:
-            result = subprocess.run([program, one_byte] + ([count] if count else []), env={fault: "1"} if fault else {},
-                                    capture_output=True, text=True, timeout=SECONDS)
+            result = subprocess.run([program, console_program] + ([count] if count else []),
+                                    env={fault: "1"} if fault else {}, capture_output=True, text=True, timeout=SECONDS)
             good = good_result(result)
             print(f"{fault or count or 'missing count'}: {'ok' if good else 'FAIL'}")
             if not good:
@@ -176,4 +197,7 @@ def main():
 
 
 if __name__ == "__main__":
+    if "-h" in sys.argv[1:] or "--help" in sys.argv[1:]:
+        print(__doc__)
+        sys.exit(0)
     raise SystemExit(main())

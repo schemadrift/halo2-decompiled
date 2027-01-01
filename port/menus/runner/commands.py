@@ -3,7 +3,7 @@ Windows one."""
 import os
 import sys
 
-from runner import PLAYERS_GAME, PLAY_OUT
+from runner import PLAYERS_GAME, PLAY_OUT, run_name
 from runner.pictures_drawn import draw_frames_env
 from runner.saves_folders import saves_env, saves_folder
 from runner.scripts import DEFAULTS, GAME_START, PREFERENCES
@@ -31,37 +31,49 @@ def preferences_mode(args, own):
 
 
 def run_command(args, play, path, name, own, follow):
-    """(the command, the settings its table tells of) for the script at PATH, whose settings line gives OWN. PLAY is
-    port/play's run.py; FOLLOW: the runner makes the steps itself."""
+    """(the command, the settings its table tells of) for the script at PATH, whose settings line gives OWN: a list of
+    values for each option. PLAY is port/play's run.py as a loaded module; ARGS.play is the path of the program to start.
+    FOLLOW: the runner makes the steps itself."""
     common = {"seconds": float(last_of(own, "--seconds", args.seconds or DEFAULTS["seconds"])),
               "tag": last_of(own, "--tag", args.tag or DEFAULTS["tag"]),
-              "every": last_of(own, "--every", args.every or DEFAULTS["every"])}
+              "every": args.every or DEFAULTS["every"]}
     cmd, settings = (windows_command if args.windows else linux_command)(args, play, path, name, own, follow, common)
     if GAME_START in own:       # (whether the run gets the player's own executable, never its name)
         settings["game start"] = {"executable": bool(os.environ.get("HALO2_PORT_XBE"))}
     return cmd, settings
 
 
+def run_env(args, own, name, saves, follow, named):
+    """The settings of the run, as NAME=value words, for either harness's --env: the script's own (--env), its saves' drives
+    in the folder SAVES, and what the options of ARGS ask for. FOLLOW: the runner makes the steps itself. NAMED is a
+    function that turns a host path into the path that the program uses for it."""
+    env = list(own.get("--env", [])) + (saves_env(saves, named) if saves else [])
+    if follow:
+        env.append(FOLLOW_ENV)
+    if args.draw_frames:
+        env.append(draw_frames_env(args.draw_frames))
+    if args.times:
+        env.append("%s=%s" % (PARTS_ENV, named(os.path.join(args.menus_out, name + PARTS_KEPT))))
+    return env
+
+
 def linux_command(args, play, path, name, own, follow, common):
-    """port/play/run.py's command, and the table's settings."""
-    cmd = [sys.executable, args.play, "--script", path, "--name", "menus-" + name, "--tag", common["tag"],
+    """port/play/run.py's command, and the table's settings. Takes the same arguments as windows_command, since run_command
+    calls either; PLAY is not needed here. The settings lack the preferences that windows_command gives: path_run.py adds
+    them after the run, with what port/play's report says of them."""
+    cmd = [sys.executable, args.play, "--script", path, "--name", run_name(name), "--tag", common["tag"],
            "--seconds", "%g" % common["seconds"], "--no-trace", "--every", str(common["every"])]
     if args.look:
         cmd.append("--png")
-    for option in ("--graphics", "--port-opt", "--online-loopback", "--cache"):
+    for option in ("--online-loopback", "--cache"):
         if option in own:
             cmd += [option, own[option][-1]]
-    if PREFERENCES_OPTIONS.get(preferences_mode(args, own)):
-        cmd.append(PREFERENCES_OPTIONS[preferences_mode(args, own)])
+    preference = PREFERENCES_OPTIONS.get(preferences_mode(args, own))
+    if preference:
+        cmd.append(preference)
     cmd += ["--link-arg=" + word for word in PLAYERS_GAME]
-    cmd += ["%s=%s" % (option, value) for option in ("--env", "--link-arg") for value in own.get(option, [])]
     saves = saves_folder(own, out=args.menus_out)
-    env = saves_env(saves) if saves else []
-    env += [FOLLOW_ENV] if follow else []
-    env += [draw_frames_env(args.draw_frames)] if args.draw_frames else []
-    env += (["%s=%s" % (PARTS_ENV, os.path.abspath(os.path.join(args.menus_out, name + PARTS_KEPT)))] if args.times
-            else [])
-    cmd += ["--env=%s" % value for value in env]
+    cmd += ["--env=%s" % value for value in run_env(args, own, name, saves, follow, os.path.abspath)]
     if args.data:
         cmd += ["--data", args.data]
     cmd += args.play_arg
@@ -71,17 +83,15 @@ def linux_command(args, play, path, name, own, follow, common):
 
 
 def windows_command(args, play, path, name, own, follow, common):
-    """port/winplay/run.py's command for the same path, and the table's settings."""
+    """port/winplay/run.py's command for the same path, and the table's settings. The tag is WINDOWS_TAG, since one image
+    serves every run: a script's own --tag and the option --tag do not count here. Only --tags does, which run.py puts into
+    OWN. FOLLOW is not needed here: --windows plays only with --ready, so the runner always makes the steps itself."""
     bases = play.online_loopback(own["--online-loopback"][-1]) if "--online-loopback" in own else []
     saves = saves_folder(own, "-windows", args.menus_out)
     tag = common["tag"] if args.tags else WINDOWS_TAG
     settings = {"seconds": common["seconds"], "every": common["every"], "windows": True, "saves": saves, "tag": tag,
                 "own": dict(own)}
-    env = list(own.get("--env", [])) + (saves_env(saves, wine_path) if saves else []) + [FOLLOW_ENV]
-    if args.draw_frames:
-        env.append(draw_frames_env(args.draw_frames))
-    if args.times:
-        env.append("%s=%s" % (PARTS_ENV, wine_path(os.path.join(args.menus_out, name + PARTS_KEPT))))
+    env = run_env(args, own, name, saves, True, wine_path)
     if "--cache" in own:
         settings["cache folder"] = os.path.join(args.out or PLAY_OUT, "cache", own["--cache"][-1])
         settings["preferences"] = preferences_mode(args, own)

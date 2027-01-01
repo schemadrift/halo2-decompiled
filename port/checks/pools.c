@@ -1,22 +1,23 @@
 /* port/checks/pools.c: the game's own pools under the address checker. They are tables of records of one size, most of them
-   inside the game state's memory (include/data_array.h). Each record is marked here: one that is free is closed, and a use of
+   inside the game state's memory (data_array.h). Each record is marked here: one that is free is closed, and a use of
    it is reported ("use-after-poison"); one that the pool hands out is opened in its own size.
 
-   The functions in front of the game's (src/record_pool.cpp, record_pool_dispose.cpp, game_state_modules.cpp,
-   game_state_memory.cpp, game_state_cache.cpp):
+   The functions in front of the game's (src/base/record_pool.cpp, record_pool_dispose.cpp, game_state_modules.cpp,
+   game_state_memory.cpp, game_state_cache.cpp, zlib_block_compress.cpp):
 
      record_pool_allocate                    a new record: opened
      datum_new_at_index_with_salt,
      record_pool_allocate_at_index           a new record at a place asked for
-     record_pool_release                     a record given back: closed
+     record_pool_release                     a record given back: closed. heaps.c is told too: an object's block
+                                             may have become free with it
      record_pool_release_all,
      record_pool_activate,
      record_pool_adopt_records               all of them given back, or the table made anew over records that are there:
-                                             every record by what it holds
+                                             each free record is closed, every other opened
      data_dispose                            a pool is given up: opened, forgotten
      game_state_modules_call_before_load,
-     game_state_modules_call_after_load      around a load of the whole game state: all open while it is read, then every
-                                             record by what it holds
+     game_state_modules_call_after_load      around a load of the whole game state: all open while it is read, then each
+                                             free record is closed
      game_state_cache_write,
      game_state_save_to_profile,
      zlib_block_compress                     the whole game state is written: to its copy on the disk, to a saved game, or
@@ -31,7 +32,11 @@
 
    A pass over the whole state inside another (a saved game is written after a load of the last save) is counted, and the
    records are closed again when the outermost one ends. Such a pass is over the game state: the pools outside it stay as
-   they are. */
+   they are.
+
+   Begin at port_checks_allocate, which opens a record before the game's function fills it, and at
+   port_checks_release, which
+   closes one after the game's function has taken it back. port_checks_wanted says whether a pool is marked at all. */
 
 #include "marks.h"
 
@@ -39,11 +44,11 @@
 
 #define NAME_ALLOCATE "?record_pool_allocate@@YIJPAUs_record_pool@@@Z"
 #define NAME_NEW_AT "?datum_new_at_index_with_salt@@YIJPAUs_record_pool@@J@Z"
-#define NAME_NEW_ABSOLUTE "?record_pool_allocate_at_index@@YIJPAUs_record_pool@@J@Z"
+#define NAME_ALLOCATE_AT_INDEX "?record_pool_allocate_at_index@@YIJPAUs_record_pool@@J@Z"
 #define NAME_RELEASE "?record_pool_release@@YIXPAUs_record_pool@@J@Z"
 #define NAME_RELEASE_ALL "?record_pool_release_all@@YIXPAUs_record_pool@@@Z"
-#define NAME_MAKE_VALID "?record_pool_activate@@YIXPAUs_record_pool@@@Z"
-#define NAME_OVER_RECORDS "?record_pool_adopt_records@@YIXPAUs_record_pool@@JPAE@Z"
+#define NAME_ACTIVATE "?record_pool_activate@@YIXPAUs_record_pool@@@Z"
+#define NAME_ADOPT_RECORDS "?record_pool_adopt_records@@YIXPAUs_record_pool@@JPAE@Z"
 #define NAME_BEFORE_LOAD "?game_state_modules_call_before_load@@YIXK@Z"
 #define NAME_AFTER_LOAD "?game_state_modules_call_after_load@@YIXK@Z"
 #define NAME_STATE_WRITE "?game_state_cache_write@@YIXF@Z"
@@ -54,14 +59,14 @@
 int32_t PORT_CHECKS_CALL port_checks_real_allocate(struct port_checks_pool *pool) PORT_CHECKS_REAL(NAME_ALLOCATE);
 int32_t PORT_CHECKS_CALL port_checks_real_new_at(struct port_checks_pool *pool, int32_t datum_index)
 	PORT_CHECKS_REAL(NAME_NEW_AT);
-int32_t PORT_CHECKS_CALL port_checks_real_new_absolute(struct port_checks_pool *pool, int32_t index)
-	PORT_CHECKS_REAL(NAME_NEW_ABSOLUTE);
+int32_t PORT_CHECKS_CALL port_checks_real_allocate_at_index(struct port_checks_pool *pool, int32_t index)
+	PORT_CHECKS_REAL(NAME_ALLOCATE_AT_INDEX);
 void PORT_CHECKS_CALL port_checks_real_release(struct port_checks_pool *pool, int32_t datum_index)
 	PORT_CHECKS_REAL(NAME_RELEASE);
 void PORT_CHECKS_CALL port_checks_real_release_all(struct port_checks_pool *pool) PORT_CHECKS_REAL(NAME_RELEASE_ALL);
-void PORT_CHECKS_CALL port_checks_real_make_valid(struct port_checks_pool *pool) PORT_CHECKS_REAL(NAME_MAKE_VALID);
-void PORT_CHECKS_CALL port_checks_real_over_records(struct port_checks_pool *pool, int32_t maximum_count,
-	uint8_t *records) PORT_CHECKS_REAL(NAME_OVER_RECORDS);
+void PORT_CHECKS_CALL port_checks_real_activate(struct port_checks_pool *pool) PORT_CHECKS_REAL(NAME_ACTIVATE);
+void PORT_CHECKS_CALL port_checks_real_adopt_records(struct port_checks_pool *pool, int32_t maximum_count,
+	uint8_t *records) PORT_CHECKS_REAL(NAME_ADOPT_RECORDS);
 void PORT_CHECKS_CALL port_checks_real_before_load(uint32_t flags) PORT_CHECKS_REAL(NAME_BEFORE_LOAD);
 void PORT_CHECKS_CALL port_checks_real_after_load(uint32_t flags) PORT_CHECKS_REAL(NAME_AFTER_LOAD);
 void PORT_CHECKS_CALL port_checks_real_state_write(int32_t slot) PORT_CHECKS_REAL(NAME_STATE_WRITE);
@@ -73,14 +78,14 @@ void PORT_CHECKS_CALL port_checks_real_dispose(struct port_checks_pool *pool) PO
 int32_t PORT_CHECKS_CALL port_checks_allocate(struct port_checks_pool *pool) PORT_CHECKS_WRAP(NAME_ALLOCATE);
 int32_t PORT_CHECKS_CALL port_checks_new_at(struct port_checks_pool *pool, int32_t datum_index)
 	PORT_CHECKS_WRAP(NAME_NEW_AT);
-int32_t PORT_CHECKS_CALL port_checks_new_absolute(struct port_checks_pool *pool, int32_t index)
-	PORT_CHECKS_WRAP(NAME_NEW_ABSOLUTE);
+int32_t PORT_CHECKS_CALL port_checks_allocate_at_index(struct port_checks_pool *pool, int32_t index)
+	PORT_CHECKS_WRAP(NAME_ALLOCATE_AT_INDEX);
 void PORT_CHECKS_CALL port_checks_release(struct port_checks_pool *pool, int32_t datum_index)
 	PORT_CHECKS_WRAP(NAME_RELEASE);
 void PORT_CHECKS_CALL port_checks_release_all(struct port_checks_pool *pool) PORT_CHECKS_WRAP(NAME_RELEASE_ALL);
-void PORT_CHECKS_CALL port_checks_make_valid(struct port_checks_pool *pool) PORT_CHECKS_WRAP(NAME_MAKE_VALID);
-void PORT_CHECKS_CALL port_checks_over_records(struct port_checks_pool *pool, int32_t maximum_count,
-	uint8_t *records) PORT_CHECKS_WRAP(NAME_OVER_RECORDS);
+void PORT_CHECKS_CALL port_checks_activate(struct port_checks_pool *pool) PORT_CHECKS_WRAP(NAME_ACTIVATE);
+void PORT_CHECKS_CALL port_checks_adopt_records(struct port_checks_pool *pool, int32_t maximum_count,
+	uint8_t *records) PORT_CHECKS_WRAP(NAME_ADOPT_RECORDS);
 void PORT_CHECKS_CALL port_checks_before_load(uint32_t flags) PORT_CHECKS_WRAP(NAME_BEFORE_LOAD);
 void PORT_CHECKS_CALL port_checks_after_load(uint32_t flags) PORT_CHECKS_WRAP(NAME_AFTER_LOAD);
 void PORT_CHECKS_CALL port_checks_state_write(int32_t slot) PORT_CHECKS_WRAP(NAME_STATE_WRITE);
@@ -92,9 +97,10 @@ void PORT_CHECKS_CALL port_checks_dispose(struct port_checks_pool *pool) PORT_CH
 #define PORT_CHECKS_SIGNATURE 0x64407440u /* DATA_ARRAY_SIGNATURE */
 #define PORT_CHECKS_POOLS 256
 
-/* the pools that are marked: the game's record, and this file's own note
-   of where its records were when it was marked last, so that a pool can
-   be opened and forgotten without a look at a record that may be gone */
+/* A pool that is marked: the address of its header (the game's s_record_pool), and this file's own note of where its
+   records
+   were when it was marked last. With the note a pool can be opened and forgotten without a look at a header that may be
+   gone. */
 struct port_checks_marked
 {
 	struct port_checks_pool *pool;
@@ -104,7 +110,7 @@ struct port_checks_marked
 };
 static struct port_checks_marked port_checks_pools[PORT_CHECKS_POOLS];
 static int port_checks_pool_count;
-int port_checks_whole;
+int port_checks_passes_running; /* the passes over the whole state that are going on; port_checks_passes counts all there were */
 volatile unsigned long port_checks_pools_marked, port_checks_records_closed, port_checks_records_opened;
 volatile unsigned long port_checks_passes, port_checks_pools_outside, port_checks_pools_forgotten;
 
@@ -129,9 +135,9 @@ static int port_checks_wanted(const struct port_checks_pool *pool)
 		PORT_CHECKS_OUTSIDE : PORT_CHECKS_LEFT_ALONE;
 }
 
-/* the pool is noted with where its records are now; one that was noted
-   with other records has those opened first */
-static void port_checks_known(struct port_checks_pool *pool, int wanted)
+/* Notes where the pool's records are now. If it was noted with other records before, those are opened. wanted is what
+   port_checks_wanted gave for the pool. When PORT_CHECKS_POOLS pools are noted already, a new one is not. */
+static void port_checks_note_pool(struct port_checks_pool *pool, int wanted)
 {
 	int i, new_pool = 0;
 	uint8_t *old = NULL;
@@ -200,7 +206,7 @@ static uint8_t *port_checks_record(const struct port_checks_pool *pool, int32_t 
 static void port_checks_close(const struct port_checks_pool *pool, int32_t index, int in_state)
 {
 	uint8_t *record = port_checks_record(pool, index);
-	if (in_state && port_checks_whole)
+	if (in_state && port_checks_passes_running)
 		return; /* a pass over the whole state is going on: its end closes what is free then */
 	__asan_poison_memory_region(record + PORT_CHECKS_OPEN, (size_t)pool->size - PORT_CHECKS_OPEN);
 	if (port_checks_doubled(++port_checks_records_closed) && port_checks_records_closed >= 4096)
@@ -218,7 +224,9 @@ static void port_checks_open_all(const struct port_checks_pool *pool)
 	__asan_unpoison_memory_region(pool->data, (size_t)pool->size * (size_t)pool->maximum_count);
 }
 
-/* every record by what it holds: its first two bytes are 0 when it is free */
+/* Closes each free record of the pool and opens every other. A record is free when its first two bytes are 0. While a
+   pass
+   over the whole state is going on, a pool in the state is left open whole. */
 static void port_checks_by_content(const struct port_checks_pool *pool, int in_state)
 {
 	int32_t index;
@@ -237,10 +245,11 @@ static int port_checks_index_in(const struct port_checks_pool *pool, int32_t ind
 	return index >= 0 && index < pool->maximum_count;
 }
 
-/* the place record_pool_allocate will take: the first free one from its
-   free_search_start below the high water, else the high water itself
-   (src/record_pool.cpp). The pool clears the record before it returns,
-   so the record must be open before the call */
+/* Returns the index of the record that record_pool_allocate will take, or -1 when the pool is full. It is the first
+   free one
+   from free_search_start on, below the high water (one past the last record in use), else the high water itself
+   (src/base/record_pool.cpp). The pool clears the record before it returns, so the record must be open before the
+   call */
 static int32_t port_checks_next_place(const struct port_checks_pool *pool)
 {
 	int32_t index;
@@ -256,42 +265,46 @@ int32_t PORT_CHECKS_CALL port_checks_allocate(struct port_checks_pool *pool)
 	if (wanted)
 	{
 		int32_t place = port_checks_next_place(pool);
-		port_checks_known(pool, wanted);
+		port_checks_note_pool(pool, wanted);
 		if (port_checks_index_in(pool, place))
 			port_checks_open(pool, place);
 	}
 	return port_checks_real_allocate(pool);
 }
 
+/* Opens the record at the place that the game's function is asked to fill, and notes the pool. Returns what
+   port_checks_wanted gave for the pool, or PORT_CHECKS_LEFT_ALONE when the pool has no such place. */
+static int port_checks_open_place(struct port_checks_pool *pool, int32_t index)
+{
+	int wanted = port_checks_wanted(pool);
+	if (!wanted || !port_checks_index_in(pool, index))
+		return PORT_CHECKS_LEFT_ALONE;
+	port_checks_note_pool(pool, wanted);
+	port_checks_open(pool, index);
+	return wanted;
+}
+
+/* Marks the pool by what it holds when the game's function refused the place (result is -1): the place was in use, or is
+   free as before. wanted is what port_checks_open_place gave. */
+static void port_checks_close_refused(const struct port_checks_pool *pool, int wanted, int32_t result)
+{
+	if (wanted && result == -1)
+		port_checks_by_content(pool, wanted == PORT_CHECKS_IN_STATE);
+}
+
 int32_t PORT_CHECKS_CALL port_checks_new_at(struct port_checks_pool *pool, int32_t datum_index)
 {
-	int32_t index = datum_index & 0xffff, result;
-	int wanted = port_checks_wanted(pool);
-	int marked = wanted && port_checks_index_in(pool, index);
-	if (marked)
-	{
-		port_checks_known(pool, wanted);
-		port_checks_open(pool, index);
-	}
-	result = port_checks_real_new_at(pool, datum_index);
-	if (marked && result == -1)
-		port_checks_by_content(pool, wanted == PORT_CHECKS_IN_STATE); /* refused: the place was in use, or is free as before */
+	int wanted = port_checks_open_place(pool, datum_index & 0xffff);
+	int32_t result = port_checks_real_new_at(pool, datum_index);
+	port_checks_close_refused(pool, wanted, result);
 	return result;
 }
 
-int32_t PORT_CHECKS_CALL port_checks_new_absolute(struct port_checks_pool *pool, int32_t index)
+int32_t PORT_CHECKS_CALL port_checks_allocate_at_index(struct port_checks_pool *pool, int32_t index)
 {
-	int32_t result;
-	int wanted = port_checks_wanted(pool);
-	int marked = wanted && port_checks_index_in(pool, index);
-	if (marked)
-	{
-		port_checks_known(pool, wanted);
-		port_checks_open(pool, index);
-	}
-	result = port_checks_real_new_absolute(pool, index);
-	if (marked && result == -1)
-		port_checks_by_content(pool, wanted == PORT_CHECKS_IN_STATE);
+	int wanted = port_checks_open_place(pool, index);
+	int32_t result = port_checks_real_allocate_at_index(pool, index);
+	port_checks_close_refused(pool, wanted, result);
 	return result;
 }
 
@@ -304,9 +317,16 @@ void PORT_CHECKS_CALL port_checks_release(struct port_checks_pool *pool, int32_t
 	wanted = port_checks_wanted(pool);
 	if (wanted && port_checks_index_in(pool, index))
 	{
-		port_checks_known(pool, wanted);
+		port_checks_note_pool(pool, wanted);
 		port_checks_close(pool, index, wanted == PORT_CHECKS_IN_STATE);
 	}
+}
+
+/* Notes the pool, then closes each free record of it and opens every other. wanted is what port_checks_wanted gave. */
+static void port_checks_mark_pool(struct port_checks_pool *pool, int wanted)
+{
+	port_checks_note_pool(pool, wanted);
+	port_checks_by_content(pool, wanted == PORT_CHECKS_IN_STATE);
 }
 
 void PORT_CHECKS_CALL port_checks_release_all(struct port_checks_pool *pool)
@@ -315,53 +335,45 @@ void PORT_CHECKS_CALL port_checks_release_all(struct port_checks_pool *pool)
 	if (wanted)
 		port_checks_open_all(pool); /* the pool may fill every record with its own mark of unused memory */
 	port_checks_real_release_all(pool);
-	wanted = wanted ? port_checks_wanted(pool) : 0;
 	if (wanted)
-	{
-		port_checks_known(pool, wanted);
-		port_checks_by_content(pool, wanted == PORT_CHECKS_IN_STATE);
-	}
+		port_checks_mark_pool(pool, wanted);
 }
 
-void PORT_CHECKS_CALL port_checks_make_valid(struct port_checks_pool *pool)
+void PORT_CHECKS_CALL port_checks_activate(struct port_checks_pool *pool)
 {
 	int wanted = port_checks_wanted(pool);
 	if (wanted)
 		port_checks_open_all(pool);
-	port_checks_real_make_valid(pool);
-	wanted = wanted ? port_checks_wanted(pool) : 0;
+	port_checks_real_activate(pool);
 	if (wanted)
-	{
-		port_checks_known(pool, wanted);
-		port_checks_by_content(pool, wanted == PORT_CHECKS_IN_STATE);
-	}
+		port_checks_mark_pool(pool, wanted);
 }
 
-void PORT_CHECKS_CALL port_checks_over_records(struct port_checks_pool *pool, int32_t maximum_count, uint8_t *records)
+void PORT_CHECKS_CALL port_checks_adopt_records(struct port_checks_pool *pool, int32_t maximum_count, uint8_t *records)
 {
 	int wanted;
 	if (port_checks_wanted(pool))
 		port_checks_open_all(pool); /* the records it had */
-	port_checks_real_over_records(pool, maximum_count, records);
-	wanted = port_checks_wanted(pool);
+	port_checks_real_adopt_records(pool, maximum_count, records);
+	wanted = port_checks_wanted(pool); /* asked again: the pool has other records now */
 	if (wanted)
-	{
-		port_checks_known(pool, wanted);
-		port_checks_by_content(pool, wanted == PORT_CHECKS_IN_STATE);
-	}
+		port_checks_mark_pool(pool, wanted);
 	else
 		port_checks_forget(pool); /* its new records lie in memory that is not followed */
 }
 
-/* a pool is given up: the game clears its record and hands its memory
-   back to the pool's allocator (src/record_pool_dispose.cpp) */
+/* Opens and forgets a pool that is given up. The game's function then clears its header and hands its memory back to
+   the
+   pool's allocator (src/base/record_pool_dispose.cpp) */
 void PORT_CHECKS_CALL port_checks_dispose(struct port_checks_pool *pool)
 {
 	port_checks_forget(pool);
 	port_checks_real_dispose(pool);
 }
 
-/* the game takes its state's memory anew: no pool is known in it yet */
+/* Forgets every pool in the game state, and any pass over it that is going on, since the game takes the state's
+   memory anew.
+   It opens nothing: its caller, port_checks_state_memory in checks.c, opens the whole new block. */
 void port_checks_pools_new_state(void)
 {
 	int i, kept = 0;
@@ -370,7 +382,7 @@ void port_checks_pools_new_state(void)
 		if (!port_checks_pools[i].in_state)
 			port_checks_pools[kept++] = port_checks_pools[i];
 	port_checks_pool_count = kept;
-	port_checks_whole = 0;
+	port_checks_passes_running = 0;
 	port_checks_give();
 }
 
@@ -393,13 +405,13 @@ void port_checks_pools_handed(uintptr_t start, uintptr_t end)
 	} while (pool);
 }
 
-/* all marked pools of the game state open (a whole read or write of the
-   state passes over the free records too), or by what they hold again */
-void port_checks_pools_open(void)
+/* Begins a pass over the whole game state: opens all that is marked in the state, its pools, its heap and its cache, since
+   a whole read or write passes over the free records too. port_checks_pass_end ends the pass. */
+void port_checks_pass_begin(void)
 {
 	int i;
 	port_checks_take();
-	port_checks_whole++;
+	port_checks_passes_running++;
 	for (i = 0; i < port_checks_pool_count; i++)
 		if (port_checks_pools[i].in_state && port_checks_wanted(port_checks_pools[i].pool) == PORT_CHECKS_IN_STATE)
 			port_checks_open_all(port_checks_pools[i].pool);
@@ -410,17 +422,19 @@ void port_checks_pools_open(void)
 		port_checks_say("a pass over the whole game state");
 }
 
-void port_checks_pools_by_content(void)
+/* Ends a pass over the whole game state. When it is the outermost one, each record is closed or left open by what it holds,
+   and the heap and the cache in the state are closed again too. */
+void port_checks_pass_end(void)
 {
 	int i;
 	port_checks_take();
-	if (port_checks_whole > 0)
-		port_checks_whole--;
-	for (i = 0; !port_checks_whole && i < port_checks_pool_count; i++)
+	if (port_checks_passes_running > 0)
+		port_checks_passes_running--;
+	for (i = 0; !port_checks_passes_running && i < port_checks_pool_count; i++)
 		if (port_checks_pools[i].in_state && port_checks_wanted(port_checks_pools[i].pool) == PORT_CHECKS_IN_STATE)
 			port_checks_by_content(port_checks_pools[i].pool, 1);
 	port_checks_give();
-	if (!port_checks_whole)
+	if (!port_checks_passes_running)
 	{
 		port_checks_heaps_state_close();
 		port_checks_caches_state_close();
@@ -430,27 +444,27 @@ void port_checks_pools_by_content(void)
 void PORT_CHECKS_CALL port_checks_before_load(uint32_t flags)
 {
 	port_checks_real_before_load(flags);
-	port_checks_pools_open();
+	port_checks_pass_begin();
 }
 
 void PORT_CHECKS_CALL port_checks_after_load(uint32_t flags)
 {
-	port_checks_pools_by_content();
+	port_checks_pass_end();
 	port_checks_real_after_load(flags);
 }
 
 void PORT_CHECKS_CALL port_checks_state_write(int32_t slot)
 {
-	port_checks_pools_open();
+	port_checks_pass_begin();
 	port_checks_real_state_write(slot);
-	port_checks_pools_by_content();
+	port_checks_pass_end();
 }
 
 void PORT_CHECKS_CALL port_checks_state_saved(void *read)
 {
-	port_checks_pools_open();
+	port_checks_pass_begin();
 	port_checks_real_state_saved(read);
-	port_checks_pools_by_content();
+	port_checks_pass_end();
 }
 
 /* the game's packer takes any memory: only a call that packs the game
@@ -461,10 +475,10 @@ uint8_t PORT_CHECKS_CALL port_checks_state_packed(const uint8_t *source, uint32_
 	int whole = port_checks_state_end && (uintptr_t)source == port_checks_state_start;
 	uint8_t result;
 	if (whole)
-		port_checks_pools_open();
+		port_checks_pass_begin();
 	result = port_checks_real_state_packed(source, source_size, destination, packed_size, capacity, level);
 	if (whole)
-		port_checks_pools_by_content();
+		port_checks_pass_end();
 	return result;
 }
 

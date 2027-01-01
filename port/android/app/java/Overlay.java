@@ -1,51 +1,76 @@
-// Draw the touch controls and follow fingers on the UI thread.
+// Show the touch controls over the game's picture and follow fingers on the UI thread.
 // Send button changes immediately and sample the accumulated drag on a timer.
+// Start at onTouchEvent() for the fingers, at arrange() for the places and at onDraw() for the picture. enable() shows and
+// hides the controls, and showForFinger() brings them back while a gamepad plays.
 package io.github.kirklandsig.halo2port;
 
 import android.content.Context;
-import android.graphics.*;
+import android.graphics.Canvas;
 import android.hardware.display.DisplayManager;
 import android.os.Build;
 import android.os.SystemClock;
-import android.util.DisplayMetrics;
 import android.view.*;
-import java.util.Collections;
 
 import static io.github.kirklandsig.halo2port.Touch.*;
 
 final class Overlay extends View implements DisplayManager.DisplayListener {
-    private final Touch touch = new Touch();
-    private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final String[][] labels;
+    private final Touch touch;
+    private final TouchPicture picture;
     private final DisplayManager displays;
     private final Runnable read = this::sample;
-    private long previous;
+    private static final int SAMPLE_MS = 33;    // about one of the game's frames
+    private long sampleStart;       // when the sample that waits for its end began, or 0 when none does
     private int rotation;
-    private boolean hints = true;
-    private float unit;
+    private boolean hints = true;   // The player has yet to touch Move or Look while free to look around.
+    private boolean mayLook;        // The player can look around now, by the game's own word.
+    private boolean skipFinger;     // The next finger to come down presses nothing.
+    private TouchLayout.Area area;  // the part of the screen for the controls, or null while there is no room for them
 
-    Overlay(Context context) {
+    // Takes the player's camera speed, 1 for the usual one, and the player's layout of the controls.
+    Overlay(Context context, float cameraSpeed, TouchLayout layout) {
         super(context);
+        touch = new Touch(cameraSpeed, layout);
+        picture = new TouchPicture(getResources());
         displays = context.getSystemService(DisplayManager.class);
-        String[] controls = getResources().getStringArray(R.array.controls);
-        labels = new String[controls.length][];
-        for (int i = 0; i < controls.length; i++)
-            labels[i] = controls[i].split("\n");
-        paint.setTextAlign(Paint.Align.CENTER);
-        paint.setTypeface(Typeface.DEFAULT_BOLD);
         setVisibility(INVISIBLE);
     }
 
+    // Shows or hides the touch controls.
+    // Android finds out at a layout which parts of the window have nothing over the game's picture, and may leave them out
+    // when it shows the two together. A view that becomes visible brings no layout with it, so ask for one.
+    // Otherwise the controls could be drawn and never seen.
     void enable(boolean on) {
         if (on == (getVisibility() == VISIBLE))
             return;
         setVisibility(on ? VISIBLE : INVISIBLE);
+        requestLayout();
         reset();
+    }
+
+    // Shows the touch controls again because a finger is coming down. Call this before the view gets that finger's event.
+    // The player could not see what lies under the finger, so it presses nothing. Every other finger presses as usual, even
+    // while this one stays down.
+    void showForFinger() {
+        enable(true);
+        skipFinger = true;
+    }
+
+    // Takes whether the player can look around in the game now. The hints that say where to drag are shown only then,
+    // since they would cover the words of the game's menus.
+    void setMayLook(boolean now) {
+        if (!now && touch.releaseHolds())
+            send(SystemClock.uptimeMillis());
+        if (mayLook == now)
+            return;
+        mayLook = now;
+        if (hints)
+            invalidate();
     }
 
     private void reset() {
         removeCallbacks(read);
-        previous = 0;
+        sampleStart = 0;
+        skipFinger = false;
         touch.cancel();
         if (getVisibility() == VISIBLE) {
             Bridge.pad(0, touch.snapshot(0));
@@ -93,37 +118,16 @@ final class Overlay extends View implements DisplayManager.DisplayListener {
         arrange(getRootWindowInsets());
     }
 
+    // Place the controls for the view's size and what the system and the camera take from its edges.
     private void arrange(WindowInsets insets) {
         reset();
-        // Thumbs start at the edges, where the system waits for its Back gesture.
-        setSystemGestureExclusionRects(Collections.singletonList(new Rect(0, 0, getWidth(), getHeight())));
-        DisplayMetrics metrics = getResources().getDisplayMetrics();
-        float dpi = metrics.xdpi > 0 ? metrics.xdpi : metrics.densityDpi;
-        float pixelsPerMm = dpi / 25.4f;
-        Insets edges = Insets.NONE;
-        float corner = 3 * pixelsPerMm;
-        if (insets != null) {
-            edges = insets.getInsetsIgnoringVisibility(WindowInsets.Type.systemGestures()
-                    | WindowInsets.Type.displayCutout() | WindowInsets.Type.systemBars());
-            if (Build.VERSION.SDK_INT >= 31) {
-                // A quarter circle meets its diagonal about 0.293 radii
-                // from either edge. Keep the whole button inside it.
-                for (int i = 0; i < 4; i++) {
-                    RoundedCorner c = insets.getRoundedCorner(i);
-                    if (c != null)
-                        corner = Math.max(corner, .3f * c.getRadius());
-                }
-            }
-        }
-        float left = Math.max(edges.left, corner);
-        float top = Math.max(edges.top, corner);
-        float right = getWidth() - Math.max(edges.right, corner);
-        float bottom = getHeight() - Math.max(edges.bottom, corner);
-        unit = left < right && top < bottom ? touch.layout(left, top, right, bottom, pixelsPerMm) : 0;
+        area = TouchPicture.area(this, insets);
+        if (area != null)
+            touch.layOut(area);
     }
 
     public boolean onTouchEvent(MotionEvent event) {
-        if (getVisibility() != VISIBLE || !hasWindowFocus() || unit == 0)
+        if (getVisibility() != VISIBLE || !hasWindowFocus() || area == null)
             return false;
         int action = event.getActionMasked();
         boolean canceled = false;
@@ -148,8 +152,12 @@ final class Overlay extends View implements DisplayManager.DisplayListener {
         long now = SystemClock.uptimeMillis();
         int index = event.getActionIndex();
         int id = event.getPointerId(index);
-        if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN)
-            touch.down(id, event.getX(index), event.getY(index), now);
+        if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
+            // A film can hide the controls mid-gesture. Keep taking releases, but no new fingers.
+            if (!skipFinger && getAlpha() != 0)
+                touch.down(id, event.getX(index), event.getY(index), now);
+            skipFinger = false;
+        }
         // The latest position includes the net travel of a batch.
         // An up event can carry the last part of a drag.
         for (int i = 0; i < event.getPointerCount(); i++)
@@ -157,8 +165,11 @@ final class Overlay extends View implements DisplayManager.DisplayListener {
                 touch.move(event.getPointerId(i), event.getX(i), event.getY(i));
         if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP)
             touch.up(id, canceled);
-        if (touch.places[MOVE].owner >= 0 || touch.places[LOOK].owner >= 0)
+        // A finger beside the buttons of a menu has not shown that the player knows where to drag.
+        if (hints && mayLook && (touch.places[MOVE].owner >= 0 || touch.places[LOOK].owner >= 0)) {
             hints = false;
+            invalidate();
+        }
         send(now);
         if (action != MotionEvent.ACTION_MOVE || touch.places[MOVE].owner >= 0)
             invalidate();
@@ -166,85 +177,41 @@ final class Overlay extends View implements DisplayManager.DisplayListener {
     }
 
     // Sends the current touch controls to the game and schedules the next sample if needed.
-    // Button presses go through immediately. Each drag sample lasts about one game frame.
-    // A nonzero previous marks the start of a pending sample.
+    // Button presses go through immediately. A drag is sampled every SAMPLE_MS.
     private void send(long now) {
         Bridge.pad(0, touch.snapshot(now));
-        if (previous == 0 && touch.needsSample(now)) {
-            previous = now;
-            postDelayed(read, 33);
+        if (sampleStart == 0 && touch.needsSample(now)) {
+            sampleStart = now;
+            postDelayed(read, SAMPLE_MS);
         }
     }
 
     private void sample() {
         long now = SystemClock.uptimeMillis();
-        touch.sample((now - previous) / 1000f);
-        previous = 0;
+        touch.sample((now - sampleStart) / 1000f);
+        sampleStart = 0;
         send(now);
     }
 
-    private static final int INK = 0xff142934, MINT = 0xff7de0ce, GOLD = 0xffffcd7a;
-
-    private void disc(Canvas canvas, float x, float y, float r, int color, boolean pressed) {
-        paint.setStyle(Paint.Style.FILL);
-        paint.setColor(pressed ? color : INK);
-        paint.setAlpha(pressed ? 213 : 140);
-        canvas.drawCircle(x, y, r, paint);
-        paint.setStyle(Paint.Style.STROKE);
-        paint.setStrokeWidth(.26f * unit);
-        paint.setColor(color);
-        paint.setAlpha(pressed ? 255 : 172);
-        canvas.drawCircle(x, y, r, paint);
-    }
-
-    private void text(Canvas canvas, String label, float x, float y, float size, float width, int color) {
-        paint.setStyle(Paint.Style.FILL);
-        paint.setColor(color);
-        paint.setTextSize(size * unit);
-        float measured = paint.measureText(label);
-        if (measured > width)
-            paint.setTextSize(paint.getTextSize() * width / measured);
-        canvas.drawText(label, x, y - (paint.ascent() + paint.descent()) / 2, paint);
-    }
-
-    private void hint(Canvas canvas, Place p, int message) {
-        float w = 10 * unit, h = 2.6f * unit;
-        paint.setStyle(Paint.Style.FILL);
-        paint.setColor(INK);
-        paint.setAlpha(170);
-        canvas.drawRoundRect(p.x - w, p.y - h, p.x + w, p.y + h, h, h, paint);
-        text(canvas, getResources().getString(message), p.x, p.y, 2.2f, 1.7f * w, MINT);
-    }
-
+    // Draw the labeled buttons and the stick while a thumb holds it.
+    // Show the hints only while the player can look around. Dismiss both when a touch event
+    // leaves a finger holding Move or Look while the player can look around.
     protected void onDraw(Canvas canvas) {
-        if (unit == 0)
+        if (area == null)
             return;
-        for (int i = 0; i < MOVE; i++) {
-            Place p = touch.places[i];
-            boolean pressed = p.owner >= 0;
-            int accent = i >= GRENADE ? GOLD : MINT;
-            disc(canvas, p.x, p.y, p.radius - .3f * unit, accent, pressed);
-            float width = 1.5f * p.radius;
-            int color = pressed ? INK : Color.WHITE;
-            String[] label = labels[i];
-            if (label.length == 1) {
-                text(canvas, label[0], p.x, p.y, i <= RIGHT ? 3.2f : 2.3f, width, color);
-            } else {
-                boolean face = i >= A && i <= Touch.Y;
-                text(canvas, label[0], p.x, p.y - 1.1f * unit, face ? 3.6f : 2, width, pressed ? INK : accent);
-                text(canvas, label[1], p.x, p.y + (face ? 1.7f : 1.2f) * unit, face ? 1.7f : 2.7f, width, color);
-            }
-        }
+        for (int i = 0; i < MOVE; i++)
+            picture.button(canvas, i, touch.places[i]);
         Place stick = touch.places[MOVE];
         if (stick.owner >= 0) {
             float dx = stick.lastX - stick.x, dy = stick.lastY - stick.y;
             float scale = (float)Math.max(1, Math.hypot(dx, dy) / stick.radius);
-            disc(canvas, stick.x, stick.y, stick.radius, MINT, false);
-            disc(canvas, stick.x + dx / scale, stick.y + dy / scale, 3.5f * unit, MINT, true);
+            picture.disc(canvas, touch.circleX, touch.circleY, stick.radius, stick.unit, TouchPicture.MINT, false);
+            picture.disc(canvas, touch.circleX + dx / scale, touch.circleY + dy / scale, 3.5f * stick.unit, stick.unit,
+                    TouchPicture.MINT, true);
         }
-        if (hints) {
-            hint(canvas, stick, R.string.move);
-            hint(canvas, touch.places[LOOK], R.string.look);
+        if (hints && mayLook) {
+            picture.hint(canvas, stick, R.string.move, area.unit);
+            picture.hint(canvas, touch.places[LOOK], R.string.look, area.unit);
         }
     }
 }

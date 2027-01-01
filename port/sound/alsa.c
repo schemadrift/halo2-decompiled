@@ -25,12 +25,15 @@ enum { alsa_latency_us = sound_host_reserve / (sound_output_rate / 1000) * 1000 
 static void *library;
 static struct alsa_stream *stream;
 /* The channels the device was opened with: the output's, or two when it
-   refused six (sound_fold_down). The library's usual device takes any
-   number and turns them into its own; one named without that does not. */
+   has no six (sound_fold_down). The library's usual device takes any
+   number, but of six on a device of two it plays the front pair alone. So
+   the device itself is asked first (try_six_channels). */
 static unsigned device_channels;
 
 /* The speaker question loaded the library and left it to the open (output_linux.h). */
 static int kept;
+/* The last answer of sound_alsa_speakers: 6 or 2, or 0 when the device gave none or was not asked yet. */
+static unsigned told_speakers;
 
 static int (*open_stream)(struct alsa_stream **, const char *, int, int);
 static int (*set_nonblocking)(struct alsa_stream *, int);
@@ -56,17 +59,17 @@ static void quiet(const char *file, int line, const char *function, int error, c
 /* Six channels go to the library in the order its device gives for them
    (its channel map), or in the library's usual order for six speakers
    when the device does not say, as its channel maps document it: front
-   left, front right, rear left, rear right, centre, low frequency. */
+   left, front right, rear left, rear right, center, low frequency. */
 static const unsigned char usual_order[6] = {speaker_front_left, speaker_front_right, speaker_rear_left,
-                                             speaker_rear_right, speaker_centre, speaker_low};
+                                             speaker_rear_right, speaker_center, speaker_low};
 static unsigned char alsa_order[6];
 
 /* A channel map as the library gives it: how many channels, then each
    one's position (front left 3, front right 4, rear left 5, rear right 6,
-   centre 7, low frequency 8, side left 9, side right 10; the bits above
+   center 7, low frequency 8, side left 9, side right 10; the bits above
    the low 16 are flags). The list of maps a device offers gives each with
    a word for its kind before it. */
-enum { alsa_front_left = 3, alsa_front_right, alsa_rear_left, alsa_rear_right, alsa_centre, alsa_low,
+enum { alsa_front_left = 3, alsa_front_right, alsa_rear_left, alsa_rear_right, alsa_center, alsa_low,
        alsa_side_left, alsa_side_right, alsa_position_bits = 0xffff };
 struct alsa_map { unsigned channels; unsigned position[]; };
 struct alsa_offered { int kind; struct alsa_map map; };
@@ -84,7 +87,7 @@ static int six_places(const struct alsa_map *map, unsigned char order[6])
         switch (map->position[place] & alsa_position_bits) {
         case alsa_front_left: speaker = speaker_front_left; break;
         case alsa_front_right: speaker = speaker_front_right; break;
-        case alsa_centre: speaker = speaker_centre; break;
+        case alsa_center: speaker = speaker_center; break;
         case alsa_low: speaker = speaker_low; break;
         case alsa_rear_left: case alsa_side_left: speaker = speaker_rear_left; break;
         case alsa_rear_right: case alsa_side_right: speaker = speaker_rear_right; break;
@@ -180,19 +183,12 @@ static void device_order(void)
     free(map);
 }
 
-/* ---- Ask the playback device which speaker layout to use. Return 6
-   for surround, 2 for stereo or 0 if the query fails.
-   Open the device without waiting and disable ALSA's channel conversion
-   (flag 0x20000) to find out which channels the device itself accepts.
-   Close it again without writing anything.
-   Choose surround if the minimum is six channels. Otherwise require a
-   minimum above one, a maximum of at least six and a map of the six
-   speakers. Choose stereo in all other cases where the query succeeds.
-   The minimum excludes devices that also accept mono. A connection to
-   PipeWire can accept any channel count and offer a map for each without
-   telling us how many speakers there are. */
+/* ---- What the playback device itself takes. ---- */
 enum { alsa_own_channels = 0x20000 };
 struct alsa_shape;
+/* The fewest and the most channels of the device, and whether it offers a map of the six speakers. The map is looked for
+   only where the two numbers leave the speakers open, and six_map is 0 otherwise (ask_device). */
+struct alsa_own { unsigned fewest, most; int six_map; };
 
 static int offers_six(void *lib, struct alsa_stream *device)
 {
@@ -222,35 +218,63 @@ static const char *load_alsa(void)
     return name ? name : "default";
 }
 
-unsigned sound_alsa_speakers(void)
+/* Asks the device NAME for its own channels. Returns 1 with the answer in OWN, or 0 if the query fails.
+   Opens the device without waiting and with ALSA's channel conversion off (flag 0x20000), and closes it
+   again without writing anything. Looks for a map only where the numbers leave the speakers open. */
+static int ask_device(const char *name, struct alsa_own *own)
 {
-    const char *name = load_alsa();
-    kept = 1; /* Playback reuses even a failed load. */
-    if (!name)
-        return 0;
     int (*shape_new)(struct alsa_shape **) = dlsym(library, "snd_pcm_hw_params_malloc");
     void (*shape_free)(struct alsa_shape *) = dlsym(library, "snd_pcm_hw_params_free");
     int (*shape_all)(struct alsa_stream *, struct alsa_shape *) = dlsym(library, "snd_pcm_hw_params_any");
     int (*least)(const struct alsa_shape *, unsigned *) = dlsym(library, "snd_pcm_hw_params_get_channels_min");
     int (*most)(const struct alsa_shape *, unsigned *) = dlsym(library, "snd_pcm_hw_params_get_channels_max");
     struct alsa_stream *device = NULL;
-    unsigned answer = 0;
+    int answered = 0;
     if (set_messages)
         set_messages(quiet);
     if (open_stream && close_stream && shape_new && shape_free && shape_all && least && most &&
         open_stream(&device, name, alsa_playback, alsa_no_wait | alsa_own_channels) >= 0 && device) {
         struct alsa_shape *shape = NULL;
-        unsigned fewest = 0, largest = 0;
+        *own = (struct alsa_own){0, 0, 0};
         if (shape_new(&shape) >= 0 && shape) {
-            if (shape_all(device, shape) >= 0 && least(shape, &fewest) >= 0 && most(shape, &largest) >= 0)
-                answer = fewest == 6 || (fewest > 1 && largest >= 6 && offers_six(library, device)) ? 6 : 2;
+            answered = shape_all(device, shape) >= 0 && least(shape, &own->fewest) >= 0 && most(shape, &own->most) >= 0;
+            if (answered && own->fewest > 1 && own->fewest != 6 && own->most >= 6)
+                own->six_map = offers_six(library, device);
             shape_free(shape);
         }
         close_stream(device);
     }
     if (set_messages)
         set_messages(NULL);
-    return answer;
+    return answered;
+}
+
+/* Asks the playback device which speaker layout to use. Returns 6
+   for surround, 2 for stereo or 0 if the query fails.
+   Choose surround if the minimum is six channels. Otherwise require a
+   minimum above one, a maximum of at least six and a map of the six
+   speakers. Choose stereo in all other cases where the query succeeds.
+   The minimum excludes devices that also accept mono. A connection to
+   PipeWire can accept any channel count and offer a map for each without
+   telling us how many speakers there are. */
+unsigned sound_alsa_speakers(void)
+{
+    struct alsa_own own;
+    const char *name = load_alsa();
+    kept = 1; /* Playback reuses even a failed load. */
+    told_speakers = 0;
+    if (name && ask_device(name, &own))
+        told_speakers = own.fewest == 6 || own.six_map ? 6 : 2;
+    return told_speakers;
+}
+
+/* Returns 1 if playback should try six channels on the named device.
+   Try six if the speaker query chose six, if the device gives no answer,
+   or if its maximum is at least six. */
+static int try_six_channels(const char *name)
+{
+    struct alsa_own own;
+    return told_speakers == 6 || !ask_device(name, &own) || own.most >= 6;
 }
 
 static int take_shape(unsigned channels)
@@ -264,7 +288,7 @@ const struct sound_host sound_alsa_host = {"alsa", alsa_play, alsa_finish, 0, so
 /* Opens the playback device. Returns 1 on success, 0 if a later attempt
    may succeed, or -1 if the library or a required part is missing.
    HALO2_PORT_SOUND_ALSA_DEVICE selects a device in place of the default.
-   If the device refuses six channels, the output tries stereo. */
+   If the device has no six channels or refuses them, the output tries stereo. */
 int sound_alsa_open(void)
 {
     const char *device = load_alsa();
@@ -276,6 +300,8 @@ int sound_alsa_open(void)
     recover = dlsym(library, "snd_pcm_recover");
     drain = dlsym(library, "snd_pcm_drain");
     delay = dlsym(library, "snd_pcm_delay");
+    int six = sound_output_channels() == 6 && try_six_channels(device);
+    told_speakers = 0; /* A retry can find a different card. */
     if (set_messages)
         set_messages(quiet);
     stream = NULL;
@@ -285,16 +311,17 @@ int sound_alsa_open(void)
     int error = usable ? open_stream(&stream, device, alsa_playback, alsa_no_wait) : 0;
     if (error >= 0 && stream) {
         int opened = set_nonblocking(stream, 0) >= 0;
-        device_channels = sound_output_channels();
+        /* The count is read again: during an open that takes long, sound_output_channels() can go from six to two. */
+        device_channels = six ? sound_output_channels() : 2;
         if (opened && !take_shape(device_channels)) {
             opened = device_channels == 6 && take_shape(2);
             device_channels = 2;
-            if (opened)
-                sound_tell_folded("alsa");
         }
         if (opened) {
             if (device_channels == 6)
                 device_order();
+            else if (sound_output_channels() == 6)
+                sound_tell_folded("alsa");
             return 1;
         }
         close_stream(stream);

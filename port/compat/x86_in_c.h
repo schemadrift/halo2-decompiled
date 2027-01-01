@@ -22,9 +22,10 @@
 X86_BODY unsigned long x86_bits(float value) { return port_reciprocal_bits(value); }
 X86_BODY float x86_float(unsigned int bits) { return port_reciprocal_real(bits); }
 
-/* A block reads a variable from its place in memory, where the console's compiler
-   has stored it, rounded. Naming the place keeps the variable there, so that it
-   does not come from the float unit as what it was before (not_x86/console_floats.py). */
+/* Returns a float variable as it stands in memory, rounded. An assembly block reads its
+   variables there, where the console's compiler has stored them. The empty __asm__ names
+   the variable's place in memory, so the compiler reads it from there and does not use the
+   unrounded value that the float unit had before the store (not_x86/console_floats.py). */
 X86_BODY float x86_read(float const &variable)
 {
 	__asm__("" : : "m"(variable));
@@ -70,8 +71,8 @@ X86_BODY long x86_floor(float value, float zero)
 
 /* ---- bits ---- */
 
-/* bsf and bsr: the lowest and the highest set bit. Of no bits at all they
-   leave the register as it was, which is the second argument */
+/* bsf and bsr: the lowest and the highest set bit. For a zero mask,
+   these functions return the second argument. */
 X86_BODY long x86_bsf(unsigned long mask, long before)
 {
 	return mask ? (long)__builtin_ctz((unsigned int)mask) : before;
@@ -83,7 +84,7 @@ X86_BODY long x86_bsr(unsigned long mask, long before)
 
 /* ---- the time stamp counter ---- */
 
-/* rdtsc, at the console's rate, as behind the instruction itself (msvc.h) */
+/* Read the clock at the console's rate, as the call after rdtsc does in msvc.h. */
 #ifndef PORT_C_LABEL /* msvc.h's; a test has this header alone */
 #define PORT_C_LABEL(name) __asm__(name)
 #endif
@@ -112,10 +113,13 @@ X86_BODY float x86_sqrtss(float value)
 X86_BODY void x86_rcpss(float *result, float value) { *result = port_reciprocal(value); }
 X86_BODY void x86_rsqrtss(float *result, float value) { *result = port_reciprocal_root(value); }
 
-/* ---- colours: floats from 0 to 1 packed in four bytes ---- */
+/* ---- colors: floats from 0 to 1 packed in four bytes ---- */
 
-/* four rounded numbers, blue lowest, each shifted to its place: the first form
-   keeps what a number above 255 has in the next one's bits, as its block does */
+/* Pack alpha, red, green and blue from color in that order, with blue in the low byte.
+   Multiply each component by scale and round it. Like the assembly block, x86_pack_color4f
+   lets excess bits spill into higher bytes. Bits above the alpha byte fall outside the result.
+   x86_pack_color3f keeps only the low 8 bits of each red, green and blue component.
+   x86_pack_alpha returns the alpha byte in the high byte position. */
 X86_BODY unsigned long x86_pack_color4f(float const *color, float scale)
 {
 	const unsigned long alpha = (unsigned long)x87_rounded((double)color[0] * scale);
@@ -136,8 +140,10 @@ X86_BODY unsigned long x86_pack_alpha(float alpha, float scale)
 	return (unsigned long)x87_rounded((double)alpha * scale) << 24;
 }
 
-/* pmulhw and its neighbors: from the first color toward the second by the
-   fraction t, scaled by 16384, with 16-bit steps for each of the four bytes */
+/* Blends two packed colors, byte by byte, from first toward second by the fraction t.
+   whole is 1.0 as the block counts it, 16384. Each byte is worked out in 16 bits. Like pmulhw,
+   the multiplication keeps the high 16 bits of the product. They still hold one bit of
+   fraction, which adding one and shifting right rounds away. */
 X86_BODY unsigned long x86_pixel32_interpolate(float t, unsigned long second, unsigned long first, float whole)
 {
 	const short part = (short)x87_rounded((double)(t * whole));
@@ -253,7 +259,8 @@ X86_BODY void x86_normalize4(float const *q, float *result)
 		result[i] = q[i] * scale;
 }
 
-/* four 16-bit numbers as a rotation of approximately unit length */
+/* Converts four 16-bit numbers to a rotation of approximately unit length.
+   Four zeros give four NaNs. */
 X86_BODY void x86_rotation_load(void const *quantized, float *result)
 {
 	short part[4];
@@ -264,7 +271,8 @@ X86_BODY void x86_rotation_load(void const *quantized, float *result)
 	x86_normalize4(q, result);
 }
 
-/* t0 of the one and t1 of the other, as a rotation of approximately unit length */
+/* Adds t0 times the rotation a and t1 times the rotation b, each packed as four 16-bit numbers.
+   The result is a rotation of approximately unit length. A zero sum gives four NaNs. */
 X86_BODY void x86_rotation_blend(void const *a, void const *b, float t0, float t1, float *result)
 {
 	short part_a[4], part_b[4];
@@ -276,7 +284,8 @@ X86_BODY void x86_rotation_blend(void const *a, void const *b, float t0, float t
 	x86_normalize4(q, result);
 }
 
-/* from a toward b by t, as a rotation of approximately unit length */
+/* Blends from a toward b by t and normalizes the rotation to approximately unit length.
+   A zero blend gives four NaNs. */
 X86_BODY void x86_rotation_between(float const *a, float const *b, float t, float *result)
 {
 	float q[4];
@@ -285,8 +294,9 @@ X86_BODY void x86_rotation_between(float const *a, float const *b, float t, floa
 	x86_normalize4(q, result);
 }
 
-/* the same with the shorter way round chosen: the source's signs are turned
-   where the two point away from each other */
+/* Blends destination toward source by fraction and writes the result back to destination, as a
+   rotation of approximately unit length. It takes the shorter way round: the source's signs are
+   turned where the two point away from each other. */
 X86_BODY void x86_rotation_blend_shorter(float *destination, float const *source, float fraction)
 {
 	const float dot = (destination[0] * source[0] + destination[2] * source[2]) +
@@ -310,7 +320,7 @@ X86_BODY void x86_rotation_product(float const *a, float const *b, float *result
 	result[3] = ((aw * bw + -(bi * ai)) + -(bj * aj)) - ak * bk;
 }
 
-/* a rotation, a place and a scale, eight numbers, as a matrix (matrix4x3_from_orientation). A
+/* a rotation, a place and a scale, eight numbers, as a matrix (matrix4x3_from_rigid_transform). A
    rotation of almost no length gives the unit rows */
 X86_BODY void x86_orientation_to_matrix(float const *orientation, float epsilon, float one, float *matrix)
 {

@@ -5,28 +5,28 @@
    default output's speakers or handles playback requests. As in the real
    library, a request gets no answer until the main loop runs. */
 #include "outputs_test_host.h"
+#ifdef SOUND_SEARCH
+extern int reject_write, stop_playing;
+void heard(const int16_t *, unsigned, unsigned, int);
+#endif
 #include "pulse_server.h"
 
-struct stand_in_spec { int format; uint32_t rate; uint8_t channels; };
-struct stand_in_buffer { uint32_t largest, target, start, request, fragment; };
-/* The server's public channel map: a count, then each channel's position. */
-struct stand_in_map { uint8_t channels; int map[32]; };
-/* What a sink's public description begins with. */
+/* A sink is a playback device. The server describes it with these fields first. */
 struct stand_in_sink {
     const char *name;
     uint32_t index;
     const char *description;
-    struct stand_in_spec spec;
-    struct stand_in_map map;
+    struct pulse_spec spec;
+    struct pa_channel_map map;
 };
 typedef void (*stand_in_described)(void *context, const struct stand_in_sink *sink, int last, void *data);
 typedef void (*stand_in_told)(void *stream, int good, void *data);
 
-enum { context_connecting = 1, context_ready = 4, context_failed = 5 };
-enum { stream_creating = 1, stream_ready = 2, stream_failed = 3 };
+enum { context_connecting = 1, context_failed = 5 };
+enum { stream_none = 0, stream_creating = 1, stream_failed = 3 };
 enum { no_autospawn = 1 }; /* the connection's flag that the question for the speakers gives, and the output does not */
-/* The server asks for more in pieces of so many frames. */
-enum { asked_frames = rate / 100 };
+/* The server requests multiples of 10 ms and defaults to a two-second buffer. */
+enum { asked_frames = rate / 100, default_buffer_frames = 2 * rate };
 
 static int loop_token, calls_token, operation_token;
 static struct {
@@ -39,19 +39,23 @@ static struct {
     int state;
     char line[256]; /* what the stream was made with, for the list of calls */
     unsigned long buffer_frames;
+#ifdef SOUND_SEARCH
+    unsigned turns_without_room;
+#endif
     stand_in_told timing, drain; /* the questions that are out */
     void *timing_data, *drain_data;
 } stream;
 
-/* ---- The connection: it is ready after a turn of the loop. The question's
-   fails for a refused server and for the speakers' setting "fail", and never
-   comes for "never"; the output's always comes, and its stream says whether
-   there is a device. */
+/* ---- The connection. A successful connection is ready after one turn of the main loop. There are
+   two kinds. The speaker query's connection (context.asks) gets no answer
+   when SOUND_STAND_IN_SPEAKERS is "never". Otherwise it fails when the
+   server is refused or SOUND_STAND_IN_SPEAKERS is "fail". The output's
+   connection always succeeds, and its stream says whether there is a device. */
 
-static void log_speaker_query_step(const char *text)
+static void log_if_query(const char *text)
 {
     if (context.asks)
-        asked(text);
+        log_speaker_step(text);
 }
 
 void *pa_mainloop_new(void)
@@ -81,7 +85,7 @@ int pa_context_connect(void *c, const char *server, int flags, const void *spawn
         stall("ask");
         snprintf(line, sizeof(line), "connect %s|%s %d %s", server ? server : "-", context.name, flags,
                  spawn ? "spawn" : "-");
-        asked(line);
+        log_speaker_step(line);
     } else {
         setup();
     }
@@ -95,37 +99,38 @@ int pa_context_get_state(void *c)
     return context.state;
 }
 
-/* 1 when the connection moved on. */
+/* Answers a connection that is waiting. Returns 1 when it became ready or
+   failed, or 0 when the server gives no answer. */
 static int connect_step(void)
 {
     const char *setting = context.asks ? speakers_setting() : NULL;
     if (setting && !strcmp(setting, "never"))
         return 0;
     int fails = context.asks && (refused("pulse") || (setting && !strcmp(setting, "fail")));
-    context.state = fails ? context_failed : context_ready;
+    context.state = fails ? context_failed : pulse_connected;
     return 1;
 }
 
 void pa_context_disconnect(void *c)
 {
     (void)c;
-    log_speaker_query_step("disconnect");
+    log_if_query("disconnect");
 }
 
 void pa_context_unref(void *c)
 {
     (void)c;
-    log_speaker_query_step("context unref");
+    log_if_query("context unref");
 }
 
 void pa_mainloop_free(void *loop)
 {
-    log_speaker_query_step(loop == &loop_token ? "loop free" : "loop free (not ours)");
+    log_if_query(loop == &loop_token ? "loop free" : "loop free (not ours)");
 }
 
 void pa_operation_unref(void *operation)
 {
-    log_speaker_query_step(operation == &operation_token ? "operation unref" : "operation unref (not ours)");
+    log_if_query(operation == &operation_token ? "operation unref" : "operation unref (not ours)");
 }
 
 /* ---- The question for the speakers: the default sink is described on the
@@ -136,7 +141,7 @@ void *pa_context_get_sink_info_by_name(void *c, const char *name, stand_in_descr
     char line[96];
     (void)c;
     snprintf(line, sizeof(line), "sink %s", name);
-    log_speaker_query_step(line);
+    log_if_query(line);
     context.answer = answer;
     context.data = data;
     return &operation_token;
@@ -147,7 +152,7 @@ static void describe_sink(void)
     const char *setting = speakers_setting();
     struct stand_in_sink sink;
     static const char front_left_and_right[] = "1,2";
-    unsigned positions[8];
+    unsigned positions[max_speaker_positions];
     memset(&sink, 0, sizeof(sink));
     sink.name = "stand-in";
     sink.description = "stand-in sink";
@@ -165,13 +170,13 @@ static void describe_sink(void)
 
 /* ---- The stream. */
 
-void *pa_stream_new(void *c, const char *name, const struct stand_in_spec *spec, const struct stand_in_map *map)
+void *pa_stream_new(void *c, const char *name, const struct pulse_spec *spec, const struct pa_channel_map *map)
 {
     char positions[96] = "-";
     (void)c;
     if (map) {
         int at = snprintf(positions, sizeof(positions), "map%u", (unsigned)map->channels);
-        for (unsigned i = 0; i < map->channels && i < 8 && at > 0 && at < (int)sizeof(positions); ++i)
+        for (unsigned i = 0; i < map->channels && i < max_speaker_positions && at > 0 && at < (int)sizeof(positions); ++i)
             at += snprintf(positions + at, sizeof(positions) - (size_t)at, "%c%d", i ? ',' : ':', map->map[i]);
     }
     snprintf(stream.line, sizeof(stream.line), "%s %d %u %u %s", name, spec->format, spec->rate, spec->channels,
@@ -180,7 +185,7 @@ void *pa_stream_new(void *c, const char *name, const struct stand_in_spec *spec,
     return &stream;
 }
 
-int pa_stream_connect_playback(void *s, const char *device, const struct stand_in_buffer *buffer, int flags,
+int pa_stream_connect_playback(void *s, const char *device, const struct pulse_buffer *buffer, int flags,
                                const void *volume, void *together)
 {
     char line[400];
@@ -188,7 +193,7 @@ int pa_stream_connect_playback(void *s, const char *device, const struct stand_i
     snprintf(line, sizeof(line), "play %s|%s|%s %ld %x%s", context.name, device ? device : "-", stream.line,
              buffer ? (long)buffer->target : -1L, (unsigned)flags, volume || together ? " more" : "");
     note(line);
-    stream.buffer_frames = buffer && buffer->target != ~0u ? buffer->target / frame_bytes : 2 * rate;
+    stream.buffer_frames = buffer && buffer->target != ~0u ? buffer->target / frame_bytes : default_buffer_frames;
     stream.state = stream_creating;
     return 0;
 }
@@ -205,6 +210,10 @@ size_t pa_stream_writable_size(void *s)
 {
     unsigned long unplayed = ahead(), room = unplayed < stream.buffer_frames ? stream.buffer_frames - unplayed : 0;
     (void)s;
+#ifdef SOUND_SEARCH
+    if (stop_playing)
+        return 0;
+#endif
     return room / asked_frames * asked_frames * frame_bytes;
 }
 
@@ -214,6 +223,11 @@ int pa_stream_write(void *s, const void *data, size_t bytes, void (*release)(voi
     if (s != &stream || release || offset || seek || bytes % frame_bytes || failing() || lost_now())
         return -1;
     ran_dry("dry");
+#ifdef SOUND_SEARCH
+    if (reject_write)
+        return -1;
+    heard(data, bytes / frame_bytes, frame_bytes / 2, 1);
+#endif
     take(data, (unsigned)(bytes / frame_bytes), 0);
     return 0;
 }
@@ -245,9 +259,9 @@ void *pa_stream_drain(void *s, stand_in_told told, void *data)
 
 void pa_stream_unref(void *s)
 {
-    if (s == &stream && stream.state == stream_ready)
+    if (s == &stream && stream.state == pulse_ready)
         finish("free");
-    stream.state = 0;
+    stream.state = stream_none;
 }
 
 /* Advances the stream and returns the number of events on this turn.
@@ -258,7 +272,7 @@ static int stream_step(void)
     stand_in_told timing = stream.timing, drain = stream.drain;
     if (stream.state == stream_creating) {
         stall("open");
-        stream.state = refused("pulse") || still_gone() ? stream_failed : stream_ready;
+        stream.state = refused("pulse") || still_gone() ? stream_failed : pulse_ready;
         if (stream.state == stream_failed)
             finish("refused");
         return 1;
@@ -292,12 +306,28 @@ int pa_mainloop_iterate(void *loop, int wait, int *result)
     else if (context.answer) {
         describe_sink();
         did = 2;
-    } else if (stream.state)
+    } else if (stream.state != stream_none)
         did = stream_step();
-    if (wait && !did && stream.state == stream_ready) {
+#ifdef SOUND_SEARCH
+    if (stop_playing) {
+        /* A live server can still send events without making room.
+           End even an unbounded wait so the search can report it. */
+        if (wait || ++stream.turns_without_room > 200) {
+            sleep_ms(2100);
+            return -1;
+        }
+        sleep_ms(20);
+        return 1;
+    }
+#endif
+    if (wait && !did && stream.state == pulse_ready) {
         while (!pa_stream_writable_size(&stream))
             sleep_frames(ahead() + asked_frames - stream.buffer_frames);
         did = 1;
     }
     return did;
 }
+
+#ifdef SOUND_SEARCH
+int pulse_running(void) { return stream.state != stream_none; }
+#endif

@@ -2,7 +2,9 @@
    game starts, and the window that shows how far a copy is.
 
    first_start.c asks for the player's copy of the game through it, and
-   whether an image's files are to be copied.
+   whether an image's files are to be copied. Start at port_ask_for_copy and
+   port_ask_to_copy. Each is there twice: first for Windows, then for the
+   other systems.
 
    How it asks: on Windows with the system's own windows. On Linux with the
    desktop's program for it, zenity or kdialog, which works where the system
@@ -44,27 +46,26 @@ enum
 	TEXT = 3 * NAME
 };
 
+#ifdef _WIN32
+#include "ask_name_windows.h"
+#else
+#include "ask_name_posix.h"
+#endif
+
 void port_bare_name(char *name)
 {
+	char quote = 0;
 	size_t length = strlen(name), first = 0;
 	while (length && strchr(" \t\r\n", name[length - 1]))
 		length--;
 	while (first < length && strchr(" \t", name[first]))
 		first++;
 	if (length - first >= 2 && (name[first] == '"' || name[first] == '\'') && name[length - 1] == name[first])
-		first++, length--;
-#ifndef _WIN32
-	else
 	{
-		size_t from, to = first;
-		for (from = first; from < length; from++)
-			if (name[from] != '\\' || ++from < length)
-				name[to++] = name[from];
-		length = to;
+		quote = name[first++];
+		length--;
 	}
-	if (length - first > 7 && strncmp(name + first, "file://", 7) == 0)
-		first += 7;
-#endif
+	unquote_name(name, &first, &length, quote);
 	memmove(name, name + first, length - first);
 	name[length - first] = 0;
 }
@@ -100,8 +101,8 @@ enum
 	OFN_DONTADDTORECENT = 0x2000000
 };
 
-/* what the system's window for choosing a file is given (a 32-bit
-   program's layout, 88 bytes) */
+/* What GetOpenFileNameA takes, the system's window for choosing a file (a
+   32-bit program's layout, 88 bytes) */
 struct file_window
 {
 	unsigned long size;
@@ -183,6 +184,7 @@ void port_progress_end(void) {}
 
 static pid_t progress_program;
 static int progress_pipe = -1;
+static int progress_percent;
 
 static int is_there(const char *program)
 {
@@ -266,13 +268,13 @@ static int answer_of(const char *const *words, char *output, size_t size)
 }
 
 /* the question whether to copy, in a window of one of the desktop's programs: PORT_ANSWER_NAME for yes */
-static enum port_answer ask_to_copy_window(int kde, const char *text, char *unused, size_t size)
+static enum port_answer ask_to_copy_window(int kde, const char *text, char *output, size_t size)
 {
 	const char *const zenity[] = {"zenity", "--question", "--no-markup", "--default-cancel", "--width=560", "--title=" TITLE,
 		"--ok-label=Copy the files", "--cancel-label=Play from the image", "--text", text, NULL};
 	const char *const kdialog[] = {"kdialog", "--title", TITLE, "--yes-label", "Copy the files", "--no-label",
 		"Play from the image", "--yesno", text, NULL};
-	const int status = answer_of(kde ? kdialog : zenity, unused, size);
+	const int status = answer_of(kde ? kdialog : zenity, output, size);
 	return status == 0 ? PORT_ANSWER_NAME : status == 1 ? PORT_ANSWER_END : PORT_ANSWER_NO_WAY;
 }
 
@@ -322,7 +324,7 @@ static int has_display(void)
 	return (display && *display) || (wayland && *wayland);
 }
 
-/* Asks in a window of the desktop's own program, or of the other one where that is not there. */
+/* Asks in a window of the desktop's own program. Tries the other program if the first is absent or fails. */
 static enum port_answer ask_desktop(enum port_answer (*question)(int kde, const char *text, char *name, size_t size),
 	const char *text, char *name, size_t size)
 {
@@ -370,13 +372,15 @@ int port_ask_to_copy(const char *text)
 	return answer == PORT_ANSWER_NO_WAY ? -1 : answer == PORT_ANSWER_NAME && strcasecmp(given, "copy") == 0;
 }
 
-/* Opens a progress window if zenity and a display are available.
-   port_progress_say ignores SIGPIPE while writing to the window so closing
-   it cannot end the game. If the write fails and zenity exits with
-   status 1, port_progress_say tells the copy to stop. */
+#define MARKED_AMPERSAND "&amp;"
+
+/* Opens a progress window if zenity and a display are available. Without a
+   window port_progress_say and port_progress_end do nothing. */
 void port_progress_begin(const char *text)
 {
-	static char marked[5 * TEXT];
+	/* The longest replacement is &amp; (five bytes). Keep a margin that also covers the final zero. */
+	enum { MARKUP_RESERVE = 8 };
+	static char marked[(sizeof(MARKED_AMPERSAND) - 1) * TEXT];
 	const char *const words[] = {"zenity", "--progress", "--auto-close", "--width=520", "--title=" TITLE,
 		"--percentage=0", "--text", marked, NULL};
 	const char *part;
@@ -384,23 +388,39 @@ void port_progress_begin(const char *text)
 	size_t used = 0;
 	/* This window of zenity's takes its text as markup, whatever --no-markup says, and a backslash as the start of a
 	   sign: with a name such as "A & B.iso" it would show "Running..." and none of the text. */
-	for (; *text && used < sizeof(marked) - 8; text++, used += strlen(part))
+	for (; *text && used < sizeof(marked) - MARKUP_RESERVE; text++, used += strlen(part))
 	{
 		one[0] = *text;
-		part = *text == '&' ? "&amp;" : *text == '<' ? "&lt;" : *text == '\\' ? "\\\\" : one;
+		part = *text == '&' ? MARKED_AMPERSAND : *text == '<' ? "&lt;" : *text == '\\' ? "\\\\" : one;
 		strcpy(marked + used, part);
 	}
+	progress_percent = 0;
 	if (has_display() && is_there("zenity"))
 		progress_pipe = start(words, 1, &progress_program);
 }
 
+/* Show each percentage once. Check for cancellation even while a rename waits
+   after the last byte. Return 1 to stop the copy if zenity exits with status 1.
+   Otherwise return 0.
+   Sending 100 would close the window before the rename succeeds.
+   Ignore SIGPIPE during the write so closing the window cannot end the game. */
 int port_progress_say(int hundredths)
 {
 	struct sigaction ignored, before;
 	char line[16];
 	int length, failed;
-	if (progress_pipe < 0 || hundredths > 99) /* 100 closes the window: that is for the end */
+	if (progress_pipe < 0)
 		return 0;
+	if (hundredths == progress_percent || hundredths >= 100)
+	{
+		int status;
+		if (waitpid(progress_program, &status, WNOHANG) != progress_program)
+			return 0;
+		close(progress_pipe);
+		progress_pipe = -1;
+		return WIFEXITED(status) && WEXITSTATUS(status) == 1;
+	}
+	progress_percent = hundredths;
 	memset(&ignored, 0, sizeof(ignored));
 	ignored.sa_handler = SIG_IGN;
 	sigaction(SIGPIPE, &ignored, &before);

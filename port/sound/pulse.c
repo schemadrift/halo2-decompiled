@@ -10,8 +10,8 @@
 #include <stdio.h>
 
 /* The positions the six speakers take in a channel map: the front pair, the
-   centre, the low frequency, and the rear pair or the side pair. */
-enum { pulse_front_left = 1, pulse_front_right = 2, pulse_centre = 3, pulse_rear_left = 5, pulse_rear_right = 6,
+   center, the low frequency, and the rear pair or the side pair. */
+enum { pulse_front_left = 1, pulse_front_right = 2, pulse_center = 3, pulse_rear_left = 5, pulse_rear_right = 6,
        pulse_low = 7, pulse_side_left = 10, pulse_side_right = 11 };
 /* What a device's public description begins with. */
 struct pulse_sink {
@@ -36,7 +36,7 @@ static struct {
     void (*operation_unref)(struct pa_operation *);
 } pulse_output;
 
-static const struct pulse_call calls[] = {
+static const struct sound_library_call calls[] = {
     {&pulse_output.describe_sink, "pa_context_get_sink_info_by_name"},
     {&pulse_output.ask_timing, "pa_stream_update_timing_info"},
     {&pulse_output.latency, "pa_stream_get_latency"},
@@ -45,8 +45,11 @@ static const struct pulse_call calls[] = {
 };
 
 static void *library;
-static int kept; /* the question loaded the library, or could not: the open takes that (output_linux.h) */
-static struct pulse_server server;
+static int kept; /* 1 after sound_pulse_speakers has tried to load the library. The next load
+                    then takes that result, even a failed one (output_linux.h). */
+/* A silent server can keep its connection after the device stops.
+   Give it as long to make progress as a stalled wave device. */
+static struct pulse_server server = {.patience_ms = 2000};
 /* When the last frame written will have been played, on the steady clock in
    microseconds; 0 until the server has told it. */
 static uint64_t played_at;
@@ -57,7 +60,7 @@ static uint64_t asked_at;
 static int load(void)
 {
     library = sound_load_library("HALO2_PORT_SOUND_PULSE_LIBRARY", PULSE_LIBRARY, library, &kept);
-    return library && pulse_look_up_common(library) && pulse_look_up(library, calls, sizeof(calls) / sizeof(calls[0]));
+    return library && pulse_look_up_common(library) && sound_load_calls(library, calls, sizeof(calls) / sizeof(calls[0]));
 }
 
 static void unload(void)
@@ -82,7 +85,8 @@ static int turn_until(uint64_t end_ms)
 
 /* ---- The question to the server: which speakers has its default device, its
    "sink"? The question starts no server, and gives up after a second:
-   sound_host_silent, where the server said nothing in that time. */
+   sound_host_silent if the connection or the speaker query is still
+   incomplete when the time runs out. */
 enum { pulse_patience_ms = 1000 };
 struct sink_answer { int done; unsigned speakers; };
 
@@ -105,7 +109,7 @@ static void sink_described(struct pa_context *context, const struct pulse_sink *
         const struct pa_channel_map *map = &sink->map;
         int rear = (has(map, pulse_rear_left) && has(map, pulse_rear_right)) ||
                    (has(map, pulse_side_left) && has(map, pulse_side_right));
-        answer->speakers = has(map, pulse_front_left) && has(map, pulse_front_right) && has(map, pulse_centre) &&
+        answer->speakers = has(map, pulse_front_left) && has(map, pulse_front_right) && has(map, pulse_center) &&
                            has(map, pulse_low) && rear ? 6 : 2;
     }
     if (last)
@@ -137,20 +141,22 @@ unsigned sound_pulse_speakers(void)
    (sound_host_reserve), so the queue's own idle time tells when the
    server ran dry. */
 
-/* Updates the estimated time when the last frame plays if the timing
-   query succeeds. Clears the outstanding request even if the query fails.
-   Add the reported delay to the time of the request. The delay applies
-   then or shortly afterward, but the answer may wait until a write or
-   the final drain runs the loop. The library's estimate between answers
+/* Takes the server's answer to ask_timing. If the query succeeded, sets
+   PLAYED_AT, the time at which the last frame will have been played.
+   Clears ASKED_AT either way, so the next query can go out.
+   PLAYED_AT is the time of the request plus the reported delay.
+   A negative delay counts as zero. The delay
+   applies then or shortly afterward, but the answer may wait until a write
+   or the final drain runs the loop. The library's estimate between answers
    can drift by tens of milliseconds when the server takes large groups
    of frames, as PipeWire does. */
 static void timing_told(struct pa_stream *playing, int good, void *unused)
 {
     uint64_t us;
-    int early;
+    int negative_latency;
     (void)unused;
-    if (good && pulse_output.latency(playing, &us, &early) >= 0)
-        played_at = asked_at + (early ? 0 : us);
+    if (good && pulse_output.latency(playing, &us, &negative_latency) >= 0)
+        played_at = asked_at + (negative_latency ? 0 : us);
     asked_at = 0;
 }
 
@@ -175,8 +181,9 @@ static int pulse_play(const int16_t *samples, unsigned frames)
     return pulse_send(&server);
 }
 
-/* The frames written and not played yet (the queue follows the device's
-   clock with it). */
+/* Returns the estimated playback delay in frames (the queue follows
+   the device's clock with it). Until the first usable timing
+   answer it returns sound_host_unknown. */
 static unsigned pulse_holding(void)
 {
     uint64_t now = port_monotonic_us();
@@ -193,10 +200,13 @@ static void all_played(struct pa_stream *playing, int good, void *done)
 
 static void pulse_finish(int played)
 {
-    if (server.stream && played) {
+    if (!server.stream)
+        return; /* A waiting queue still needs the library saved by the speaker query. */
+    if (played) {
         int done = 0;
         struct pa_operation *waiting = pulse_output.drain(server.stream, all_played, &done);
-        while (waiting && !done && pulse_turn(&server, 1) >= 0)
+        struct pulse_patience patience = pulse_patience_begins();
+        while (waiting && !done && pulse_look(&server, &patience) >= 0)
             ;
         if (waiting)
             pulse_output.operation_unref(waiting);
@@ -207,8 +217,7 @@ static void pulse_finish(int played)
     unload();
 }
 
-const struct sound_host sound_pulse_host = {"pulse", pulse_play, pulse_finish, sound_host_reserve, sound_host_reserve,
-                                            pulse_holding};
+const struct sound_host sound_pulse_host = {"pulse", pulse_play, pulse_finish, 1, sound_host_reserve, pulse_holding};
 
 /* Makes the stream on a server that has answered, and waits until it can
    play. Six speakers name their positions in output.h's order; the pair
@@ -218,7 +227,7 @@ static int start_stream(void)
     unsigned channels = sound_output_channels();
     const struct pulse_spec format = {pulse_s16le, sound_output_rate, (uint8_t)channels};
     const struct pulse_buffer buffer = {~0u, sound_host_reserve * channels * sizeof(int16_t), ~0u, ~0u, ~0u};
-    const struct pa_channel_map speakers = {6, {pulse_front_left, pulse_front_right, pulse_centre, pulse_low,
+    const struct pa_channel_map speakers = {6, {pulse_front_left, pulse_front_right, pulse_center, pulse_low,
                                                 pulse_rear_left, pulse_rear_right}};
     played_at = asked_at = 0;
     server.stream = pulse.stream_new(server.connection, "Game sound", &format, channels == 6 ? &speakers : NULL);

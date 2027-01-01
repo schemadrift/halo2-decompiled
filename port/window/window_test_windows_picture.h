@@ -12,7 +12,7 @@
 #define FRAME_PITCH_MAX (640 * 4 + 64)
 static unsigned char test_frame[FRAME_PITCH_MAX * 480];
 
-/* Fill test_frame with a colour pattern that depends on position and seed.
+/* Fill test_frame with a color pattern that depends on position and seed.
    Rows start pitch bytes apart. The window must ignore the fourth byte
    of each pixel and any padding between rows. */
 static void make_frame(unsigned width, unsigned height, unsigned pitch, unsigned seed)
@@ -51,12 +51,13 @@ static inline __attribute__((always_inline)) int read_window_pixel(void *dc, uns
 	return *pixel != 0xffffffffu;
 }
 
-/* GetPixel puts red in the low byte. Unpack the channels in frame order. */
-static inline __attribute__((always_inline)) void unpack_pixel(uint32_t pixel, unsigned char colour[3])
+/* Unpack the pixel into blue, green and red bytes in frame order.
+   GetPixel puts red in the low byte. */
+static inline __attribute__((always_inline)) void unpack_pixel(uint32_t pixel, unsigned char color[3])
 {
-	colour[0] = (unsigned char)(pixel >> 16);
-	colour[1] = (unsigned char)(pixel >> 8);
-	colour[2] = (unsigned char)pixel;
+	color[0] = (unsigned char)(pixel >> 16);
+	color[1] = (unsigned char)(pixel >> 8);
+	color[2] = (unsigned char)pixel;
 }
 
 /* Compare the three visible bytes, ignoring the frame's fourth byte. */
@@ -72,34 +73,6 @@ static inline __attribute__((always_inline)) int in_black_bar(const struct port_
 	unsigned x, unsigned y)
 {
 	return x < fit->x || x >= fit->x + fit->width || y < fit->y || y >= fit->y + fit->height;
-}
-
-/* Count pixels that differ from the frame scaled equally in both directions.
-   Return -1 when the window cannot be read. */
-static long compare_window(unsigned width, unsigned height, unsigned pitch, unsigned scale)
-{
-	void *dc = system_get_dc(test_window);
-	long wrong = 0;
-	unsigned x, y;
-	if (!dc)
-		return -1;
-	for (y = 0; y < height * scale && wrong >= 0; y++)
-	{
-		const unsigned row = (y / scale) * pitch;
-		for (x = 0; x < width * scale; x++)
-		{
-			const unsigned char *f = test_frame + row + (x / scale) * 4;
-			uint32_t pixel;
-			if (!read_window_pixel(dc, x, y, &pixel))
-			{
-				wrong = -1;
-				break;
-			}
-			wrong += pixel_differs(pixel, f);
-		}
-	}
-	system_release_dc(test_window, dc);
-	return wrong;
 }
 
 static int client_is(int width, int height)
@@ -153,7 +126,7 @@ static enum fit_result check_fit(unsigned width, unsigned height, struct port_wi
 
 #include "window_test_filter.h"
 
-/* Count a mismatch against the source pixel at this position in the fitted picture. */
+/* Return 1 if the pixel at this position in the fitted picture is not the frame's nearest one there, else 0. */
 static inline __attribute__((always_inline)) int fitted_pixel_differs(const struct filter_frame *frame,
 	unsigned x, unsigned y, uint32_t pixel, double *unused)
 {
@@ -162,7 +135,8 @@ static inline __attribute__((always_inline)) int fitted_pixel_differs(const stru
 	return pixel_differs(pixel, source);
 }
 
-/* Count a pixel once if any channel misses the blend by more than half a rounding step. */
+/* Return 1 if any channel of the pixel at this position misses the blend by more than half a rounding step, else 0. *MOST is
+   the largest miss of all pixels so far, which this one may raise. */
 static inline __attribute__((always_inline)) int filtered_pixel_differs(const struct filter_frame *frame,
 	unsigned x, unsigned y, uint32_t pixel, double *most)
 {
@@ -207,8 +181,27 @@ static inline __attribute__((always_inline)) long scan_picture(void *dc, const s
 	return wrong;
 }
 
+/* Count the window's pixels that differ from the test frame drawn at the place FIT, or from the black bars around it.
+   Return -1 when the window cannot be read. */
+static long scan_fitted_frame(unsigned width, unsigned height, unsigned pitch, const struct port_window_picture *fit)
+{
+	const struct filter_frame frame = {.pixels = test_frame, .width = width, .height = height, .pitch = pitch,
+		.across = fit->width, .down = fit->height};
+	void *dc = system_get_dc(test_window);
+	return dc ? scan_picture(dc, fit, &frame, fitted_pixel_differs, NULL) : -1;
+}
+
+/* Count pixels that differ from the frame scaled equally in both directions.
+   Return -1 when the window cannot be read. */
+static long compare_window(unsigned width, unsigned height, unsigned pitch, unsigned scale)
+{
+	const unsigned across = width * scale, down = height * scale;
+	const struct port_window_picture whole = {.area_width = across, .area_height = down, .width = across, .height = down};
+	return scan_fitted_frame(width, height, pitch, &whole);
+}
+
 /* Count pixels that differ from the fitted frame or its black bars.
-   The tests use whole scale factors so the expected colours are exact.
+   The tests use whole scale factors so the expected colors are exact.
    A mismatch in the reported window size or picture rectangle counts
    as every pixel wrong. Return -1 if the window cannot be read. */
 static long compare_fitted(unsigned width, unsigned height, unsigned pitch)
@@ -216,7 +209,6 @@ static long compare_fitted(unsigned width, unsigned height, unsigned pitch)
 	struct port_window_status status;
 	struct port_window_picture fit;
 	enum fit_result result;
-	void *dc;
 	long wrong;
 	result = check_fit(width, height, &fit, &status);
 	if (result == FIT_UNREADABLE)
@@ -231,13 +223,8 @@ static long compare_fitted(unsigned width, unsigned height, unsigned pitch)
 		test_line("NOTE", "picture", text);
 		return (long)fit.area_width * fit.area_height;
 	}
-	struct filter_frame frame = {.pixels = test_frame, .width = width, .height = height, .pitch = pitch,
-		.across = fit.width, .down = fit.height};
-	dc = system_get_dc(test_window);
-	if (!dc)
-		return -1;
-	wrong = scan_picture(dc, &fit, &frame, fitted_pixel_differs, NULL);
-	if (wrong)
+	wrong = scan_fitted_frame(width, height, pitch, &fit);
+	if (wrong > 0)
 	{
 		char text[160];
 		snprintf(text, sizeof(text), "the picture: %ld of the %u x %u inside's pixels differ from the rule's", wrong,
@@ -248,7 +235,8 @@ static long compare_fitted(unsigned width, unsigned height, unsigned pitch)
 }
 
 /* Log the window's inside size, outer rectangle and minimized state
-   along with the desktop size. Write the note under the mode's area.
+   along with the desktop size. AREA is the part of the test that the
+   NOTE line names (test_line), WHEN the moment it describes.
    The frames and display-none modes call this after a failed window
    check so the log shows what size a busy Wine actually gave the window.
    See docs/desktops.md, "Full screen and the display's size". */
@@ -260,7 +248,7 @@ static void note_window_shape(const char *area, const char *when)
 	int got_outer = test_window && system_window_rect(test_window, &outer);
 	int got_desk = system_window_rect(system_desktop(), &desk);
 	snprintf(text, sizeof(text), "%s: the window's inside %s%ld x %ld, its outer rectangle %s(%ld, %ld) to "
-		"(%ld, %ld), minimised %s; the desktop %s%ld x %ld", when, got_inside ? "" : "(not read) ",
+		"(%ld, %ld), minimized %s; the desktop %s%ld x %ld", when, got_inside ? "" : "(not read) ",
 		(long)(inside.right - inside.left), (long)(inside.bottom - inside.top), got_outer ? "" : "(not read) ",
 		(long)outer.left, (long)outer.top, (long)outer.right, (long)outer.bottom,
 		test_window && system_iconic(test_window) ? "yes" : "no", got_desk ? "" : "(not read) ",
@@ -272,7 +260,7 @@ static void note_window_shape(const char *area, const char *when)
 static int present_sized(unsigned width, unsigned height, unsigned seed)
 {
 	make_frame(width, height, width * 4, seed);
-	return show_frame(width, height, width * 4, PORT_WINDOW_FORMAT_LINEAR_A);
+	return show_frame(width, height, width * 4, PORT_WINDOW_FORMAT_LINEAR_ARGB8888);
 }
 
 static int present_test_frame(void)
@@ -281,6 +269,18 @@ static int present_test_frame(void)
 }
 
 #define TEST_KEEP_DISPLAY_ON 0x80000002u /* continuous, display required */
+#define MESSAGE_EXECUTION_STATE 0x7ffc
+
+/* Asking again returns the calling thread's previous execution state.
+   Send the question to the window so the thread that opened it answers,
+   including in the +own modes. */
+static intptr_t (TEST_SYSTEM_CALL *frames_default)(void *window, uint32_t message, uintptr_t wparam, intptr_t lparam);
+static intptr_t TEST_SYSTEM_CALL frames_answer(void *window, uint32_t message, uintptr_t wparam, intptr_t lparam)
+{
+	if (message == MESSAGE_EXECUTION_STATE)
+		return system_execution_state(TEST_KEEP_DISPLAY_ON);
+	return frames_default(window, message, wparam, lparam);
+}
 
 static void mode_frames(void)
 {
@@ -288,10 +288,16 @@ static void mode_frames(void)
 	unsigned pitch = 320 * 4 + 64;
 	char text[300];
 	int shown, i, opened, fits, resized, aware_before = system_density_aware();
-	uint32_t kept_state;
+	uintptr_t kept_state;
+	*(void **)&frames_default = dlsym(dlopen("user32.dll", RTLD_NOW), "DefWindowProcA");
+	if (!frames_default || !port_window_system_stand_in("DefWindowProcA", (void *)frames_answer))
+	{
+		test_check("frames", "the test can ask the window for its execution state", 0);
+		return;
+	}
 	test_check("port_window_wanted", "HALO2_PORT_WINDOW=1 asks for a window", port_window_wanted() == 1);
 	make_frame(320, 240, pitch, 0);
-	shown = show_frame(320, 240, pitch, PORT_WINDOW_FORMAT_LINEAR_A);
+	shown = show_frame(320, 240, pitch, PORT_WINDOW_FORMAT_LINEAR_ARGB8888);
 	port_window_read_status(&status);
 	opened = shown == 1 && status.state == PORT_WINDOW_OPEN && status.frames == 1 &&
 		strstr(status.backend, "system's own window calls") != NULL;
@@ -309,20 +315,21 @@ static void mode_frames(void)
 	if (!opened || !fits)
 		note_window_shape("frames", "after the first frame");
 
-	/* Opening the window should make the process DPI-aware.
-	   Asking again to keep the display on returns the presenting thread's
-	   previous execution state. */
 	test_check("port_window_present", "the process is marked aware of the display's density when the window opens "
 		"(not before)", aware_before == 0 && system_density_aware() != 0);
-	kept_state = system_execution_state(TEST_KEEP_DISPLAY_ON);
-	snprintf(text, sizeof(text), "the execution state the window left: 0x%08x", (unsigned)kept_state);
-	test_line("NOTE", "frames", text);
-	test_check("port_window_present", "the display is kept on while the window is open (the execution state: "
-		"continuous, display required)", kept_state == TEST_KEEP_DISPLAY_ON);
+	if (!port_system.send(test_window, MESSAGE_EXECUTION_STATE, 0, 0, 0, 60000, &kept_state))
+		test_check("frames", "the window's thread answered the request for its execution state", 0);
+	else
+	{
+		snprintf(text, sizeof(text), "the execution state the window left: 0x%08x", (unsigned)kept_state);
+		test_line("NOTE", "frames", text);
+		test_check("port_window_present", "the display is kept on while the window is open (the execution state: "
+			"continuous, display required)", kept_state == TEST_KEEP_DISPLAY_ON);
+	}
 	test_check("port_window_present", "the window holds the frame, each pixel 2 x 2 (the rows' room and the fourth "
 		"byte left out)", compare_window(320, 240, pitch, 2) == 0);
 	make_frame(320, 240, 320 * 4, 77);
-	shown = show_frame(320, 240, 320 * 4, PORT_WINDOW_FORMAT_LINEAR_B);
+	shown = show_frame(320, 240, 320 * 4, PORT_WINDOW_FORMAT_LINEAR_XRGB8888);
 	test_check("port_window_present", "a frame of the other linear format (0x1e), rows end to end, replaces it",
 		shown == 1 && compare_window(320, 240, 320 * 4, 2) == 0);
 	shown = present_sized(160, 120, 31);
@@ -335,11 +342,11 @@ static void mode_frames(void)
 	test_check("port_window_present", "a format the window does not show is left out (0)",
 		show_frame(160, 120, 160 * 4, 0x05) == 0);
 	test_check("port_window_present", "a pitch shorter than the row is refused (0)",
-		show_frame(160, 120, 100, PORT_WINDOW_FORMAT_LINEAR_A) == 0);
+		show_frame(160, 120, 100, PORT_WINDOW_FORMAT_LINEAR_ARGB8888) == 0);
 	port_window_read_status(&status);
 	test_check("port_window_read_status", "three frames shown", status.frames == 3);
 	for (i = 0; i < 100; i++)
-		show_frame(160, 120, 160 * 4, PORT_WINDOW_FORMAT_LINEAR_A);
+		show_frame(160, 120, 160 * 4, PORT_WINDOW_FORMAT_LINEAR_ARGB8888);
 	port_window_read_status(&status);
 	test_check("port_window_present", "100 more frames shown", status.frames == 103);
 	snprintf(text, sizeof(text), "the window's own account: opening %lu us, showing %lu us and events %lu us over %lu "
@@ -347,15 +354,19 @@ static void mode_frames(void)
 	test_line("NOTE", "frames", text);
 }
 
+/* Flags for SetWindowPos (system_place), then the style index for
+   GetWindowLongA (system_get_long) and the style flags for the title bar,
+   resizing and minimizing. The size, pc and held tests use them too. */
 #define TEST_KEEP_POSITION 0x0002u
 #define TEST_KEEP_ORDER 0x0004u
 #define TEST_NO_ACTIVATE 0x0010u
 #define TEST_STYLE_INDEX (-16)
 #define TEST_STYLE_CAPTION 0x00c00000u
 #define TEST_STYLE_SIZING 0x00040000u
+#define TEST_STYLE_MINIMIZES 0x00020000u
 
-/* ---- the picture's filter (docs/picture.md, "Sharp or smooth pixels"), worked
-   out here again from its rule ---- */
+/* ---- the picture's filter (docs/picture.md, "Sharp or smooth pixels"),
+   compared with the rule in window_test_filter.h ---- */
 
 /* Read the filter setting, defaulting to nearest for any other word. */
 static int filter_asked(void)
@@ -432,7 +443,7 @@ static void mode_filter(void)
 	char text[200];
 	unsigned k;
 	make_noise_frame(test_frame, 160, 120, 160 * 4, 1);
-	show_frame(160, 120, 160 * 4, PORT_WINDOW_FORMAT_LINEAR_A);
+	show_frame(160, 120, 160 * 4, PORT_WINDOW_FORMAT_LINEAR_ARGB8888);
 	port_window_read_status(&status);
 	test_window = find_test_window();
 	test_check("filter", "the first frame opens the window on the system's own calls", status.state == PORT_WINDOW_OPEN &&
@@ -446,7 +457,7 @@ static void mode_filter(void)
 	{
 		drag_inside(sizes[k].width, sizes[k].height);
 		make_noise_frame(test_frame, 160, 120, 160 * 4, 2 + k);
-		show_frame(160, 120, 160 * 4, PORT_WINDOW_FORMAT_LINEAR_A);
+		show_frame(160, 120, 160 * 4, PORT_WINDOW_FORMAT_LINEAR_ARGB8888);
 		test_check("filter", sizes[k].what, client_is(sizes[k].width, sizes[k].height) &&
 			compare_filtered(160, 120, 160 * 4, &most) == 0);
 		if (most > largest)

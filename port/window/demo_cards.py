@@ -1,8 +1,8 @@
-"""Find which graphics device draws the game and explain which drivers the player may need.
+"""Find which graphics device the game tries first and explain which drivers the player may need.
 Start with print_cards for --cards or graphics_said for the message before a run.
 
 The game needs a 32-bit Vulkan driver to use a graphics card. A 32-bit program
-(host/vulkan_devices.c) lists the devices the game can use. The installation
+(host/vulkan_devices.c) lists the devices the Vulkan loader reports. The installation
 advice also checks the host's cards and looks for drivers with only a 64-bit library.
 See docs/demo.md, "Which graphics card draws"."""
 
@@ -30,7 +30,8 @@ CARD_KINDS = {CARD_PACKAGE: "a graphics card in the processor's package", CARD_D
 # and the place of every kind not named here
 CARD_RANKS = {CARD_DISCRETE: 3, CARD_PACKAGE: 2, CARD_SOFTWARE: 0}
 CARD_OTHER_RANK = 1
-# PCI vendor IDs used for installation advice. NVIDIA cards using nouveau get the Mesa advice too.
+# For the installation advice: the kernel's list of PCI devices, the card makers by their PCI vendor IDs, and the version
+# file and the Vulkan library of NVIDIA's own driver. NVIDIA cards using nouveau get the Mesa advice, as AMD's and Intel's do.
 PCI_DEVICES = "/sys/bus/pci/devices"
 CARD_MAKERS = {"0x10de": "NVIDIA", "0x1002": "AMD", "0x8086": "Intel"}
 NVIDIA_VERSION = "/sys/module/nvidia/version"
@@ -115,7 +116,7 @@ def graphics_devices(environment, seconds=CARD_SECONDS, loader=None):
 
 
 def device_taken(devices, wanted):
-    """Return the index of the device the game draws on, or None if there is none.
+    """Return the index of the first device the game tries, or None if there is none.
     With a name wanted that is the first device whose name contains it. Otherwise it is
     the kind highest in CARD_RANKS, and of two alike the first."""
     if wanted:
@@ -131,7 +132,7 @@ def device_words(device):
 
 def host_cards(folder=PCI_DEVICES):
     """Return (maker, kernel driver) pairs for PCI display controllers.
-    An unrecognised vendor ID gives None. A missing driver link gives ""."""
+    An unrecognized vendor ID gives None. A missing driver link gives ""."""
     cards = []
     try:
         entries = sorted(pathlib.Path(folder).iterdir())

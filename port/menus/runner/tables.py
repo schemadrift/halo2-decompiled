@@ -8,7 +8,7 @@ from measures.probe import probe_name
 from runner.commands import FRAMES_KEPT, PARTS_KEPT
 from runner.gamepads import DPAD
 from runner.path_faults import path_faults
-from runner.pictures_drawn import frame_rate, frames_presented
+from runner.pictures_drawn import FRAME_RATE_START, frame_rate, frames_presented
 from runner.press_times import read_parts, read_samples, timed_presses, write_samples
 from runner.presses import answers, own_times, press_rows
 from runner.run_report import (
@@ -75,7 +75,7 @@ def kept_table(path):
 
 # the runner's own readings in a table, which --table-only writes again
 READINGS = ("guard", "reads", "reads known", "saves", "sessions", "slots", "taps", "dashboard",
-            "runtime levels", "mark", "focus", "facts", "builtins", "ended", "ready", "pictures")
+            "runtime levels", "mark", "focus", "facts", "builtins", "fonts", "ended", "ready", "pictures")
 
 
 def kept_readings(table):
@@ -99,7 +99,8 @@ def run_report(run_dir, settings, since):
 
 
 def timed_rows(rows, name, out_dir, settings, watched):
-    """Adds to the presses how long each took to its picture and, with --times, to its finished screen."""
+    """Adds available timings for each press's picture and, with --times, its finished screen.
+    Picture timings require recorded pictures and no --draw-frames option."""
     changes = sorted([row[0] for row in watched.get("focus") or ()] + [row[0] for row in watched.get("seen") or ()])
     if watched.get("pictures") and not settings.get("draw frames"):
         answers(rows, changes, watched["pictures"])
@@ -145,7 +146,9 @@ def table_data(name, run_dir, out_dir, steps, settings, names, since, watched):
             "ended": watched.get("ended"), "saves": watched.get("saves") or [],
             "sessions": watched.get("sessions") or [], "slots": watched.get("slots") or [],
             "focus": watched.get("focus"), "facts": watched.get("facts"), "builtins": watched.get("builtins"),
-            "frame rate": frame_rate(progress, 100.0), "no films": None if guard else why_no_films(run_dir, since),
+            "fonts": watched.get("fonts"),
+            "frame rate": frame_rate(progress, FRAME_RATE_START),
+            "no films": None if guard else why_no_films(run_dir, since),
             # (what a press's time to its picture is counted by, which only a run that draws every frame has)
             "pictures": None if settings.get("draw frames") else watched.get("pictures"),
             "runtime levels": runtime_levels(report) or watched.get("runtime levels") or None,
@@ -169,9 +172,10 @@ def script_mark(report, taps):
 
 
 def write_table(name, run_dir, out_dir, steps, settings, names, since=None, watched=None):
-    """Writes the path's table from the harness's files in RUN_DIR, when written after SINCE, and from the runner's own
-    readings, WATCHED (Watch.readings); without the harness's report where the guard stopped the run. Returns (its data, its
-    text)."""
+    """Writes the path's three table files and returns (the table's data, its text).
+    It takes the harness's files in RUN_DIR that were written after SINCE, and the runner's own readings, WATCHED
+    (Watch.readings). SINCE is None for --table-only: then the files count however old they are. Where the guard
+    stopped the run, the table does without the harness's report."""
     os.makedirs(out_dir, exist_ok=True)
     data = table_data(name, run_dir, out_dir, steps, settings, names, since, watched or {})
     mark = next((s["line"] for s in steps if s["action"] == "mark"), None)
@@ -196,7 +200,7 @@ def table_tsv(rows):
                 ("top before", number(row["top before"], "0x%x")), ("as expected", row["as expected"]),
                 ("top after", number(row["top after"], "0x%x")), ("frame", frame.get("number", "")),
                 ("frame second", number(frame.get("second"), "%.1f")), ("lit", frame.get("lit", "")),
-                ("colours", frame.get("colours", "")), ("checksum", frame.get("crc", "")),
+                ("colors", frame.get("colors", "")), ("checksum", frame.get("crc", "")),
                 ("read second", number(read.get("second"), "%.1f")), ("read frame", number(read.get("frame"))),
                 ("read on", number(read.get("on"), "0x%x")), ("frames down", read.get("most", "")),
                 ("moves", read.get("moves", "")), ("saves after", number(row.get("saves after"))),

@@ -1,7 +1,7 @@
 # The first start: the player's copy of the game
 
 How the program finds the player's copy, and what it says of one that is not whole. For work on `first_start.c`,
-`ask_player.c`, `disc_copy.c`, `map_file.c` and `data_folder.c` in `port/link/`, and on `disc_image.c` in
+`ask_player.c`, `disc_copy.c`, `map_file.c` and the files `data_*.c` in `port/link/`, and on `disc_image.c` in
 `port/runtime/`; a player finds the steps in [Playing](../../docs/playing.md).
 
 The start files (`play.sh`, `play.cmd`, `halo2-port.exe`) set `HALO2_PORT_DRIVE_D` to a word in the place of a folder,
@@ -28,19 +28,23 @@ and `first_start.c` finds the copy, before anything else of the program wants it
   image in a window or the terminal is asked once which it shall be; Enter means playing from the image. The setting
   `HALO2_PORT_COPY_IMAGE` answers for good: 1 copies, 0 plays from the image. Copied are the `maps` folder,
   `default.xbe` and the films in `bink`, about 4.5 GB, to the folder `d` with the saves. Lines in the text window, or a
-  window on a Linux desktop, say how far it is. Then the image is not needed any more.
+  window on a Linux desktop, say how far it is. Then the image is not needed any more, also where the settings still
+  name it and ask for the copy: `copied-from.txt` beside the files says whose they are, and each later start plays from
+  them. A second start while the first one copies ends and says so.
 - **The image of last time** is known by its name, its length and a sum of its lists of files. When it is gone, on a
   drive that is not connected, or another one than before, the player is told so before the game starts, and asked for
   a new one.
+- **On another PC or a network disk** the image or the folder is taken as anywhere else, on Windows by a drive's letter or by
+  the share's own name (`\\server\share\...`).
 - **A folder** is used where it is and never written to. So is a copy that an earlier version made: nothing changes
   for a player who has one.
 - **A copy that was broken off** goes on when the same image is chosen again and copied: files that are there and whole
   are kept. So a copy that lacks its films gets them that way.
 - **A player who gives none** ends the program, with status 6.
 
-An image is one file with the disc's own list of files in it, of the game's An image is one file with the disc's own list of files in it, of the game's part alone or of the whole disc. The
+An image is one file with the disc's own list of files in it, of the game's part alone or of the whole disc. The
 program reads the list and looks at everything the game needs, and only then starts or copies. What is wrong is said
-with what to do: is said with what to do:
+with what to do:
 
 | The image | What the sentence says |
 | --- | --- |
@@ -50,7 +54,8 @@ with what to do: is said with what to do:
 | made smaller by a program (CSO, CCI, CHD) | to turn it back into a plain image |
 | the film part of a disc alone | that a PC's own drive reads only that part, and to make the image in a way that takes the whole disc |
 | a list of files that is damaged, or leads outside | that the image is damaged |
-| another game's disc, or another build's | which build it has, and that this program cannot load its maps |
+| another game's disc, or one that lacks files | what is missing, and to choose a complete Halo 2 Xbox disc image |
+| the disc of another build of the game | which build it has, and that this program cannot load its maps |
 | that can only be read from its beginning on (a pipe, a file that is still in a cloud) | to keep the file on the PC itself |
 | a map file that is not what it was when the disc was made | its name. Every map has a sum of its contents in its head, and each is worked out again as it is copied. Played from the image, the game looks at it itself (below, "A map that is damaged inside") |
 | too little room on the disk, for a copy | how much is free, how much is needed, and where |
@@ -98,17 +103,23 @@ whole folder gets no line, and neither do missing films.
 would be 4 GB, but the game does: it plays from a copy on its own drive and holds the copy to the checksum in the map's
 header. After three tries in vain it gives the map up, goes back to its menu and shows a box that speaks of a dirty or
 damaged disc. (Where it was the next level's map, the A button on that box ends the program. A system link lobby stays,
-and says that the map failed to load.) Which file it was it says nowhere. So the program looks at the game's table of
-failed copies once a second and once more at its end (`start.cpp`), finds out what is wrong with such a file, and says
-it, each file once: in the log and in a message window. The next level's map is copied during a level, so its line comes
-before the level ends.
+and says that the map failed to load.) Neither message names the file. Before each picture the game's thread lists the
+maps it gave up copying. The program checks this list once a second and again at shutdown (`start.cpp`). It reports
+each file's fault once in the log and in a message window. The game copies the next map during play, so its line
+comes before the level ends.
+
+**A drive that was away for a while** would cost the player the end of the level in the same way: the game's three tries
+at the next map are over in no time, and it never tries again. On the console that is right, since a disc that cannot be
+read stays so. When the check finds the drive available again, it asks for another try (`data_given_up.c`). Before the next
+picture the game's thread clears the failure count for that map so the game can copy it again.
 
 | The map the game gave up | What the line says |
 | --- | --- |
 | does not agree with its checksum | that it is damaged, and to copy it again, or to make the image again |
-| is not there, is cut short or cannot be read to its end | that, and to copy it |
+| is not there, is cut short or cannot be read to its end | that, and to copy it, or the image |
 | is of another build, or was made for other shared files than those beside it | which build; or which two files are of two discs, and to copy the whole folder from one |
-| is read too slowly to be looked at in 8 seconds | to copy it to a disk of this PC |
+| is read too slowly to be looked at in 8 seconds | to copy it, or the image, to a disk of this PC |
+| went with its drive, folder or image and all | nothing: the runtime has said that the drive is gone, and the game tries again once it is back |
 | has nothing wrong with it | nothing: its copy could not be written, and the runtime has said why ([When a drive fails](../../runtime/docs/files.md#when-a-drive-fails)) |
 
 ## Where a player reads the lines

@@ -1,7 +1,9 @@
-"""These checks cover the opening film, the film at an idle title and how the runner skips films.
+"""These checks cover the opening film, the film at an idle title, how the runner skips films and where it puts the
+Windows program's film decoder.
 Start at another_runner_can_leave_the_films_to_films_py for skipping and the_opening_film_has_nothing_under_it
 for startup timing. The restart checks begin at the_opening_follows_a_program_that_starts_itself_again.
-See a_film_comes_when_nobody_presses for idle playback."""
+See a_film_comes_when_nobody_presses for idle playback, and the_films_decoder_is_laid_beside_the_windows_program for
+the decoder's files and the option that names their folder."""
 import contextlib
 import io
 import os
@@ -11,23 +13,30 @@ import sys
 import tempfile
 
 import opening
-from films import AGAIN, ALLOW_DURING_MAP_COPY, FILM, FILM_FLAGS, FILM_PLAYS, SKIPPABLE, pass_films
-from measures.idle import IDLE_WAIT, LAST_FILM, LAST_PRESS, MENU_TIME, MUSIC
+import suite
+from films import AGAIN, ALLOW_DURING_MAP_COPY, FILM, SKIPPABLE, pass_films
+from measures.idle import CURRENT_PICTURE, IDLE_WAIT, LAST_FILM, LAST_PRESS, MENU_TIME, MUSIC, PICTURE_COUNT
 from measures.probe import Probe
 from runner import MENUS, ROOT
+from runner.arguments import parse, problem
 from runner.facts import GAME_OPTIONS
 from runner.ready import ReadyClock
-from runner.screens import MANAGER
+from runner.screens import MANAGER, TITLE_SCREEN
 from runner.source_numbers import source_in_numbers
 from runner.step_driver import StepDriver
-from tests.common import check, read_file, written
+from runner.windows_program import WINDOWS_TAG, lay_film_decoder
+from tests.common import check, read_file, read_source, scratch_root, written
 from tests.made_up import BASE_FILM_FLAGS, FakeMemory
+
+ATTRACT_FILM_FLAGS = 0x0e  # k_attract_movie_flags in movie_player.h, for the film after an idle menu.
+MENU_START_MS = 20000
 
 
 @check
 def another_runner_can_leave_the_films_to_films_py():
     """Check that pass_films retries ignored taps, waits through unskippable films and times out if the title
     never appears. Other runners can use films.py with just the memory reader from this folder."""
+    began = 100.0  # The clock starts here, and the film schedule counts seconds from here.
     base = 0x40
     unskippable = BASE_FILM_FLAGS | ALLOW_DURING_MAP_COPY
     skippable = unskippable | SKIPPABLE
@@ -38,28 +47,28 @@ def another_runner_can_leave_the_films_to_films_py():
             ([(1.0, 9.0, unskippable, 0)], 0, 10.0),
             ([(0.5, 60.0, skippable, 0), (3.0, 60.0, skippable, 0)], 2, 4.0), ([], 0, 0.0),
             ([(1.0, 999.0, unskippable, 0)], 0, None)):
-        mem, now, made, ended = FakeMemory(0x100), [100.0], [], {}
+        mem, now, made, ended = FakeMemory(0x100), [began], [], {}
 
         def film():
             for n, (start, end, flags, deaf) in enumerate(plan):
-                if start <= now[0] - 100.0 < ended.get(n, end):
+                if start <= now[0] - began < ended.get(n, end):
                     return n, flags, deaf
             return None
 
         def wait(seconds):
             now[0] += seconds
             playing = film()
-            mem.put_film(base, started=True, can_skip=True, flags=playing[1] if playing else 0,
+            mem.put_film(base, started=True, loader_allows_skip=True, flags=playing[1] if playing else 0,
                          movie=0x5000 if playing else 0)
 
         def tap():
             made.append(now[0])
             n, _, deaf = film()
-            if len([at for at in made if at - 100.0 >= plan[n][0]]) > deaf:
-                ended[n] = now[0] - 100.0 + 0.05
+            if sum(at - began >= plan[n][0] for at in made) > deaf:
+                ended[n] = now[0] - began + 0.05
 
         def there():
-            return film() is None and all(now[0] - 100.0 >= start for start, _, _, _ in plan)
+            return film() is None and all(now[0] - began >= start for start, _, _, _ in plan)
 
         found, films = pass_films(mem, base, tap, there, most=30.0, clock=lambda: now[0], sleep=wait)
         assert len(made) == taps, (plan, made)
@@ -90,9 +99,8 @@ def the_opening_film_has_nothing_under_it():
         faults = opening.judge(good)
         assert faults == [], faults
     later = opening.judge(a_start((0.1, 18.6), 0.0, title=0.1, music=0.1))
-    assert (len(later) == 4
-            and [w for w in ("map ran", "title's screen", "music", "not black") if w in "; ".join(later)] ==
-            ["map ran", "title's screen", "music", "not black"]), later
+    report = "; ".join(later)
+    assert len(later) == 4 and all(w in report for w in ("map ran", "title's screen", "music", "not black")), later
     for samples, words in (
             (a_start((0.1, 6.0), 6.2, music=3.0), "music had been asked for while the film was shown, from 3.00 s"),
             (a_start((0.1, 6.0), 6.2, title=5.0), "title's screen was open while"),
@@ -125,7 +133,8 @@ def a_start_that_cannot_be_judged_says_why():
         assert result == 2 and said.startswith("cannot be judged, no film was shown: ") and words in said, said
         assert opening.verdict(a_start((0.1, 6.0), 6.2, title=5.0), [line])[0] == 1, line
     assert opening.verdict([], [])[0] == 2 and "before the game read its gamepads" in opening.verdict([], [])[1]
-    for path, words in ((("port", "library", "movie.c"), ("the game's films are skipped", '"film: %s: %s\\n"')),
+    for path, words in ((("port", "library", "movie.c"), ("the game's films are skipped",)),
+                        (("port", "library", "film_report.h"), ('"film: %s: %s\\n"',)),
                         (("port", "library", "film_file.h"), ('"%s"' % opening.NO_FILE,)),
                         (("port", "runtime", "places_windows.c"), (opening.AGAIN,))):
         source = read_file(os.path.join(ROOT, *path))
@@ -164,6 +173,8 @@ def the_opening_follows_a_program_that_starts_itself_again():
             assert mem.read(4) == b"\\x7fELF"
         os.kill(orphan, 9), first.kill(), first.wait()
     """ % MENUS
+    # The program above has the pipe's writing end as file 3, where the shell writes the orphan's number, and its reading
+    # end as file 4.
     out, into = os.pipe()
     try:
         done = subprocess.run([sys.executable, "-c",
@@ -183,7 +194,7 @@ def the_opening_follows_a_program_that_starts_itself_again():
 
         def open(self, process):
             self.opened += 1
-            return process.pid, FakeMemory(4), {"gone": self.opened == 1}
+            return opening.Opened(process.pid, FakeMemory(4), {"gone": self.opened == 1})
     shown = a_start((0.1, 0.6), 0.7, end=6.0)
     program, script, before = Program(), iter(shown), (opening.look, opening.EVERY)
     opening.look, opening.EVERY = lambda mem, at: None if at["gone"] else next(script, shown[-1])[1], 0.001
@@ -203,66 +214,76 @@ def the_opening_is_read_from_the_games_memory():
     music, and the time since the map was opened, over the clock's end too."""
     mem, at = FakeMemory(0x3000), {FILM: 0x100, MANAGER: 0x200, GAME_OPTIONS: 0x140}
     assert opening.look(mem, at) == {"film": False, "menu": False, "title": False, "music": False, "since": 0}
-    mem.put(0x100, 1, 1)
-    mem.put(0x100 + FILM_PLAYS, 0x5000)
+    mem.put_film(at[FILM], started=True, loader_allows_skip=False, flags=0, movie=0x5000)
     assert opening.look(mem, at)["film"] is True
     options = 0x1600
-    mem.put(0x140, options)
+    mem.put(at[GAME_OPTIONS], options)
     mem.put(options + opening.STATE, opening.MENU)
     mem.put(options + opening.RUNNING, 1, 1)
-    mem.put(0x200 + opening.TITLE, 0x5000)
-    mem.put(0x200 + MUSIC, 1)
-    mem.put(0x200 + opening.OPENED, 0xfffffe0c)
-    mem.put(0x200 + opening.TIME, 1500)
+    mem.put(at[MANAGER] + opening.TITLE, 0x5000)
+    mem.put(at[MANAGER] + MUSIC, 1)
+    mem.put(at[MANAGER] + opening.OPENED, 0xfffffe0c)
+    mem.put(at[MANAGER] + opening.TIME, 1500)
     assert opening.look(mem, at) == {"film": True, "menu": True, "title": True, "music": True, "since": 2000}
     mem.put(options + opening.STATE, 1)         # a level
     assert opening.look(mem, at) == {"film": True, "menu": False, "title": False, "music": False, "since": 0}
-    source = source_in_numbers("src/window_manager.cpp")
+    source = source_in_numbers("window_manager.cpp")
     assert "elapsed <= %d)" % opening.BLACK in source and "elapsed <= %d)" % opening.FADED in source
 
 
 @check
 def a_film_comes_when_nobody_presses():
     """Check the three idle-film steps. {film comes} expects the idle delay, silence before playback,
-    the last picture and a return to the same screen with music. {film ends BUTTON} sends one press
-    and checks that the screen stays put. {film stays away} expects no film.
+    a film that ends on its own and a return to the same screen with music. The last reading can fall
+    up to five pictures short of the end. {film ends BUTTON} sends one press and checks that the screen
+    stays put. {film stays away} expects no film.
     The runner suppresses its usual skip tap during these measurements."""
-    assert "idle_time >= g_attract_mode_delay && idle_screen" in read_file(os.path.join(
-            ROOT, "src", "user_interface_attract_mode.cpp"))
+    assert "idle_time >= g_attract_mode_delay && idle_screen" in read_source("user_interface_attract_mode.cpp")
     at = {FILM: 0x100, MANAGER: 0x200, LAST_FILM: 0x140, IDLE_WAIT: 0x144}
-    good = {"opens": 75.1, "quiet": 70.0, "length": 40, "pictures": 40, "music": 6.0, "after": (0x9, [1, 1])}
+    movie = 0x2000
+    # What the simulated game does: "opens" is the second the film opens, "quiet" the second the music stops, "length" the
+    # film's seconds, "pictures" the last of its 40 pictures that it comes to, "music" the seconds after the film until
+    # the music is back, "after" the screen in front then and its row. "ends", true unless given: a tap ends the film.
+    good = {"opens": 75.1, "quiet": 70.0, "length": 40, "pictures": 40, "music": 6.0, "after": (TITLE_SCREEN, [1, 1])}
 
     def watch(name, **other):
+        """Play the step NAME in a game that does what GOOD says, but for OTHER.
+        Return (the names of what the step finds wrong, the lines it added to the gamepad's script)."""
         does, mem, lines = dict(good, **other), FakeMemory(0x3000), []
-        front = [(0x9, [1, 1])]
+        front = [(TITLE_SCREEN, [1, 1])]
         probe = Probe(lines.append, at.get, None, front=lambda: front[0])
+        # (milliseconds: the menus' clock shows 20000 at second 0, and the idle time counts from there)
         mem.put(at[IDLE_WAIT], 75000)
-        mem.put(at[LAST_FILM], 20000)
+        mem.put(at[LAST_FILM], MENU_START_MS)
         mem.put(at[MANAGER] + LAST_PRESS, 12000)
         closed, second = None, 0.0
         while not probe.done(name) and second < 400:
             second += 0.05
-            pressed = [line for line in lines if "tap" in line]
+            menu_time = MENU_START_MS + int(second * 1000)
+            pressed = any("tap" in line for line in lines)
             opened = does["opens"] is not None and second >= does["opens"]
             if (opened and closed is None
                     and (second >= does["opens"] + does["length"] or pressed and does.get("ends", True))):
                 closed = second
-                mem.put(at[LAST_FILM], 20000 + int(second * 1000))
+                mem.put(at[LAST_FILM], menu_time)
                 front[0] = does["after"]
             shown = opened and closed is None
-            mem.put(at[MANAGER] + MENU_TIME, 20000 + int(second * 1000))
+            mem.put(at[MANAGER] + MENU_TIME, menu_time)
             mem.put(at[MANAGER] + MUSIC,
                     int(second < does["quiet"] or closed is not None and second > closed + does["music"]))
-            mem.put(0x100, 1, 1)
-            mem.put(0x100 + FILM_PLAYS, 0x2000 if shown else 0)
-            mem.put(0x100 + FILM_FLAGS, 0xe)
-            mem.put(0x2008, 40)
-            mem.put(0x200c, min(int(second - (does["opens"] or 0)) + 1, does["pictures"]) if shown else 0)
+            mem.put_film(at[FILM], started=True, loader_allows_skip=False, flags=ATTRACT_FILM_FLAGS,
+                         movie=movie if shown else 0)
+            mem.put(movie + PICTURE_COUNT, 40)
+            picture = min(int(second - does["opens"]) + 1, does["pictures"]) if shown else 0
+            mem.put(movie + CURRENT_PICTURE, picture)
             probe.look(mem, None, second)
-        assert len([line for line in lines if "tap" in line]) <= 1
+        assert sum("tap" in line for line in lines) <= 1
+        # Require a final verdict even when no fault is expected. An unfinished step has no "said" entry.
         return [v[0] for v in probe.results[-1]["said"] if not v[3]], lines
     result = watch("film comes")
     assert result == ([], []), result
+    assert watch("film comes", pictures=35) == ([], [])
+    assert watch("film comes", pictures=34) == (["the film"], [])
     for wrong, named in (({"opens": 60.0, "quiet": 50.0}, "the film"), ({"opens": None}, "the film"),
                          ({"quiet": 999.0}, "the music"), ({"pictures": 20}, "the film"),
                          ({"music": 90.0}, "the music"), ({"after": (0xa, [1, 1])}, "the screen")):
@@ -282,3 +303,37 @@ def a_film_comes_when_nobody_presses():
     driver.prober.done("film comes")
     driver.end_film()
     assert len(lines) == 1
+
+
+@check
+def the_films_decoder_is_laid_beside_the_windows_program():
+    """--film-decoder puts the two libraries where the program looks for them, again after a link has emptied that
+    place, and leaves those that are there; a folder without them, or with two of one, is refused in words. The set
+    hands the option on to its Windows runs, and neither command takes it for the Linux program."""
+    libraries = ("avcodec-62.dll", "avutil-60.dll")
+    with tempfile.TemporaryDirectory(dir=scratch_root()) as d:
+        decoder, beside = os.path.join(d, "decoder"), os.path.join(d, WINDOWS_TAG, "windows")
+        os.makedirs(decoder), os.makedirs(beside)
+        assert lay_film_decoder(decoder, d) == "--film-decoder: no file named avcodec-*.dll in " + decoder
+        for name in libraries + ("film-decoder.txt",):
+            written(os.path.join(decoder, name), name)
+        for _ in range(2):
+            assert lay_film_decoder(decoder, d) is None and sorted(os.listdir(beside)) == sorted(libraries)
+            assert [read_file(os.path.join(beside, name)) for name in libraries] == list(libraries)
+            os.remove(os.path.join(beside, libraries[0]))
+        written(os.path.join(beside, libraries[0]), "there already")
+        assert lay_film_decoder(decoder, d) is None
+        assert read_file(os.path.join(beside, libraries[0])) == "there already"
+        written(os.path.join(decoder, "avutil-61.dll"), "")
+        assert "more than one file named avutil-*.dll" in lay_film_decoder(decoder, d)
+    asked = ["settings", "--ready", "90", "--film-decoder", "F"]
+    assert problem(parse("", asked + ["--windows"])) is None and "--windows" in problem(parse("", asked))
+    group = {"names": ["settings"], "game": False}
+    args = suite.arguments(["--film-decoder", "F", "--windows"])
+    assert "--windows --film-decoder F" in " ".join(suite.run_command(group, [0], args))
+    try:
+        suite.check_playable(suite.arguments(["--film-decoder", "F"]), [group])
+    except suite.Refused as why:
+        assert "--windows" in str(why), why
+    else:
+        raise AssertionError("the Linux set took a decoder")

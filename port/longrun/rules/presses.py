@@ -2,7 +2,9 @@
 or None to skip the check. BY_PAD uses gamepad lines. BOTH_HANDS gives keyboard and gamepad lines
 separately before the rule.
 For TAKES, Things.second_weapon sends the press and checks the left hand itself after each attempt.
-It does not call the rule in the entry."""
+It skips the rule stored in the entry.
+port/window/docs/scripts_and_counts.md describes the lines for the keyboard and the mouse.
+port/longrun/pads.py describes those for the gamepad."""
 
 from person import screens
 from person.body import CROUCH, STRIKE
@@ -86,7 +88,7 @@ LOBBY = (
     ("right", ["+0 tap right"], None), ("enter", ["+0 press enter 0.2"], opens(screens.SQUAD)),
     ("backspace", ["+0 press backspace 0.2"], opens(screens.LOBBY)), ("left", ["+0 tap left"], None))
 
-# The default map only. pressed() uses these sequences to check coverage.
+# The default map only. every_key() in tests/key_presses.py uses pressed() to check coverage.
 EVERY = (MOVES, ARMS, TWO_CARRIED, KINDS, LAMP, PAUSES, GOES_ON, LIST, TAKES, TWO_HANDS,
          SWAPS, DRIVES, SITS_BESIDE, AT_THE_GUN, UPRIGHT, TURNS, LOBBY)
 
@@ -102,7 +104,7 @@ OWN_SETTINGS = \
   b"HALO2_PORT_WINDOW_MAP_FILE = my keys.txt\r\nHALO2_PORT_WINDOW_PLAYER = first\r\nHALO2_PORT_WINDOW_MOUSE_AIM = 1\r\n"
 OWN_FILE = b"\xef\xbb\xbf# my keys\r\nlefttrigger:f, White : v, rightstick:mouseright\r\n\r\n" \
            b"a:k, a:enter\r\nleftstickup:up, lefttriger:g\r\n"
-AIM = 0.05                      # degrees a pixel of the mouse's motion, where it aims by itself
+AIM_DEGREES_PER_PIXEL = 0.05    # how far the view turns by the mouse's motion with HALO2_PORT_WINDOW_MOUSE_AIM = 1
 ZOOM_RIGHT = ("mouseright", ["+0 press mouseright 0.3"], zooms)
 OWN = (
     ("f", ["+0 press f 0.3"], throws),

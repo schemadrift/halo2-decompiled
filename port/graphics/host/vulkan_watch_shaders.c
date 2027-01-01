@@ -6,12 +6,14 @@
    cache and compilation time. */
 
 #include "vulkan_watch.h"
+#include "../vulkan/light_numbers.h"
 
 /* ---- a pipeline's finished code ---- */
 
 static uint64_t const HASH_INITIAL = 0xcbf29ce484222325ull;
 
-/* Extends a shader or pipeline hash with the next block of bytes. */
+/* Extends a shader or pipeline hash with the next block of bytes. The hash is 64-bit FNV-1a:
+   HASH_INITIAL is its start value and 0x100000001b3 its multiplier. */
 static uint64_t bytes_hash(uint64_t mark, void const *bytes, size_t count)
 {
 	unsigned char const *at = bytes;
@@ -20,8 +22,13 @@ static uint64_t bytes_hash(uint64_t mark, void const *bytes, size_t count)
 	return mark;
 }
 
-/* WATCH_CODE stores a 32-byte device header followed by a 256-byte record per cached graphics pipeline hash.
-   Each record contains the pipeline hash, its bitwise complement and padding derived from the hash. */
+/* The watch simulates a pipeline cache when WATCH_CODE is set. The VkPipelineCache handle then
+   points to a struct codes. vkGetPipelineCacheData returns the cache as bytes. vkCreatePipelineCache
+   checks those bytes when the caller supplies them again.
+   The 32-byte header starts with four 32-bit words. They give the header size, header version 1,
+   vendor ID and device ID. The 16-byte pipeline cache UUID follows.
+   Each cached graphics pipeline has a 256-byte record after the header. It contains the pipeline
+   hash, its bitwise complement and padding derived from the hash. */
 enum { CODE_HEAD = 32, CODE_BYTES = 256, CODES = 4096 };
 struct codes { int count; uint64_t marks[CODES]; };
 
@@ -207,7 +214,9 @@ enum
 	OP_MEMBER_DECORATE = 72, OP_ADD = 129, OP_SUBTRACT = 131, OP_MULTIPLY = 133, OP_DIVIDE = 136, OP_REMAINDER = 138,
 	OP_MODULO = 139, OP_VECTOR_SCALE = 142, OP_DOT = 148
 };
-/* SPIR-V decorations mark properties of a result or variable. */
+/* More of SPIR-V's own numbers. MARK_ names decorations, which mark properties of a result or variable.
+   STORAGE_ names storage classes and STAGE_ names shader stages. MODE_GROUP is the execution mode that
+   gives a compute group's size. STAGE_UNKNOWN is the watch's own value until the stage is read. */
 enum
 {
 	MARK_BUFFER_BLOCK = 3, MARK_READ_ONLY = 24, MARK_LOCATION = 30, MARK_BINDING = 33, MARK_NO_CONTRACTION = 42,
@@ -219,14 +228,17 @@ enum { SPIRV_VERSION_1_0 = 0x00010000 };
 struct shader_read
 {
 	uint32_t stage, bindings;
-	uint32_t parts;                       /* those it hands to or takes from the other stage */
+	uint32_t parts;                       /* components passed between the vertex and fragment stages, four per variable */
 	uint32_t blocks[8], block_count;      /* the blocks a buffer holds, */
 	uint32_t read_only[32][2], read_only_count;   /* and their members marked read-only (block, member) */
 	uint32_t id_bound;                    /* one past the highest result ID the watch can track in this module */
 	uint32_t *no_contraction_bits;        /* one bit per result the driver must keep separate */
 };
 
-/* Record a decoration before checking the instructions that use its result ID. */
+/* Record what one decoration says: a binding, a result the driver must keep separate or a buffer block.
+   With WATCH_LEAST, report a location of 16 or more.
+   Decorations come before the instructions that define the decorated IDs.
+   The entry point can name those IDs earlier. */
 static void shader_mark(struct shader_read *s, uint32_t const *word)
 {
 	uint32_t const name = word[1], mark = word[2];
@@ -241,7 +253,8 @@ static void shader_mark(struct shader_read *s, uint32_t const *word)
 }
 
 /* Report arithmetic whose result can vary from card to card.
-   Unless WATCH_JOINS is set, report operations that lack the NoContraction mark.
+   Unless WATCH_JOINS is set, check sums, differences, products, quotients, vector scaling and dot products.
+   Report a missing NoContraction mark only when the watch tracks the result ID.
    This mark keeps the driver from combining an operation with another one.
    Also report minimum, maximum and clamp operations that can give different results for NaN,
    and signed remainder operations that can give different results for negative operands. */
@@ -291,8 +304,9 @@ static void shader_capability(uint32_t capability)
 		report("a shader reads its subgroup on an instance of Vulkan 1.0");
 }
 
-/* A buffer block with any member lacking a read-only mark requires the
-   vertex or fragment stage's storage-write feature. */
+/* Report a buffer block that a vertex or fragment shader may write while the device was opened without
+   that stage's storage-write feature. A block may be written if any member lacks a read-only mark.
+   NAME is the structure's result ID and MEMBERS its number of members. */
 static void shader_block(struct shader_read const *s, uint32_t name, uint32_t members)
 {
 	uint32_t block, member, k;
@@ -356,7 +370,8 @@ static void shader_instruction(struct shader_read *s, uint32_t const *word, uint
 	}
 }
 
-/* WATCH_SHADERS: every shader as a file of its own in that folder */
+/* Save each original shader in a numbered .spv file in the folder named by WATCH_SHADERS.
+   This runs before half_shader can change the code sent to the driver. */
 static void shader_keep(const VkShaderModuleCreateInfo *i)
 {
 	static int number;
@@ -412,6 +427,8 @@ EXPORT VkResult vkCreateShaderModule(VkDevice d, const VkShaderModuleCreateInfo 
 	o = object_make(MODULE, *m);
 	o->shader_hash = bytes_hash(HASH_INITIAL, i->pCode, i->codeSize);
 	o->bindings = read.bindings;
+	if (read.stage == STAGE_VERTEX)
+		o->vertex_outputs = read.parts;
 	pthread_mutex_unlock(&watch_lock);
 	free(read.no_contraction_bits);
 	return r;
@@ -450,8 +467,9 @@ EXPORT void vkDestroyPipelineLayout(VkDevice d, VkPipelineLayout l, const void *
 EXPORT VkResult vkCreateDescriptorSetLayout(VkDevice d, const VkDescriptorSetLayoutCreateInfo *i, const void *a,
 	VkDescriptorSetLayout *l)
 {
-	/* what one stage reads of a set, by kind, against what the card allows a
-	   stage (the port's pipelines bind one set) */
+	/* Check the descriptors visible to each stage, by type, against what the card allows one stage.
+	   The port's pipelines use at most one set, so this counts all descriptors visible to the stage.
+	   Skip the check while the card's limits are unknown (own_limits is still zero). */
 	static VkFlags const stages[] = { VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT,
 		VK_SHADER_STAGE_COMPUTE_BIT };
 	uint32_t k, stage;
@@ -566,26 +584,25 @@ static void check_pipeline_raster(const VkPipelineRasterizationStateCreateInfo *
 static void check_pipeline_blend(const VkPipelineColorBlendStateCreateInfo *z, struct object const *pass)
 {
 	VkPipelineColorBlendAttachmentState const *b = z->pAttachments;
-	uint32_t const format = pass && pass->colour >= 0 ? pass->attachments[pass->colour].format : 0;
+	uint32_t const format = pass && pass->color_attachment >= 0 ? pass->attachments[pass->color_attachment].format : 0;
 	if (z->logicOpEnable)
 		check_feature(F_LOGIC, "a pipeline with a logic operation");
-	if ((z->flags & VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT) && !order_on)
-		report("a pipeline reads its target in the order drawn, an extension the device was not opened with");
 	if (z->attachmentCount && b->blendEnable)
 	{
 		if (b->srcColorBlendFactor >= FIRST_DUAL_SOURCE_BLEND_FACTOR ||
 			b->dstColorBlendFactor >= FIRST_DUAL_SOURCE_BLEND_FACTOR ||
 			b->srcAlphaBlendFactor >= FIRST_DUAL_SOURCE_BLEND_FACTOR ||
 			b->dstAlphaBlendFactor >= FIRST_DUAL_SOURCE_BLEND_FACTOR)
-			check_feature(F_DUAL_BLEND, "a pipeline that blends with a second colour");
+			check_feature(F_DUAL_BLEND, "a pipeline that blends with a second color");
 		if (format && !(format_uses(format, 0) & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT))
 			report("a pipeline blends into a format this card does not blend (%u)", format);
 	}
-	if (pass && (int)z->attachmentCount != (pass->colour >= 0))
-		report("a pipeline's blend states are not as many as its pass's colour images");
+	if (pass && (int)z->attachmentCount != (pass->color_attachment >= 0))
+		report("a pipeline's blend states are not as many as its pass's color images");
 }
 
-/* Check the pipeline's resources, limits and enabled features.
+/* Check the resources, limits and enabled features of the first pipeline in the call.
+   The watch neither checks nor records any others.
    Return 0 only if a named render pass or shader module is gone. */
 static int check_pipeline(const VkGraphicsPipelineCreateInfo *i)
 {
@@ -639,12 +656,30 @@ EXPORT VkResult vkCreateGraphicsPipelines(VkDevice d, VkPipelineCache c, uint32_
 		return r;
 	pthread_mutex_lock(&watch_lock);
 	o = object_make(PIPELINE, *p);
+	if (i->pVertexInputState && i->pVertexInputState->vertexAttributeDescriptionCount == 1)
+	{
+		VkPipelineVertexInputStateCreateInfo const *v = i->pVertexInputState;
+		VkVertexInputAttributeDescription const *a = v->pVertexAttributeDescriptions;
+		if (a->format == PORT_VK_NUMBER_FORMAT)
+		{
+			o->corner_numbers = 1;
+			if (a->binding || a->location || a->offset || v->vertexBindingDescriptionCount != 1 ||
+				v->pVertexBindingDescriptions->binding || v->pVertexBindingDescriptions->stride != sizeof(uint32_t) ||
+				v->pVertexBindingDescriptions->inputRate != VK_VERTEX_INPUT_RATE_VERTEX)
+				report("corner numbers must be one word per vertex at location zero");
+		}
+	}
 	for (k = 0; k < i->stageCount; k++)
 		if ((m = object_find(MODULE, i->pStages[k].module)))
+		{
 			o->bindings |= m->bindings;
+			if (m->vertex_outputs)
+				o->vertex_outputs = m->vertex_outputs;
+		}
 	depth = i->pDepthStencilState;
 	if (depth)
 		o->depth_or_stencil_test = depth->depthTestEnable || depth->stencilTestEnable;
+	pipeline_reads_record(o, i);
 	pthread_mutex_unlock(&watch_lock);
 	return r;
 }

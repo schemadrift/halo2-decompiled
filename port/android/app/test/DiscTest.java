@@ -1,5 +1,6 @@
-// Test the player's disc image as a document that is open: the list of its files, the sentences about files that are no
-// image, and the copy out of one with its progress, stop and resume.
+// Test DiscImage, which reads the player's disc image from an open document: the list of its files, what the player reads
+// about a file that the game cannot play from, and the copy of its files with progress, stop and resume.
+// Then test that a player who plays from a disc image can install map packs alone.
 // discs.py makes the images and the same files in a folder. An open file stands in for the document that Android gives.
 package io.github.kirklandsig.halo2port;
 
@@ -56,6 +57,7 @@ final class DiscTest {
                 read.put(path, bytes.toByteArray());
             }
             assert same(read, contents(new File(discs, "files"), ""));
+            // This map is 2056 bytes long (port/test_discs.py). A skip stops at its end.
             InputStream in = image.open("maps/b.map");
             assert in.skip(5000) == 2056 && in.read() == -1;
         }
@@ -76,7 +78,8 @@ final class DiscTest {
 
     private interface DiscSource { DiscImage open() throws IOException; }
 
-    // The words about a file that the game cannot play from are the same as on a PC.
+    // Check that each rejected image's message contains the words that discs.py writes beside the image.
+    // Also check the message for a document that can be read only from beginning to end and check that it closes.
     private static void refuse(File discs, File folder) throws Exception {
         int count = 0;
         for (File image : discs.listFiles()) {
@@ -88,6 +91,7 @@ final class DiscTest {
             assert said.contains(wanted) : image.getName() + ": " + said;
             count++;
         }
+        // As many as discs.py makes with refused().
         assert count == 8;
         // A document from a cloud can be a pipe, which has no places to read at.
         File pipe = new File(folder, "from a cloud.iso");
@@ -100,7 +104,7 @@ final class DiscTest {
         System.out.println("PASS what the player reads of files that are no whole image, and of a document with no places in it");
     }
 
-    // Copy the files out, stop in the largest map and go on where the copy stood.
+    // Copy the files out, stop in the largest map and go on with that one from its start.
     private static void extract(File discs, File parent) throws IOException {
         Copy copy = new Copy(parent);
         File game = copy.installed();
@@ -122,14 +126,19 @@ final class DiscTest {
         } catch (InterruptedIOException stopped) {
             assert left[0] > 0 && !game.exists();
         }
+        long partialBytes = 0;
+        for (byte[] bytes : contents(new File(parent, "incoming/parts"), "").values())
+            partialBytes += bytes.length;
+        assert partialBytes > 0;
+        long toCopy = left[0] + partialBytes;
         // The app was closed meanwhile, and the document is opened anew.
         try (DiscImage image = open(new File(discs, "whole.iso"))) {
             long[] first = {-1};
-            new Copy(parent).installGame(image.files(), "an image", () -> left[0], (total, rest) -> {
+            new Copy(parent).installGame(image.files(), "an image", () -> toCopy, (total, rest) -> {
                 if (first[0] < 0)
                     first[0] = rest;
             });
-            assert first[0] == left[0];
+            assert first[0] == toCopy;
         }
         assert same(contents(game, ""), contents(new File(discs, "files"), ""));
         assert GameFiles.check(game) == null && !GameFiles.installed(game).onlyPacks();
@@ -137,20 +146,23 @@ final class DiscTest {
         System.out.println("PASS the copy out of a disc image: space, progress, stop and resume");
     }
 
-    // Map packs go beside an image where no other file of the game was copied.
+    // Check that map packs install without any other copied game files.
     private static void packsAlone(File parent) throws IOException {
-        File chosen = new File(parent, "chosen/content/one");
-        assert chosen.mkdirs();
-        for (String name : new String[] {"patch.lvl", "x.map"})
-            Files.write(new File(chosen, name).toPath(), new byte[] {1});
-        GameFiles packs = GameFiles.packs(GameFiles.disk(), new File(parent, "chosen").getPath());
+        File chosen = new File(parent, "chosen");
+        File pack = new File(chosen, "content/one");
+        assert pack.mkdirs();
+        File[] packFiles = {new File(pack, "patch.lvl"), new File(pack, "x.map")};
+        for (File file : packFiles)
+            Files.write(file.toPath(), new byte[] {1});
+        GameFiles packs = GameFiles.packs(GameFiles.disk(), chosen.getPath());
         new Copy(parent).installPacks(packs, "packs", () -> PLENTY, (total, rest) -> {});
         GameFiles installed = GameFiles.installed(new Copy(parent).installed());
         assert installed.onlyPacks() && installed.packs().equals(Collections.singleton("content/one"));
         new Copy(parent).delete();
-        for (String path : new String[] {"chosen/content/one/patch.lvl", "chosen/content/one/x.map", "chosen/content/one",
-                "chosen/content", "chosen"})
-            Files.delete(new File(parent, path).toPath());
+        for (File file : packFiles)
+            Files.delete(file.toPath());
+        for (File folder = pack; !folder.equals(parent); folder = folder.getParentFile())
+            Files.delete(folder.toPath());
         System.out.println("PASS map packs beside a disc image, with no copied game files");
     }
 

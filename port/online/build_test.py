@@ -3,16 +3,21 @@
 Start at main(). It calls this_host() for the local build or
 build_test_windows.windows() for a Windows build.
 
-The default build compiles online_offline.cpp and online_offline_test.cpp
-as game files. It links them with the host's C library, runs the test and
-lists the names the stand-ins define.
+full_house_plans_test.py and system_link_game_parts_test.py also build
+their C++ tests here. Each calls parts_test_options() to select the headers
+and output folder, then run_parts_test() to compile, link and run its test.
+
+The default build compiles online_offline.cpp, online_service_offline.cpp
+and online_offline_test.cpp as game files. It links them with the host's
+C library, runs the test and lists the names the stand-ins define.
 
 With --native, compile NATIVE_GAME_SIDE as game files and build the host
 files too. Both sides use PORT_ONLINE_NATIVE. The offline test checks that
 services without native support still answer offline. online_native_test.cpp
 tests native networking over the loopback interface. menu_pad_test.c checks
-the scripted gamepads. online_windows_parts_test.c checks two parts of the
-Windows code without Windows. network_cards_test.c checks that the game keeps
+the scripted gamepads. online_host_parts_test.c checks the POSIX port and
+wait limits and the packet trace. online_windows_parts_test.c checks child process state,
+socket waits and route lookup without Windows. network_cards_test.c checks that the game keeps
 running while the system takes its time listing network cards.
 
 On a POSIX host, the native programs also link RUNTIME_FAULTS. The headset
@@ -21,8 +26,9 @@ more. On each run the stand-in sound library overflows a different headset
 thread's stack. The runtime must report a stack overflow outside the main
 thread. The fault itself must then end the process.
 
-On Windows the runtime's host layer supplies the call. Its thread startup
-code reserves space for the crash report from the program's startup code.
+The call that gives a thread such a stack is port_host_fault_stack. On
+Windows the runtime's host layer supplies it and sets up no other stack.
+There each thread's start reserves room for the report on its own stack.
 
 Use port/probe.py's command() to compile the game-side files with the game's
 compiler layer and platform headers. Build objects at -O1 in place of the
@@ -64,19 +70,24 @@ import argparse
 import importlib.util
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = Path(HERE).parents[1]
 sys.path.append(os.path.dirname(HERE))
 import test_settings  # noqa: E402  (port/test_settings.py)
 
-SOURCES = ("online_offline.cpp", "online_offline_test.cpp")
+OFFLINE_GAME_SIDE = ("online_offline.cpp", "online_service_offline.cpp")
+SOURCES = OFFLINE_GAME_SIDE + ("online_offline_test.cpp",)
 # the native families' game side (online_native.h)
 NATIVE_GAME_SIDE = ("online_native.cpp", "online_machines.cpp", "online_sockets.cpp", "online_probes.cpp",
                     "online_accounts.cpp", "voice_engine.cpp")
-NATIVE_SOURCES = ("online_offline.cpp",) + NATIVE_GAME_SIDE + ("online_offline_test.cpp", "online_native_test.cpp")
+NATIVE_SOURCES = OFFLINE_GAME_SIDE + NATIVE_GAME_SIDE + ("online_offline_test.cpp", "online_native_test.cpp")
 # Both platforms compile the POSIX and Windows files. The other platform's files produce empty objects.
 # The tests use a stand-in for the sound device's voice source.
 PORT_HOST_SOURCES = ("online_host.c", "online_host_cards.c", "online_host_lag.c", "online_host_trace.c",
@@ -122,6 +133,13 @@ RUNTIME_CC = ["clang", "--target=i686-linux-gnu", "-std=c99", "-O1", "-mstackrea
               "-msse2", "-mfpmath=sse", "-Wall", "-Wextra"]
 GCC_HOST_CC = ["gcc", "-m32"] + RUNTIME_CC[2:]
 
+# The parts tests and changing_network_test.py use the same game compiler options.
+CLANG_TEST_OPTIONS = argparse.Namespace(compiler="clang", target="msvc-elf", std="gnu++11",
+                                       cc="fastcall", host_headers=False)
+# GNU ld keeps Microsoft's decorated names whole. The msvc targets generate
+# code that needs a fixed load address.
+CLANG_LINK = ["clang++", "--target=i686-linux-gnu", "-fuse-ld=bfd", "-no-pie"]
+
 # A GCC command like the probe's, for a tree without port/probe.py.
 FALLBACK_GCC = ["g++", "-m32", "-msse", "-msse2", "-std=gnu++98", "-fsyntax-only",
                 "-fms-extensions", "-fshort-wchar", "-malign-double", "-fpermissive",
@@ -157,6 +175,42 @@ def compile_command(probe, args, src):
     cmd = [c for c in cmd if c != "-fsyntax-only" and not c.startswith("-fmax-errors")
            and not c.startswith("-ferror-limit") and c != "-w"]
     return cmd[:-1] + ["-Wall", "-Wextra", "-O1", "-c", cmd[-1]]
+
+
+def parts_test_options(description, tag):
+    """Select headers and an output folder for the system link and full house parts tests."""
+    ap = argparse.ArgumentParser(description=description)
+    ap.add_argument("--online", type=Path, default=Path(HERE), metavar="DIR",
+                    help="use headers from DIR and take missing ones from this folder")
+    ap.add_argument("--tag", default=tag, help="output folder under build/port (default: %(default)s)")
+    args = ap.parse_args()
+    if not args.online.is_dir():
+        ap.error("--online needs a folder: %s" % args.online)
+    return args.online.absolute(), ROOT / "build" / "port" / args.tag
+
+
+def run_parts_test(name, online, out, flags=()):
+    """Build and run a C++ test of the system link or full house headers.
+    Return 1 if compilation or linking fails, otherwise the test's exit status."""
+    out.mkdir(parents=True, exist_ok=True)
+    obj, program = str(out / (name + ".o")), str(out / name)
+    # Quoted includes look beside the including file first. Put the test and only
+    # the missing headers together so a fallback header cannot hide a nested override.
+    with tempfile.TemporaryDirectory(dir=out) as fallback:
+        source = shutil.copy(os.path.join(HERE, name + ".cpp"), fallback)
+        for header in Path(HERE).glob("*.h"):
+            if not (online / header.name).is_file():
+                (Path(fallback) / header.name).symlink_to(header)
+        # The headers define more than either test uses.
+        command = compile_command(load_probe(ROOT), CLANG_TEST_OPTIONS, source)
+        compile_flags = [*flags, "-iquote", str(online), "-iquote", fallback, "-iquote", HERE, "-w"]
+        for step in (command[:-1] + compile_flags + [source, "-o", obj],
+                     CLANG_LINK + [obj, "-o", program, "-lm"]):
+            p = subprocess.run(step, cwd=ROOT, capture_output=True, text=True)
+            if p.returncode:
+                print(p.stderr[-3000:])
+                return 1
+    return subprocess.run([program], timeout=60).returncode
 
 
 class Build:
@@ -225,17 +279,24 @@ def without_settings(env):
     return {k: v for k, v in env.items() if not k.startswith("PORT_")}
 
 
+def nm_lines(build, command):
+    """Read one object's symbols. An incomplete list could hide a name shared by the host and the game."""
+    result = subprocess.run(command, capture_output=True, text=True, env=build.env)
+    if result.returncode:
+        sys.exit("%s failed (exit %d)\n%s" % (" ".join(command), result.returncode, result.stderr.strip()))
+    return result.stdout.splitlines()
+
+
 def plain_name(name):
     """Return the C name without the import prefix, leading underscore or argument byte count.
     For example, _Name, _Name@12 and __imp__Name@12 all give Name."""
     return re.sub(r"@\d+$", "", re.sub(r"^(__imp_)?_?", "", name))
 
 
-def name_rule(folder, game_side, refers, words):
+def name_rule(folder, game_side, refers, object_label, report_path):
     """Returns True if no host object refers to a name in GAME_SIDE after linker decorations are removed.
     Writes each host object's references to host-names.txt. REFERS maps source files to linker names.
-    WORDS gives the object label and the path shown in the summary."""
-    object_label, report_path = words
+    OBJECT_LABEL and REPORT_PATH appear in the summary."""
     clashes = ["%s refers to %s" % (src, name)
                for src, names in refers.items() for name in names if plain_name(name) in game_side]
     with open(os.path.join(folder, "host-names.txt"), "w") as f:
@@ -279,13 +340,8 @@ def build_sound_server(build, host_cc):
 
 def link_and_run(build, built, env):
     """Links the test programs and runs each: true when all of it succeeds."""
-    if build.args.compiler == "gcc":
-        link = ["g++", "-m32", "-pthread"]
-    else:
-        # GNU ld keeps Microsoft's decorated names whole; the msvc targets'
-        # code is not position-independent
-        link = ["clang++", "--target=i686-linux-gnu", "-fuse-ld=bfd", "-no-pie", "-pthread"]
-    port, good = [built["online_offline.cpp"]], True
+    link = (["g++", "-m32"] if build.args.compiler == "gcc" else CLANG_LINK) + ["-pthread"]
+    port, good = [built[src] for src in OFFLINE_GAME_SIDE], True
     if build.args.native:
         port += [built[src] for src in NATIVE_GAME_SIDE + PORT_HOST_SOURCES] + [built[RUNTIME_FAULTS]]
     programs = [("online_offline_test", port + [built["online_offline_test.cpp"]])]
@@ -300,12 +356,25 @@ def link_and_run(build, built, env):
     return good
 
 
+def standalone_test(build, host_cc, env, name, flags, extra_sources=()):
+    """Build and run a C test without the game. Return True if both steps succeed."""
+    exe = os.path.join(build.out, name)
+    sources = [os.path.join(HERE, src) for src in (name + ".c", *extra_sources)]
+    cmd = host_cc + flags + ["-pthread", *sources, "-lm", "-o", exe]
+    return build.step("build " + name, cmd) and build.step("run " + name, [exe], cwd=build.out, env=env)
+
+
 def pad_test(build, host_cc, env):
     """The scripted gamepads' own test: true when it passes. It has the runtime's
     input calls in itself, so it stands alone."""
-    exe = os.path.join(build.out, "menu_pad_test")
-    cmd = host_cc + [NATIVE_FLAG, "-pthread", os.path.join(HERE, "menu_pad_test.c"), "-lm", "-o", exe]
-    return build.step("build menu_pad_test", cmd) and build.step("run menu_pad_test", [exe], cwd=build.out, env=env)
+    return standalone_test(build, host_cc, env, "menu_pad_test", [NATIVE_FLAG])
+
+
+def host_parts_test(build, host_cc, env):
+    """Check port and wait limits and the packet trace with a stand-in for socket()."""
+    return standalone_test(build, host_cc, env, "online_host_parts_test",
+                           [NATIVE_FLAG, "-ffunction-sections", "-Wl,--gc-sections", "-Wl,--wrap=socket"],
+                           ("online_host.c", "online_host_posix.c", "online_host_trace.c", "online_host_lag.c"))
 
 
 def windows_parts_test(build, host_cc, env):
@@ -313,11 +382,7 @@ def windows_parts_test(build, host_cc, env):
     Return True if both the build and the test succeed. The test includes both Windows sources.
     Compile each function into its own section so the linker can discard unused functions
     that call Windows services."""
-    exe = os.path.join(build.out, "online_windows_parts_test")
-    cmd = host_cc + ["-ffunction-sections", "-Wl,--gc-sections", "-pthread",
-                     os.path.join(HERE, "online_windows_parts_test.c"), "-lm", "-o", exe]
-    return build.step("build online_windows_parts_test", cmd) and \
-        build.step("run online_windows_parts_test", [exe], cwd=build.out, env=env)
+    return standalone_test(build, host_cc, env, "online_windows_parts_test", ["-ffunction-sections", "-Wl,--gc-sections"])
 
 
 def cards_runs(start):
@@ -370,11 +435,11 @@ def overflow_runs(build, env):
 
 
 def names_of(build, option, objects):
-    """The external names that nm lists of objects under one of its options."""
+    """Return the sorted external names that nm lists for OBJECTS. OPTION is the list of nm's options to use."""
     names = set()
     for obj in objects:
-        nm = subprocess.run(["nm"] + option + [obj], capture_output=True, text=True, env=build.env)
-        names.update(line.split()[-1] for line in nm.stdout.splitlines() if line.strip())
+        lines = nm_lines(build, ["nm"] + option + [obj])
+        names.update(line.split()[-1] for line in lines if line.strip())
     return sorted(names)
 
 
@@ -388,14 +453,14 @@ def list_names(build, built):
         return names
 
     native = NATIVE_GAME_SIDE if build.args.native else ()
-    names = written("defined.txt", ("online_offline.cpp",) + native)
+    names = written("defined.txt", OFFLINE_GAME_SIDE + native)
     print("defined: %d external names (defined.txt)" % len(names))
     if not native:
         return True
     print("of them native: %d (native-defined.txt)" % len(written("native-defined.txt", native)))
     game_side = set(m.group(1) for m in (re.match(r"^_(\w+)@\d+$", n) for n in names) if m)
     return name_rule(build.out, game_side, {src: names_of(build, ["-u"], [built[src]]) for src in HOST_SOURCES},
-                     ("host objects", "host-names.txt"))
+                     "host objects", "host-names.txt")
 
 
 def this_host(build):
@@ -415,14 +480,16 @@ def this_host(build):
         env["LD_LIBRARY_PATH"] = server + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
     good = link_and_run(build, built, env)
     if native and good:
-        good = pad_test(build, host_cc, env) and windows_parts_test(build, host_cc, env) and \
+        good = standalone_test(build, host_cc, env, "voice_codec_test", [NATIVE_FLAG]) and \
+            pad_test(build, host_cc, env) and host_parts_test(build, host_cc, env) and \
+            windows_parts_test(build, host_cc, env) and \
             cards_test(build, built, host_cc, env) and overflow_runs(build, env)
     return list_names(build, built) and good
 
 
 def options():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--tree", default=os.path.normpath(os.path.join(HERE, "..", "..")),
+    ap.add_argument("--tree", default=str(ROOT),
                     help="the checkout whose port/probe.py, port/compat and port/platform "
                          "are used (default: this script's own)")
     ap.add_argument("--tag", default=None,

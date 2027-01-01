@@ -1,8 +1,8 @@
 /* port/runtime/gamepad_script_screens.h gives gamepad_script.c the front
    screen, its focused row and the number of players in the session.
    A script step can wait for a screen, a row or enough players.
-   Only gamepad_script.c includes this file. game_screens.h gives the
-   offsets in the game's records. */
+   Only gamepad_script.c and gamepad_script_levels.h include this file.
+   game_screens.h gives the offsets in the game's records. */
 #ifndef PORT_GAMEPAD_SCRIPT_SCREENS_H
 #define PORT_GAMEPAD_SCRIPT_SCREENS_H
 
@@ -21,7 +21,7 @@ LONG __attribute__((fastcall)) port_script_players(void)
 	return 0;
 }
 
-/* the screen in front, as a button would find it now */
+/* the screen in front among the shared windows and the first player's windows */
 struct port_script_front
 {
 	int screen;    /* its number, or -1 for none (or one still to come) */
@@ -119,7 +119,7 @@ static void port_script_look_front(struct port_script_front *front)
 	if (!screen)
 		return;
 	front->screen = port_script_long(screen, PORT_GAME_SCREEN_ID);
-	/* the game's own rule (window_channel_can_accept_input): the focus lies
+	/* the game's own rule (channel_window_can_accept_input): the focus lies
 	   within the screen, which is neither opening nor closing. (The count of 32,
 	   and of 256 above, is for a chain of widgets that does not end) */
 	for (root = widget, depth = 0; root && root != screen && depth < 32; depth++)

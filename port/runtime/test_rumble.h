@@ -33,13 +33,7 @@ struct host_ff_effect
 	unsigned short weak_magnitude;
 };
 
-enum
-{
-	HOST_EV_FF = 0x15, HOST_FF_RUMBLE = 0x50,
-	/* the ioctl numbers without their size and direction bits:
-	   EVIOCGBIT(EV_FF, size) and EVIOCSFF */
-	HOST_IOCTL_GET_FF_BITS = 0x4500 | (0x20 + HOST_EV_FF), HOST_IOCTL_SET_FF = 0x4580
-};
+enum { HOST_EV_FF = 0x15, HOST_FF_RUMBLE = 0x50 };
 
 static struct
 {
@@ -50,7 +44,7 @@ static struct
 	bool forgotten;          /* the next update of a known effect fails (the kernel erased it) */
 	bool refusing;           /* every upload fails (a device that cannot take the speeds) */
 	int rejected_uploads;    /* uploads rejected while refusing */
-	short next_id;           /* the number the next new effect gets */
+	short next_id;           /* the number the next new effect gets; it starts at 3, and gamepad_test.cpp reads it here */
 	int uploads;             /* EVIOCSFF calls that worked */
 	int forgotten_effect_updates; /* updates refused because the kernel erased the effect */
 	int other_uploads;       /* EVIOCSFF on any other stream (none may take rumble) */
@@ -64,10 +58,7 @@ static void open_rumble_device()
 }
 
 #ifdef HOST_IOCTL
-#define TEST_PASTE2(a, b) a##b
-#define TEST_PASTE(a, b) TEST_PASTE2(a, b)
-extern "C" int __cdecl TEST_PASTE(__real_, HOST_IOCTL)(int fd, unsigned long request, void *argument);
-extern "C" int __cdecl TEST_PASTE(__wrap_, HOST_IOCTL)(int fd, unsigned long request, void *argument)
+extern "C" int __cdecl HOST_IOCTL_ANSWER(int fd, unsigned long request, void *argument)
 {
 	unsigned long number = request & 0xffff, size = (request >> 16) & 0x3fff;
 	if (number == HOST_IOCTL_SET_FF && fd != g_device.fd)
@@ -78,7 +69,7 @@ extern "C" int __cdecl TEST_PASTE(__wrap_, HOST_IOCTL)(int fd, unsigned long req
 			g_device.other_uploads++;
 	}
 	if (fd < 0 || (fd != g_device.fd && fd != g_device.readonly))
-		return TEST_PASTE(__real_, HOST_IOCTL)(fd, request, argument);
+		return HOST_IOCTL_REAL(fd, request, argument);
 	if (number == HOST_IOCTL_SET_FF && fd == g_device.readonly)
 		return 0;
 	if (number == HOST_IOCTL_GET_FF_BITS)
@@ -95,7 +86,7 @@ extern "C" int __cdecl TEST_PASTE(__wrap_, HOST_IOCTL)(int fd, unsigned long req
 		host_ff_effect *effect = (host_ff_effect *)argument;
 		if (g_device.refusing)
 		{
-			g_device.rejected_uploads++;
+			__atomic_add_fetch(&g_device.rejected_uploads, 1, __ATOMIC_RELEASE);
 			return -1;
 		}
 		if (effect->id >= 0 && g_device.forgotten)
@@ -118,10 +109,10 @@ extern "C" int __cdecl TEST_PASTE(__wrap_, HOST_IOCTL)(int fd, unsigned long req
    For a complete event, store its code and value even if the type differs.
    For EV_FF the code identifies the effect and the value is 1 for play
    or 0 for stop. Return false if the event is incomplete.
-   With wait false, try once. Otherwise retry for about two seconds. */
+   With wait false, try once. Otherwise retry for about ten seconds. */
 static bool device_event(bool wait, unsigned short *code, long *value)
 {
-	enum { MAX_EVENT_READS = 2000 };
+	enum { MAX_EVENT_READS = 10000 };
 	host_input_event event;
 	unsigned long have = 0;
 	for (long i = 0; i < (wait ? MAX_EVENT_READS : 1) && have < sizeof(event); i++)

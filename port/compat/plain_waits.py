@@ -6,13 +6,16 @@
 
 Microsoft's compiler reads the memory on every iteration. Clang can move the read before the loop,
 so the loop never sees an update. compat/msvc.h marks functions that need these waits with PORT_WAITS
-to keep clang from optimising them.
+to keep clang from optimizing them.
 
-The search takes clang's unoptimized intermediate code. LLVM's opt puts the local variables into registers and small
-functions in their place there. A loop counts as a wait if
-- no call in it can write memory, and no access is volatile or atomic,
-- the conditions that end it depend on reads, and not on values carried over from the iteration before,
-- no store in it can change what those conditions read.
+The search takes clang's unoptimized intermediate code, in which LLVM's opt has put local variables into registers and the
+bodies of small functions in the place of their calls. The search reports a possible wait if
+- it finds no call that may write memory and no volatile or atomic access,
+- it traces an exit condition to a read and none of the exit conditions lead back to a phi at a loop entry,
+- it finds no store that may change what the exit conditions read.
+
+The last test compares addresses as text. It assumes that different expressions for global addresses
+refer to separate places.
 
 Start with file_waits to see how a file is prepared for the search. Follow Code.waits_in to see how a loop is judged.
 
@@ -29,6 +32,8 @@ from pathlib import Path
 from components import components
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.append(str(ROOT / "tools"))
+import source_tree  # noqa: E402
 
 # Loops that look like a wait and are none: the function, and why clang may do with it what it likes
 HARMLESS = {
@@ -54,8 +59,8 @@ PASSES = "function(sroa,simplifycfg),cgscc(inline,function-attrs),function(sroa,
 
 def cycles(nodes, following):
     """Return the loops among some nodes: groups in which every node can be reached from every other.
-    following has the nodes behind each one. Paths go only through the given nodes. A node alone is a loop if it follows
-    itself."""
+    following[node] has the nodes that come right after a node. Paths go only through the given nodes. Each group is as large
+    as it can be, and a node alone is one if it follows itself."""
     groups = components(nodes, lambda node: [other for other in following[node] if other in nodes])
     return [set(group) for group in groups if len(group) > 1 or group[0] in following[group[0]]]
 
@@ -96,8 +101,10 @@ class Code:
     def rules_out_wait(self, text):
         """Whether an instruction is no part of a wait on plain memory: a volatile or atomic access, or a call that may write
         memory. may_change_exit_reads looks at ordinary stores."""
-        return bool(SPECIAL_ACCESS.search(text)) or \
-            bool(CALL.search(text)) and not HARMLESS_CALL.search(text) and not self.called_reader(text)
+        if SPECIAL_ACCESS.search(text):
+            return True
+        call = CALL.search(text)
+        return call is not None and call.group(1) not in self.readers and not HARMLESS_CALL.search(text)
 
     def waits(self):
         """Return the waits of the function, each as the list of instructions that read what ends it."""
@@ -105,7 +112,8 @@ class Code:
                               if not any(map(self.rules_out_wait, code))})
 
     def waits_in(self, nodes):
-        """Return the waits among some blocks, in the form of waits. Look into a loop that is none for a smaller one."""
+        """Return the waits among some blocks, each as the list of instructions that read what ends it. If a loop is none,
+        look for a smaller one inside it: without one of the blocks through which it is entered."""
         found = []
         for part in cycles(nodes, self.following):
             # A head is a block that execution can enter from outside the cycle.
@@ -124,7 +132,8 @@ class Code:
 
     def reads_of_exits(self, part, heads):
         """Follow the conditions that end a loop back to the loads and the calls of readers in it, and return these.
-        Return an empty list if a condition depends on a phi at a head: then the loop counts or walks on by itself."""
+        Return an empty list if a condition depends on a phi at a head. That may be a value that one turn hands to the next,
+        so the loop may count or walk on by itself."""
         exits = [block for block in part if any(other not in part for other in self.following[block])]
         pending = [m.group(1) for m in (re.match(r"(?:br i1|switch i\d+) (%s)" % VALUE, self.blocks[block][-1])
                                         for block in exits) if m]
@@ -144,10 +153,16 @@ class Code:
 
     def may_change_exit_reads(self, part, reads):
         """Whether a store in a loop might change what the conditions that end it read.
-        A store to the same address always counts. Otherwise one to the function's own variable does not, and if all reads
-        are of global variables, one to another place of a global does not either."""
-        places = [re.search(r"ptr (.*?), align", text).group(1) if text.startswith("load") else "" for text in reads]
-        all_global = all(map(GLOBAL_PLACE.match, places))
+        Compare addresses as text. Return True if a load or store address cannot be read or a store address
+        matches a load address.
+        Ignore other stores directly to local variables. If every read is a load from a global variable,
+        also ignore stores to other global addresses. This assumes that different address expressions
+        for globals refer to separate places. A call to a reader prevents that assumption."""
+        loads = [re.search(r"ptr (.*?), align", text) for text in reads if text.startswith("load")]
+        if None in loads:
+            return True
+        places = [load.group(1) for load in loads]
+        all_global = len(loads) == len(reads) and all(map(GLOBAL_PLACE.match, places))
         for text in (text for block in part for text in self.blocks[block] if text.startswith("store")):
             m = re.match(r"store .*?, ptr (.*?), align", text)
             if not m or m.group(1) in places:
@@ -195,7 +210,7 @@ def file_waits(probe, args, path):
 
 
 def short_name(name):
-    """Return the function's name out of the decorated one. Behind a method's stands its class, as Microsoft writes it."""
+    """Return the short function name. For Microsoft method names, keep the class after the method as method@class."""
     name = re.sub(r'^@"?\??|@@.*|"$', "", name)
     m = re.match(r"_Z(\d+)", name)
     return name[m.end():m.end() + int(m.group(1))] if m else name
@@ -203,14 +218,14 @@ def short_name(name):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--files", nargs="+", metavar="FILE", help="only these (default: src/*.cpp)")
+    ap.add_argument("--files", nargs="+", metavar="FILE", help="only these (default: every game file)")
     ap.add_argument("--jobs", type=int, default=8, help="files read at once (default: 8)")
     args = ap.parse_args()
     sys.path.insert(0, str(ROOT / "port"))
     import probe
     probe.ensure_shims()
     settings = probe.settings(compiler="clang")
-    files = args.files or sorted(str(path.relative_to(ROOT)) for path in (ROOT / "src").glob("*.cpp"))
+    files = args.files or source_tree.sources()
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
         results = list(zip(files, pool.map(lambda path: file_waits(probe, settings, path), files)))
     rows, unexplained = [], 0

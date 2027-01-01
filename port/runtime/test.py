@@ -10,9 +10,11 @@ It also holds the runtime's names against the game: each exported game call's na
 its symbol the one a game object asks for. The output is in build/port/runtime/: objects, programs, logs and summary.txt.
 
 No test touches the player's own folders. Each starts with none of the port's settings but those it is given
-(test_tools.test_environment), refuses a root without this script's mark (test_root.h), and is started twice more to
-show that. And while the tests run, every setting that names a folder names a stand-in, which has to be as it was at the
-end (test_tools.StandIns).
+(test_tools.test_environment). Tests that call test_own_root() in test_root.h refuse a root without this script's mark.
+The runner starts them twice more to check that. The Windows control, startup and host layer message tests can run
+without a marked root.
+Tests can write in their own folders. The stand-ins for the player's folders must stay as they were
+(test_tools.StandIns).
 
 Start at main. It sends Windows tests to windows_tests.run_all and Linux tests to run_linux.
 On Linux, run_family builds and runs one family's test. A full Linux run also calls check_port to check the
@@ -32,6 +34,7 @@ import sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import disc_checks  # noqa: E402
 import map_pack_checks  # noqa: E402
+import map_pack_form_checks  # noqa: E402
 import output_checks  # noqa: E402
 import player_checks  # noqa: E402
 import saves_test  # noqa: E402
@@ -40,7 +43,8 @@ import windows_start_tests  # noqa: E402
 import windows_tests  # noqa: E402
 
 # ---------------------------------------------------------------------------
-# How the runtime is built. Other folders' tools read these lists out of this file's text, so each stays a plain list here.
+# How the runtime is built. Other folders' tools read RUNTIME_CC, WINDOWS_CC and WINDOWS_HOST_LAYER out of this file's text,
+# so each of these three stays a plain list here.
 
 # The Linux program's. The game keeps its stack aligned to 4 bytes, so each function realigns it (-mstackrealign); files can
 # pass 2 GB and a 32-bit time ends in 2038 (the two sizes of 64 bits); arithmetic is in the SSE unit, as in the game's files.
@@ -49,11 +53,14 @@ RUNTIME_CC = ["clang", "--target=i686-linux-gnu", "-std=c99", "-O1", "-g",
               "-Wall", "-Wextra", "-Wno-unused-parameter", "-Iport/platform"]
 # The Windows program's: the host layer, which gives it and the port's other host code C's and POSIX's calls, and the
 # runtime's files for Windows and for both systems.
-WINDOWS_HOST_LAYER = ["host_windows.c", "host_windows_files.c", "host_windows_threads.c"]
+WINDOWS_HOST_LAYER = ["host_windows.c", "host_windows_files.c", "host_windows_folders.c", "host_windows_names.c",
+                      "host_windows_threads.c"]
 WINDOWS_RUNTIME = ["clock_threads.c", "game_waits.c", "errors.c", "handles.c", "files.c", "file_search.c", "lost_files.c",
-                   "map_copies.c", "disc_files.c", "disc_image.c", "paths.c", "drives.c", "times.c", "memory.c", "code_memory.c", "console.c",
-                   "map_packs.c", "map_pack_records.c", "saves.c", "save_full_disk.c", "save_folders.c", "save_contents.c",
-                   "save_renames.c", "save_names.c", "save_search.c", "save_signatures.c", "input.c", "gamepad_script.c",
+                   "map_copies.c", "disc_files.c", "disc_image.c", "paths.c", "drives.c", "times.c", "memory.c", "code_memory.c",
+                   "console.c", "map_packs.c", "map_pack_records.c", "map_pack_maps.c",
+                   "map_pack_entries.c", "saves.c", "save_full_disk.c", "save_lost_disk.c",
+                   "save_folders.c", "save_contents.c", "save_known.c", "save_renames.c", "save_names.c",
+                   "save_search.c", "save_signatures.c", "input.c", "gamepad_script.c",
                    "gamepad_windows.c", "gamepad_windows_maps.c", "gamepad_reports.c", "gamepad_reports_send.c",
                    "gamepad_reports_halves.c", "gamepad_reports_twice.c", "gamepad_playstation.c", "gamepad_nintendo.c",
                    "places_windows.c",
@@ -92,6 +99,8 @@ WINDOWS_TEST_LIBRARIES = {
                                   "port_fake_report_motor_hook": "port_fake_report_motor_hook,DATA",
                                   "HidD_GetPreparsedData": "_port_fake_describe@8",
                                   "HidD_FreePreparsedData": "_port_fake_forget@4",
+                                  "HidD_GetSerialNumberString": "_port_fake_number@12",
+                                  "HidD_GetFeature": "_port_fake_number@12",
                                   "HidP_GetCaps": "_port_fake_sizes@8",
                                   "HidP_GetUsageValue": "_port_fake_value@32",
                                   "HidP_GetUsages": "_port_fake_buttons@32"}),
@@ -100,7 +109,8 @@ WINDOWS_TEST_LIBRARIES = {
 # What other folders' tools take from this file as a module.
 ROOT, run, symbols, coff_symbols = tools.ROOT, tools.run, tools.symbols, tools.symbols
 nm_tool, load_probe, game_command = tools.nm_tool, tools.load_probe, tools.game_command
-no_randomisation, stack_limit = tools.no_randomisation, tools.stack_limit
+no_randomization, stack_limit = tools.no_randomization, tools.stack_limit
+call_sizes = windows_tests.call_sizes
 import_library = windows_tests.import_library
 WINDOWS_START, WINDOWS_START_LIBRARY = windows_tests.WINDOWS_START, windows_tests.WINDOWS_START_LIBRARY
 WINDOWS_ENTRY, WINDOWS_SYSTEM = windows_tests.WINDOWS_ENTRY, windows_tests.WINDOWS_SYSTEM
@@ -125,10 +135,12 @@ FAMILIES = [
     ("the fixed places", "places_test.cpp"),
     ("console", "console_test.cpp"),
     ("map packs", "map_packs_test.cpp"),
+    ("map packs with a list of another form", "map_pack_forms_test.cpp"),
     ("input", "input_test.cpp"),
     ("who is player one", "gamepad_first_test.cpp"),
     ("gamepads (Linux event devices)", "gamepad_test.cpp"),
     ("gamepad maps (Linux event devices)", "gamepad_map_test.cpp"),
+    ("the ports that gamepads get (Linux event devices)", "gamepad_ports_test.cpp"),
     ("a gamepad that is there twice (Linux event devices)", "gamepad_twice_test.cpp"),
     ("the gamepads' whole range (Linux event devices)", "gamepad_range_test.cpp"),
     ("kinds of gamepad with numbers of their own (Linux event devices)", "gamepad_kinds_test.cpp"),
@@ -140,6 +152,7 @@ FAMILIES = [
     ("the names Windows's system libraries also export", "namesakes_test.cpp"),
     ("the fix-up of SSE instructions at unaligned addresses", "sse_fixup_test.cpp"),
     ("the fix-up where Linux refuses its calls", "linux/sse_refused_test.c"),
+    ("the program's own interrupt, and an end that never finishes", "linux/program_end_test.c"),
     ("who called the place of a crash", "crash_frames_test.cpp"),
     ("a start with no terminal", "player_test.cpp"),
     ("the log's length", "log_test.cpp"),
@@ -154,7 +167,7 @@ LINK = ["clang", "--target=i686-linux-gnu", "-no-pie"]
 IOCTL_CALLER = "gamepad_evdev_maps.o"
 IOCTL_NAMES = ("ioctl", "__ioctl_time64")
 IOCTL_TESTS = ("gamepad_test.cpp", "game_input_test.cpp", "gamepad_map_test.cpp", "gamepad_range_test.cpp",
-               "gamepad_twice_test.cpp", "gamepad_kinds_test.cpp", "gamepad_halves_test.cpp")
+               "gamepad_twice_test.cpp", "gamepad_kinds_test.cpp", "gamepad_halves_test.cpp", "gamepad_ports_test.cpp")
 
 # {a test that runs more than once: [(what the run shows, its settings)]}
 LINUX_TEST_RUNS = {
@@ -189,11 +202,13 @@ LINUX_TEST_RUNS = {
     ],
     "drives_test.cpp": output_checks.DRIVES_RUNS,
     "map_packs_test.cpp": map_pack_checks.PACK_RUNS,
+    "map_pack_forms_test.cpp": map_pack_form_checks.FORM_RUNS,
     "finish_test.cpp": output_checks.FINISH_RUNS,
     "places_test.cpp": output_checks.PLACES_RUNS_LINUX,
     "log_test.cpp": output_checks.LOG_RUNS_LINUX,
 }
-# the exit status of a mode, where it is not 0 (the window's close is the interrupt signal here)
+# The exit status of a mode, where it is not 0. A negative one is the signal that ends the program: -2 is SIGINT, which is
+# the window's close here, and -11 is SIGSEGV.
 LINUX_TEST_STATUS = {**output_checks.DRIVES_STATUS, **output_checks.PLACES_STATUS, **output_checks.FINISH_STATUS,
                      "window": -2, "crash": -11}
 # the calls that a test puts its own in place of, by the linker's --wrap
@@ -207,7 +222,9 @@ LINUX_TEST_WRAPS = {"gamepad_script_test.cpp": CLOCK_WRAPS,
                     # (the clock's name with 32 and with 64 bits)
                     "map_copies_test.cpp": ["write", "fsync", "ftruncate64", "__clock_gettime64", "clock_gettime"],
                     # (a file's status with 32 and with 64 bits)
-                    "lost_files_test.cpp": ["open64", "read", "pread64", "write", "fsync", "__stat64_time64", "stat64"],
+                    "lost_files_test.cpp": ["open64", "read", "pread64", "write", "fsync", "close", "ftruncate64",
+                                            "__stat64_time64", "stat64", "__fstat64_time64", "fstat64", "__lstat64_time64",
+                                            "lstat64", "rename", "unlink", "mkdir", "rmdir", "opendir"],
                     "gamepad_kinds_test.cpp": ["dlopen", "dl_iterate_phdr"], "saves_test.cpp": saves_test.LINUX_WRAPS}
 
 
@@ -331,12 +348,19 @@ def run_once(test, program, data, env, shows, extra, outcome, log):
         command = ["sh", "-c", 'exec "$0" 2> /dev/null'] + command   # nobody reads its lines
         if mode == "memory":
             data.chmod(0o555)
+    # Only the first Linux drive run needs a folder it may search but not list.
+    # Remove it while empty, since rmtree needs permission to list it.
+    unlisted = data / "unlisted" if test == "drives_test.cpp" and not mode else None
+    if unlisted:
+        unlisted.mkdir(mode=0o100)
     try:
         p = tools.run(command, log, env=dict(env, **output_checks.run_settings(extra, data, small)), timeout=600, preexec_fn=before)
         output, errors, code = p.stdout, p.stderr, p.returncode
     except subprocess.TimeoutExpired as late:
         output, errors, code = (late.stdout or b"").decode(errors="replace"), "", "timeout"
     finally:
+        if unlisted:
+            unlisted.rmdir()
         if small:
             shutil.rmtree(small)
     results = outcome.results
@@ -383,10 +407,8 @@ HOST_CALLS = ["port_host_path", "port_host_saves_rest", "port_host_game_waits",
 def game_source_words():
     """every word of the game's source"""
     words = set()
-    for folder in ("src", "include"):
-        for path in (ROOT / folder).rglob("*"):
-            if path.suffix in (".cpp", ".h"):
-                words.update(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", path.read_text(errors="replace")))
+    for path in tools.source_tree.by_name().values():
+        words.update(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", (ROOT / path).read_text(errors="replace")))
     return words
 
 
@@ -402,7 +424,7 @@ def screen_exports(runtime, log):
     source = tools.OUT / "symbol_check.cpp"
     source.write_text("\n".join([
         '#include <xtl.h>',
-        '/* the game declares these itself (havok_processor_clock.cpp, havok_debug_writer.cpp) */',
+        '/* the game declares these itself (physlib_processor_clock.cpp, physlib_debug_writer.cpp) */',
         'extern "C" int __stdcall QueryPerformanceCounter(__int64 *count);',
         'extern "C" int __stdcall QueryPerformanceFrequency(__int64 *frequency);',
         'extern "C" void __stdcall OutputDebugStringA(char const *text);',
@@ -452,16 +474,18 @@ def log_words_faults():
     folder = tools.ROOT / "port/runtime"
     defines = re.findall(r"^#define LOG_\w+ (.*)", (folder / "windows/log_words.h").read_text(), re.M)
     words = {"windows/log_words.h": [word for line in defines for word in re.findall(r'"((?:[^"\\]|\\.)*)"', line)]}
-    # what stands behind these words in each script is a pattern
+    # In each script a pattern follows these words.
     for script, before in (("linux/check-pc.sh", r"\btold|grep -a -[cq]"), ("linux/play.sh", r'grep -a -c|\bpart ".*"|\bsilent=')):
         patterns = [pattern for _, pattern in re.findall(r"""(?:%s) ?(["'])\^?((?:\\.|(?!\1).)*)\1(?= *(?:\|\||&&|"\$log"|;|\n))""" % before,
                                                          (folder / script).read_text())]
         # (a pattern in its plain parts; the sources write a line's first words, whose they are, apart from the rest)
         words[script] = [word for pattern in patterns
                          for word in re.split(r"\.\*|\[0-9\]\*|\\+\||\$\w+|(?<=settings: )|(?<=drives: )|(?<=packs: )|(?<=window: )", pattern) if word]
-    readers = ("launch_windows.c", "pc_check.c", "report.c")
-    # (a long line may be cut into pieces in its source)
-    sources = [path for path in [*(tools.ROOT / "port").rglob("*.c"), *(folder / "windows").glob("start_*.h")]
+    readers = ("launch_windows.c", "pc_check.c", "pc_check_game.c", "pc_check_stand_ins.c", "report.c")
+    # Search the Windows startup headers and the Linux headers too.
+    # A source file may split a long log message across several lines.
+    parts = [*(folder / "windows").glob("start_*.h"), *folder.glob("*_linux.h")]
+    sources = [path for path in [*(tools.ROOT / "port").rglob("*.c"), *parts]
                if path.name not in readers and "_test" not in path.name]
     said = "".join(re.sub(r'"\s*\n\s*"', "", path.read_text())
                    for path in sources + [tools.ROOT / "port/link/start.cpp"]).replace('\\"', '"')
@@ -557,9 +581,6 @@ def check_port(report):
 def main():
     sys.path.insert(0, str(ROOT / "port"))
     import test_settings
-    # (a double click on the Windows program names no root)
-    test_settings.own(ROOT / "build" / "port" / "runtime-root",
-                      rootless=("image-test.exe", "Halo2-Port.exe", "check-test.exe"))
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--family", help="run only this family's test (its name or file)")
     ap.add_argument("--windows", action="store_true", help="build the tests as Windows programs and look at their link")
@@ -574,6 +595,9 @@ def main():
     ap.add_argument("--every-cut", action="store_true", help="with --windows: start on every disk a power cut can leave of a "
                                                              "save, and not on one in four")
     args = ap.parse_args()
+    # (a double click on the Windows program names no root)
+    test_settings.own(ROOT / "build" / "port" / "runtime-root",
+                      rootless=("image-test.exe", "Halo2-Port.exe", "check-test.exe"))
     tools.SAVE_KILLS, tools.EVERY_CUT = args.kills, args.every_cut
     tools.OUT.mkdir(parents=True, exist_ok=True)
     stand_ins = tools.StandIns("Z:" if args.windows else "")

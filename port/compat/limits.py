@@ -1,9 +1,9 @@
 """Build and run the tests for network_limits_test.py, file_limits_test.py and level_limits_test.py.
 
-Each test calls a game function with valid data and with made-up data that exceeds a limit.
+The tests call game functions with made-up data to check limits and other failure cases.
 By default each one runs as a Linux program at -O0 and at -O2, both with the port's checks and without them.
-With the checks (GAME_BUILD=1) it must pass, and without them (GAME_BUILD=0) it must fail. So a test that would not miss
-a check is found out.
+With the checks (GAME_BUILD=1) it must pass, and without them (GAME_BUILD=0) it must fail: a test that passes either way
+would not notice that a check is gone. A test marked @without is the exception.
 
 At the top of a test, "// @with FILE..." names the other files to link.
 "// @without passes: WHY" explains why the test must pass even without the port's checks.
@@ -31,7 +31,8 @@ from pathlib import Path
 
 import game_tests
 
-# Linked to every test: a protected page behind each buffer and a limit of time, and the compiler layer's runtime
+# Each test links the compiler layer's runtime and a helper that puts a protected page after each buffer.
+# On Linux the helper limits CPU time. Under Wine, run ends a program that takes too long.
 HOST = "port/compat/limits_test_host.c"
 RUNTIME = "port/compat/msvc_runtime.c"
 ARM = "port/compat/not_x86"
@@ -51,7 +52,7 @@ def run(command, **more):
 
 
 class Failed(Exception):
-    """A step of a build failed, or something that it needs is missing. The message has the tool's words."""
+    """A build step fails or something it needs is missing. The message may include the end of the tool's output."""
 
 
 def must(command, **more):
@@ -125,9 +126,9 @@ class Arm:
         self.compiler = compiler
         self.name = ", " + {"arm": "32-bit ARM", "arm64-32": "64-bit ARM"}[kind]
         answers = game_tests.load("same_answers", ARM + "/same_answers.py")
-        self.own = game_tests.load("link_arm", ARM + "/link_arm.py")
+        self.link_arm = game_tests.load("link_arm", ARM + "/link_arm.py")
         self.target, self.cc, self.link, self.start = answers.KINDS[kind]
-        self.nm, self.objcopy = self.own.tool("llvm-nm"), self.own.tool("llvm-objcopy")
+        self.nm, self.objcopy = self.link_arm.tool("llvm-nm"), self.link_arm.tool("llvm-objcopy")
         self.low = kind == "arm64-32"       # its addresses have four bytes, so its stack and heap lie below 4 GB
         self.host = [HOST, RUNTIME] + ([ARM + "/low_memory.c"] if self.low else [])
 
@@ -152,7 +153,7 @@ class Arm:
         a function that returns immediately. Set the other missing symbols to address 0.
         Link again with these definitions."""
         def substitute(name):
-            library_call = re.fullmatch(r"_\w+~\d+", name)     # (behind the ~ stand the bytes of its arguments)
+            library_call = re.fullmatch(r"_\w+~\d+", name)     # The number after ~ is the argument size in bytes.
             return '.globl "%s"\n' % name + ('"%s": %s\n' % (name, go_back) if library_call else '.set "%s", 0\n' % name)
 
         lacking = sorted(set(re.findall(r"undefined symbol: (\S+)", self.try_link(objects, stem).stderr)))
@@ -166,8 +167,8 @@ class Arm:
     def compile(self, source, level, obj):
         """Compile a file as the port's ARM build does: a C file of the port's that hands the game structures with addresses
         in them, another C file, or a file of the game's or a test."""
-        if self.low and source in self.own.GAME_C:
-            done = self.own.game_c(self.compiler.probe, source, Path(obj))
+        if self.low and source in self.link_arm.GAME_C:
+            done = self.link_arm.game_c(self.compiler.probe, source, Path(obj))
         elif source.endswith(".c"):
             done = run(["clang", *self.cc, "-std=gnu11", "-O2", "-ffp-contract=off", "-w", "-fms-extensions", "-Iport/platform",
                         "-I" + ARM, "-include", ARM + "/x86_names.h", "-c", source, "-o", obj])
@@ -202,7 +203,9 @@ def requested_systems(args, compiler, folder):
 
 
 def outcome(test, on, job):
-    """Wait for a run. Return whether it went as it should, its status in words, and what it printed."""
+    """Wait for a run. Return whether it went as it should, its status in words, and what it printed.
+    The status has to be 0 with the port's checks and for a test marked "@without". Otherwise it must not be 0.
+    A test that was not built never went as it should."""
     try:
         done = job.result()
     except Failed as why:

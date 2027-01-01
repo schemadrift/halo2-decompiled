@@ -7,7 +7,7 @@ choose the other. Each part of such an expression is followed through the calls 
 conflict when one writes what the other reads or writes.
 
     python3 port/compat/evaluation_order_test.py            # the whole source, a minute
-    python3 port/compat/evaluation_order_test.py --files src/weapons.cpp
+    python3 port/compat/evaluation_order_test.py --files src/weapons/weapons.cpp
     python3 port/compat/evaluation_order_test.py --list     # the known conflicts too
 
 It reads clang's syntax tree of every game file and builds nothing. Start at check_source. For each file, scan uses Reader
@@ -17,8 +17,9 @@ Memory is told apart by a global's name, a field's name or the type read through
 one: those are in KNOWN, each with its reason. The search is first tried on PLANTED, a small file with known answers, and
 on the two game files of ANSWERED.
 
-The exit status is 0 when clang reads all files, the known answers come out and every conflict is in KNOWN. A scan of the
-whole source must also find every function of KNOWN."""
+The exit status is 0 when clang reads all files in check_source, the known answers come out and every conflict is in
+a function listed in KNOWN. The two preliminary checks ignore clang's exit status. The check accepts every conflict in a listed function, even a new one. A scan of the whole source must also
+find at least one conflict in each listed function."""
 
 import argparse
 import collections
@@ -34,6 +35,8 @@ from pathlib import Path
 from components import components
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.append(str(ROOT / "tools"))
+import source_tree  # noqa: E402
 
 # Conflicts that are none: the function they are in, and which two parts the search takes for the same memory.
 KNOWN = {
@@ -45,7 +48,7 @@ KNOWN = {
 
 # Two places where the source as the console has it does depend on the order. There the port's part of it (GAME_BUILD) writes
 # out the console's order. Without that part the search has to find each: {file: function}.
-ANSWERED = {"src/camera_effects.cpp": "camera_effects_apply_motion", "src/view_projection_and_weather.cpp": "layered_fog_update"}
+ANSWERED = {"camera_effects.cpp": "camera_effects_apply_motion", "view_projection_and_weather.cpp": "layered_fog_update"}
 
 # In each function that begins with wrong_ two parts of an expression conflict, in the others none do. The search has to find
 # just those.
@@ -92,7 +95,7 @@ LOCATION_BRACKET_LIMIT = 60
 QUOTED = re.compile(r"'((?:[^'\\]|\\.)*)'")
 # What a name refers to: its kind, its declaration's address and the name
 NAMED = re.compile(r"(Var|Function|CXXMethod|ParmVar|EnumConstant|Binding) (0x[0-9a-f]+) '([^']*)' '")
-# A field or a method behind -> or a point: the name and its declaration's address. An unnamed union has a type in brackets.
+# Match a field or method after '->' or '.' and the address of its declaration. An unnamed union has a type in brackets.
 MEMBER = re.compile(r" (->|\.)(~?\w+|operator\S+|[^'>]*\)|) ?(0x[0-9a-f]+)")
 CASTS = {"ImplicitCastExpr", "CStyleCastExpr", "ParenExpr", "CXXFunctionalCastExpr", "CXXStaticCastExpr", "ConstantExpr",
          "CXXReinterpretCastExpr", "MaterializeTemporaryExpr", "ExprWithCleanups", "CXXBindTemporaryExpr",
@@ -170,6 +173,14 @@ class Effects:
 
     def __init__(self):
         self.reads, self.writes, self.calls = set(), set(), set()
+
+    def may_write(self):
+        """Count each call as a possible write until its effects are known."""
+        return bool(self.writes or self.calls)
+
+    def has_effects(self):
+        """Return whether the expression reads, writes or calls anything."""
+        return bool(self.reads) or self.may_write()
 
     def add(self, other):
         self.reads |= other.reads
@@ -288,11 +299,9 @@ class Reader:
 
     def note(self, node, what, part_effects):
         """Keep pairs that may conflict once we know what their calls read and write."""
-        for left_effects, right_effects in combinations(part_effects, 2):
-            if ((left_effects.calls or left_effects.writes) and
-                    (right_effects.calls or right_effects.reads or right_effects.writes) or
-                    (right_effects.calls or right_effects.writes) and (left_effects.reads or left_effects.writes)):
-                self.pairs.append((node.file, node.line, self.name, what, left_effects, right_effects))
+        for left, right in combinations(part_effects, 2):
+            if left.has_effects() and right.has_effects() and (left.may_write() or right.may_write()):
+                self.pairs.append((node.file, node.line, self.name, what, left, right))
 
     def callee(self, node):
         """The called function's name, and the object it is called on."""
@@ -501,9 +510,10 @@ def without_headers(text, source):
 
 
 def scan(job):
-    """Read one file. Return its functions' effects, the pairs of parts that may conflict, the classes' bases, the virtual
-    functions, and the file's name if clang refuses it, else None. In a job stand clang's command, the file, and whether to
-    read the functions of its headers too. The results are plain sets, since they come from a process of their own."""
+    """Read one file for its functions' effects and the pairs of parts that may conflict. In a job stand clang's command, the
+    file, and whether to read the functions of its headers too. Return the effects by function, the pairs, the classes'
+    bases, the set of virtual functions, and the file's name if clang refuses it, else None. The effects come back from the
+    worker as frozen sets of reads, writes and calls."""
     command, source, headers = job
     done = subprocess.run(command + ["-Xclang", "-ast-dump"], capture_output=True, text=True, errors="replace")
     declared, functions, pairs = Declarations(done.stdout), {}, []
@@ -515,14 +525,14 @@ def scan(job):
     def sets_of(effects):
         return frozenset(effects.reads), frozenset(effects.writes), frozenset(effects.calls)
     return ({name: sets_of(effects) for name, effects in functions.items()},
-            [(*place, sets_of(left), sets_of(right)) for *place, left, right in pairs],
+            [(*expression, sets_of(left), sets_of(right)) for *expression, left, right in pairs],
             declared.bases, declared.virtual, source if done.returncode else None)
 
 
 def relatives(bases):
     """Return {class: the classes above and below it}, from {class: those it is directly derived from}."""
     found = collections.defaultdict(set)
-    for name in list(bases):
+    for name in bases:
         above, todo = set(), [name]
         while todo:
             for base in bases.get(todo.pop(), ()):
@@ -539,7 +549,7 @@ class Program:
     """The whole program: each function's effects with those of all it calls.
 
     The places of Effects are kept as {owner: names}. There the names are one whole number with a bit for each, since the
-    largest functions reach thousands of them. bit has each name's bit, and names the names in the order of the bits."""
+    largest functions reach thousands of them. self.bit gives the bit of a name, and self.names[i] the name of bit i."""
 
     def __init__(self, functions, bases, virtual):
         self.functions, self.virtual, self.relatives = functions, virtual, relatives(bases)
@@ -596,8 +606,12 @@ class Program:
 
     def add_what_is_called(self):
         """Pass effects up the call graph. A function's own locals cannot affect its callers.
-        In a group whose functions call one another, go round until nothing is added any more."""
-        for group in components(self.edges, lambda name: {called for called, _ in self.edges[name]}):
+        In a group whose functions call one another, or for one that calls itself, go round until nothing is added any more."""
+        def callees(name):
+            return {called for called, _ in self.edges[name]}
+
+        for group in components(self.edges, callees):
+            goes_round = len(group) > 1 or group[0] in callees(group[0])
             grew = True
             while grew:
                 grew = False
@@ -606,7 +620,7 @@ class Program:
                         for side, owner, names in self.call_effects(self.total[name], target, given):
                             if owner is None or owner[0] != "local":
                                 side[owner] = names
-                                grew = len(group) > 1
+                                grew = goes_round
 
     def whole(self, effects):
         """Include calls in an expression's reads and writes, keeping locals shared by its parts."""
@@ -630,7 +644,8 @@ class Program:
 
 
 def join(results):
-    """Put the scans of the files together. Return the number of functions, the number of pairs of parts, and the conflicts
+    """Put the scans of the files together. Return the number of distinct function names, the number of pairs of parts,
+    and the conflicts
     as {(file, line, function, what the expression is): the places that both parts reach}."""
     functions, pairs, bases, virtual = {}, [], collections.defaultdict(set), set()
     for file_functions, file_pairs, file_bases, file_virtual, _ in results:
@@ -642,10 +657,10 @@ def join(results):
         for name, above in file_bases.items():
             bases[name] |= above
     program, conflicts = Program(functions, bases, virtual), {}
-    for *place, left, right in pairs:
+    for *expression, left, right in pairs:
         both = program.shared(left, right)
         if both:
-            conflicts.setdefault(tuple(place), set()).update(both)
+            conflicts.setdefault(tuple(expression), set()).update(both)
     return len(functions), len(pairs), conflicts
 
 
@@ -666,8 +681,9 @@ def shown(places):
 def files_with_every_header(files):
     """Return the files whose scans should include function bodies from headers.
     Every scan reads the declarations in its headers. Pick the file that adds the most
-    uncovered headers each time until all are covered."""
-    named = {}
+    uncovered headers each time until all are covered. Only quoted includes whose names
+    appear in source_tree.by_name() count toward coverage."""
+    named, game_files = {}, source_tree.by_name()
 
     def included(path):
         """The headers a file includes, with those that they do, by their names in the text."""
@@ -675,8 +691,8 @@ def files_with_every_header(files):
             named[path] = set()
             text = Path(path).read_text(errors="replace")
             for h in re.findall(r'^\s*#\s*include\s*"([^"]+)"', text, re.M):
-                if Path("include", h).is_file():
-                    named[path] |= {h} | included("include/" + h)
+                if h in game_files:
+                    named[path] |= {h} | included(game_files[h])
         return named[path]
 
     headers = {file: included(file) for file in files}
@@ -706,7 +722,7 @@ def finds_what_is_planted(command, folder):
 def finds_what_the_port_answers(command, pool):
     """Whether each place of ANSWERED comes up in the console's own form of the source."""
     good = True
-    scans = pool.map(scan, [(command(source, port_parts=False), source, True) for source in ANSWERED])
+    scans = pool.map(scan, [(command(source, port_parts=False), source, True) for source in map(source_tree.path_of, ANSWERED)])
     for (source, function), result in zip(ANSWERED.items(), scans):
         _, _, conflicts = join([result])
         comes_up = any(of_function == function for _, _, of_function, _ in conflicts)
@@ -727,7 +743,7 @@ def check_source(command, pool, files, every_file, list_known):
         print("FAIL: clang does not read %s" % ", ".join(unread))
     functions, pairs, found = join(results)
     new = 0
-    for (file, line, function, what), places in sorted(found.items(), key=lambda conflict: conflict[0]):
+    for (file, line, function, what), places in sorted(found.items()):
         reason = KNOWN.get(function)
         new += reason is None
         if reason is None or list_known:
@@ -747,12 +763,12 @@ def main():
     ap.add_argument("--jobs", type=int, default=6, help="files read at once (default 6)")
     ap.add_argument("--list", action="store_true", help="print the known conflicts too")
     args = ap.parse_args()
-    sys.setrecursionlimit(20000)        # (the tree of a long expression is deep, and the pool's processes inherit this)
+    sys.setrecursionlimit(20000)        # (the tree of a long expression is deep; workers that are forked have this too)
     os.chdir(ROOT)
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(ROOT / "port"))
     import probe
-    files = args.files or sorted(map(str, Path("src").glob("*.cpp")))
+    files = args.files or source_tree.sources()
     with tempfile.TemporaryDirectory() as folder, ProcessPoolExecutor(max(1, args.jobs)) as pool:
         def command(source, port_parts=True):
             return probe.command(probe.settings(no_game_build=not port_parts), source, Path(folder))

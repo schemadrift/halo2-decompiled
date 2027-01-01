@@ -12,8 +12,9 @@ A place where the game's source leans on something the language does not
 promise is one that a compiler may answer another way when it optimises
 more. The checkers (run.py) name such places by the rule that is broken;
 this names what comes of them. The game is played three times: twice on the
-usual build and once on the other level (--game-opt, 2 unless said
-otherwise). Each run writes a line for every tick (host/states.cpp): the random
+usual build, whose game files are not optimized, and once on the other level
+(--game-opt, 2 unless said otherwise). Each run writes a line for every tick
+(host/states.cpp): the random
 seed and a sum of each table of the game's state. What differs between the
 two runs of one build is the clock's or the machine's doing; what differs
 between the two builds and not between those is the compiler's, and the exit
@@ -65,35 +66,43 @@ and over after --levels TICKS.
 With --checked nothing is compared: the same is played once, on a build with
 both checkers of run.py, and their reports are sorted as run.py does. With
 --windows that is the Windows program, with the undefined-behaviour checker
-in its smallest form (undefined.c). --threads does it with the race detector.
+in its smallest form (undefined.c). --threads does it with the race detector,
+on either system's program. As with run.py the exit status is not 0 when
+something was not looked at: no program wrote that it has the detector in it,
+the detector had no room for something, or the game ended before its seconds
+were over and not after the last of --levels.
 
 Each run also writes its whole state once, after the tick --whole names, and
 the words in which the two builds' states differ, and the two runs of one
 build do not, are named by their table, their record and their place in it.
-Where a table parts at an earlier tick, the three runs are played once more
-and their states taken there. The copies of the state are deleted: they hold
+Where a table parts at an earlier tick, the three runs are played again and
+their states taken there, until no table parts before that tick. The copies
+of the state are deleted: they hold
 what the game made of the player's data.
 
 What it leaves, in build/checks/TAG/ (states): first.tsv, again.tsv and
-other.tsv, and summary.txt; and in TAG-checked/ or TAG-checked-windows/ the
-reports, findings.tsv and summary.txt.
+other.tsv, and summary.txt; and in TAG-checked/, or TAG-threads/ with
+--threads, the reports, findings.tsv and summary.txt. For the Windows program
+that folder's name ends in -windows.
+
+Start reading at compared(), which makes the three runs and compares them, or
+at checked(), which makes the one run of --checked. play() makes a single run
+of the comparison.
 """
 
 import argparse
-import importlib.util
 import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 CHECKS = Path(__file__).resolve().parent
 sys.dont_write_bytecode = True
-_spec = importlib.util.spec_from_file_location("port_checks_run", CHECKS / "run.py")
-checks = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(checks)
 if str(CHECKS) not in sys.path:
     sys.path.append(str(CHECKS))
+import run as checks  # noqa: E402
 import states_compare  # noqa: E402
 import states_windows  # noqa: E402
 
@@ -111,10 +120,10 @@ MENUS = CHECKS / "host" / "menus.txt"
 DIFFICULTIES = ("easy", "normal", "heroic", "legendary")
 # --split-screen: for each of the seven types of game the row of the map it is played on, across the list
 MAPS = (1, 2, 4, 6, 8, 10, 11)
-SECONDS = 300
-WHOLE = 5700
-RUNS = (("first", False), ("again", False), ("other", True))
-PLAYERS = "2"                       # the level of a player's program (port/link/player_folder.py)
+SECONDS = 300       # how long a run may last, unless --seconds after the -- says otherwise
+WHOLE = 5700        # the tick after which a run writes its whole state, unless --whole says otherwise
+RUNS = (("first", False), ("again", False), ("other", True))    # each run's name, and whether it is on the other build
+PLAYERS_GAME_OPT = "2"              # the level of a player's program (port/link/player_folder.py)
 PLAIN_FLOATS = "-DPORT_PLAIN_FLOATS"    # port/compat/float_unit.py leaves a file with this word to clang
 
 
@@ -156,6 +165,11 @@ def play_settings(args):
     return told
 
 
+def states_file(args, name):
+    """The file that the run of this name writes its lines to."""
+    return checks.OUT / args.tag / (name + ".tsv")
+
+
 def play_words(args, name, rest):
     """What port/play/run.py is told of one play, whichever build it is played on."""
     words = ["--script", menus(args), "--no-trace", "--graphics", "software"] if args.play else list(PLAY)
@@ -166,22 +180,22 @@ def play_words(args, name, rest):
     words += ["--xbe", args.xbe] if args.xbe else []
     # (Few frames are drawn: the states are what is looked at. Under both checkers a busy PC may need longer than a second for
     # one, and with one due each second every tick would be drawn)
-    states = checks.OUT / args.tag / (name + ".tsv")
-    words += ["--env", "HALO2_PORT_CHECKS_STATES=%s" % states]
+    words += ["--env", "HALO2_PORT_CHECKS_STATES=%s" % states_file(args, name)]
     words += ["--env", "HALO2_PORT_DRAW_FRAMES=%s" % ("10s" if args.checked else "1s")]
     words += [word for setting in play_settings(args).items() for word in ("--env", "%s=%s" % setting)]
     return words + list(rest)
 
 
 def environment(override="# +-Wno-unused-command-line-argument"):
-    """The environment of a build whose linker puts the functions of host/states.cpp in front of the game's."""
+    """The environment of a build whose linker puts the functions of host/states.cpp in front of the game's. override: the
+    other words for the compiler's driver, in the form that run.py's settings() gives them."""
     wraps = ["+-Wl,--wrap=" + checks.link_name(n) for n in NAMES]
     return dict(os.environ, **{checks.OVERRIDE_SETTING: " ".join([override] + wraps)})
 
 
 def run_command(args, name, other, rest):
     """One run, of the usual build or of the other one: (port/play/run.py's command, its environment)."""
-    game_opt, flags = (args.game_opt, list(args.flag)) if other else (PLAYERS if args.rounded else "0", [])
+    game_opt, flags = (args.game_opt, list(args.flag)) if other else (PLAYERS_GAME_OPT if args.rounded else "0", [])
     tag = args.tag + ("-" + game_opt if other or args.rounded else "") + ("-flags" if flags else "") + (
         "-rounded" if args.rounded else "")
     if game_opt != "0" and not args.rounded:
@@ -200,33 +214,41 @@ def checked_folder(args):
 
 def windows_image(args, tag):
     """The player's Windows program with host/states.cpp in it."""
-    return states_windows.program(tag, SOURCE, NAMES, ["--jobs", args.jobs, "--game-opt", PLAYERS])
+    return states_windows.program(tag, SOURCE, NAMES, ["--jobs", args.jobs, "--game-opt", PLAYERS_GAME_OPT])
 
 
 def checked_windows_image(args):
-    """The same with the undefined-behaviour checker in its smallest form."""
-    options, env = checks.minimal_link()
+    """A Windows program with host/states.cpp and a checker in it: the undefined-behavior checker in its smallest form, or
+    the race detector with --threads."""
+    options, env = checks.windows_link(args.threads)
     # (the source has one function in two files, once marked inline; with nothing put into its callers both are there)
     return states_windows.program(checked_folder(args).name, SOURCE, NAMES, ["--jobs", args.jobs] + options, env,
                                   ["/FORCE:MULTIPLE"])
 
 
-def windows_settings(args, name, rest, drives, whole=None):
-    """What the Windows program is told of one play: the same as port/play/run.py of a Linux one, whose words behind the --
-    can only be another script and its seconds. whole: the tick its whole state is written at."""
+def windows_asked(args, rest):
+    """The words after the -- for a Windows program, which can only be another script and its seconds."""
     asked = argparse.ArgumentParser(prog="states.py --windows: what follows --")
     asked.add_argument("--script", default=menus(args))
     asked.add_argument("--seconds", type=int, default=SECONDS)
-    asked = asked.parse_args(rest)
+    return asked.parse_args(rest)
+
+
+def windows_settings(args, name, rest, drives, whole=None):
+    """What the Windows program is told of one play: the same as port/play/run.py of a Linux one. whole: the tick its whole
+    state is written at."""
+    asked = windows_asked(args, rest)
     script = asked.script if os.path.isfile(asked.script) else checks.PLAY.parent / "scripts" / (asked.script + ".txt")
     told = states_windows.settings(script, asked.seconds, drives, args.data, args.xbe)
     told.update(play_settings(args), HALO2_PORT_DRAW_FRAMES="1s")
-    told["HALO2_PORT_CHECKS_STATES"] = states_windows.wine_path(checks.OUT / args.tag / (name + ".tsv"))
+    told["HALO2_PORT_CHECKS_STATES"] = states_windows.wine_path(states_file(args, name))
     if whole is not None:
         told["HALO2_PORT_CHECKS_STATES_DUMP"] = str(whole)
-    if args.checked:
+    if args.threads:
+        told[checks.RACES_SETTING] = states_windows.wine_path(checked_folder(args) / "log")
+    elif args.checked:
         told["HALO2_PORT_CHECKS_REPORTS"] = states_windows.wine_path(checked_folder(args) / "log.windows")
-        told["WINEDEBUG"] = "warn+heap"     # marked bytes behind each block, which undefined.c has looked at
+        told["WINEDEBUG"] = "warn+heap"     # marked bytes after each block, which undefined.c has looked at
     return told
 
 
@@ -241,31 +263,41 @@ def checked_command(args, rest):
     found = checks.settings(threads=True) if args.threads else checks.settings(address=True, undefined=checks.UNDEFINED_DEFAULT)
     folder = checked_folder(args)
     build = argparse.Namespace(tag=folder.name, name=folder.name, jobs=args.jobs)
-    cmd, _ = checks.play_command(build, found, folder, play_words(args, "checked", rest))
+    cmd = checks.play_command(build, found, folder, play_words(args, "checked", rest))
     return cmd, environment(found["override"])
 
 
 def checked(args, rest):
-    """Plays once under the checkers; the status is run.py's: 1 when a finding is new."""
+    """Plays once under the checkers and has their reports sorted. Returns the play's own status when that is not 0, else 1
+    when a finding is new or something was not looked at, and 0 otherwise."""
     folder, program_map = checked_folder(args), None
     folder.mkdir(parents=True, exist_ok=True)
     checks.clear_reports(folder)
     if args.windows:
         image = checked_windows_image(args)
-        program_map = image.with_suffix(".map")
+        program_map = None if args.threads else image.with_suffix(".map")    # (races.c's log names its program)
         with open(folder / "run.log", "w") as log:
+            began = time.monotonic()
             status = windows_play(args, "checked-windows", rest, image, log)
+        came, ended = states_windows.how_it_ended(status, time.monotonic() - began, windows_asked(args, rest).seconds,
+                                                  bool(args.levels))
     else:
         cmd, env = checked_command(args, rest)
-        status = subprocess.run(cmd, cwd=checks.ROOT, env=env).returncode
-    new = checks.reports.report(folder, sorted(folder.glob("log.*")), program_map=program_map)
-    return status or min(1, new)
+        status, came, ended = checks.play(cmd, env, bool(args.levels))
+    logs = sorted(folder.glob("log.*"))
+    new = checks.reports.report(folder, logs, program_map=program_map)
+    # (races.c begins a log in each program that it is in; the other checkers write one only where they find something)
+    if args.threads and not logs:
+        print(checks.NOT_LOOKED_AT)
+        return status or 1
+    not_clean = checks.say_not_clean(logs, came, ended)
+    return status or (1 if new or not_clean else 0)
 
 
 def play(args, name, other, rest, whole):
     """One run of the comparison, on the usual build or on the other one: its lines."""
     out, windows = checks.OUT / args.tag, other and args.windows
-    path = out / (name + ".tsv")
+    path = states_file(args, name)
     path.unlink(missing_ok=True)
     image = windows_image(args, args.tag + "-windows") if windows else None
     print("states: the run %s, on the %s" % (name, "usual build" if not other else "Windows program" if windows else
@@ -284,7 +316,8 @@ def play(args, name, other, rest, whole):
 
 def compared(args, rest):
     """Plays the two builds and compares them; the status is 1 when a table differs between the builds alone. Where one
-    parts before the tick at which the whole states are written, all are played once more with the states of that tick."""
+    parts before the tick at which the whole states are written, all are played again with the states of that tick,
+    until none parts before it."""
     out, at = checks.OUT / args.tag, args.whole
     wholes = [out / (name + ".tsv.state") for name in ("first", "other", "again")]
     lines, own = [], {}
@@ -348,16 +381,15 @@ def command_line():
                     "game files (repeatable)")
     ap.add_argument("--data", default=os.environ.get("HALO2_PORT_DRIVE_D"), help="the player's game data")
     ap.add_argument("--xbe", default=os.environ.get("HALO2_PORT_XBE"), help="the player's own executable")
-    ap.add_argument("--tag", default="states", help="the usual build's folder under build/port (states; the other "
-                    "one's has -LEVEL behind it, and -flags, and with --rounded both have), and the runs' under build/checks")
+    ap.add_argument("--tag", default="states", help="folder name under build/port and build/checks (default states). "
+                    "The other build adds -LEVEL and, with --flag, -flags. With --rounded both builds add "
+                    "their level and end in -rounded")
     ap.add_argument("--jobs", type=int, default=6, help="files compiled at once (6)")
     return ap
 
 
 def settled(ap, args):
     """The options with what follows from them; ends the program with a word on two that do not go together."""
-    if args.threads and args.windows:
-        ap.error("--threads: for the Linux program")
     args.checked = args.checked or args.threads
     if args.windows and (args.game_opt or args.flag):
         ap.error("--windows: both programs are the player's, at one level and with no --flag")
@@ -376,8 +408,8 @@ def settled(ap, args):
             ap.error("%s takes two files, or three" % option)
     args.rounded = args.rounded or args.windows
     args.play = args.play or (4 if args.split_screen else 0)
-    args.game_opt = args.game_opt or (PLAYERS if args.windows else "1" if args.rounded else "2")
-    if args.game_opt == (PLAYERS if args.rounded else "0") and not args.flag and not args.windows and not args.checked:
+    args.game_opt = args.game_opt or (PLAYERS_GAME_OPT if args.windows else "1" if args.rounded else "2")
+    if args.game_opt == (PLAYERS_GAME_OPT if args.rounded else "0") and not args.flag and not args.windows and not args.checked:
         ap.error("--game-opt %s without a --flag is the usual build" % args.game_opt)
     if args.rounded and args.game_opt == "0":
         ap.error("--rounded: a build without optimisation has no roundings of the console's")

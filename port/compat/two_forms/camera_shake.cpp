@@ -2,7 +2,7 @@
 // With GAME_BUILD on, the angles share one random draw and the offsets share another.
 // @part a differ: the camera shake
 
-#include "../../../src/camera_effects.cpp"
+#include "../../../src/effects/camera_effects.cpp"
 #include "numbers.h"
 
 static s_camera_effects_globals port_effects;
@@ -29,7 +29,9 @@ int __fastcall matrix4x3_concatenate(transform4x3f const *, transform4x3f const 
 	return 0;
 }
 
-/* The console uses the third draw of each group for all three components. */
+/* Advance the seed three times and return the bits of the third draw
+   scaled to the range from -1 to 1. The console uses this draw for
+   all three components of the group. */
 static long port_shake_draw(void)
 {
 	port_step();
@@ -41,11 +43,11 @@ static void port_test(void)
 {
 	transform4x3f matrix = port_zero_transform;
 
-	port_effects.flags = k_camera_shake_active_flag;
+	port_effects.shake_flags = k_camera_shake_active_flag;
 	*(real *)&port_effects.shake_strength = 1.0f;
 	port_effects.shake_angles[0] = port_effects.shake_angles[1] = port_effects.shake_angles[2] = 1.0f;
 	port_effects.shake_distance.x = port_effects.shake_distance.y = port_effects.shake_distance.z = 1.0f;
-	port_random.seed = port_seed;
+	port_random.local_seed = port_seed;
 	for (int i = 0; i < 1000; i++)
 	{
 		camera_effects_apply_motion(0, &matrix);
@@ -57,6 +59,6 @@ static void port_test(void)
 			port_put('a', true, angle, port_bits(port_angles[j]));
 			port_put('a', true, offset, port_bits(coordinates[j]));
 		}
-		port_put('a', true, (long)port_seed, (long)port_random.seed);
+		port_put('a', true, (long)port_seed, (long)port_random.local_seed);
 	}
 }

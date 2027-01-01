@@ -1,19 +1,19 @@
 /* port/graphics/vulkan/like_draws.h: whether a draw goes on in the command before
-   it, what a draw that writes no colour may leave out, and a draw's states as a
+   it, what a draw that writes no color may leave out, and a draw's states as a
    pipeline's key.
    Part of graphics_vulkan.c. */
 
-/* Can this draw extend the pending command (commands.h)? Its vertices
-   must immediately follow the pending ones in the buffer. The render pass,
+/* Can this draw extend the pending command (commands.h)? Its corners, or their
+   numbers in shared and chip, must immediately follow the pending ones in the buffer. The render pass,
    recorded state, texture views, samplers and uniform data must all match. */
 static int port_vk_held_takes(VkPipeline pipeline, VkRect2D const *scissor, float const blend[4],
 	uint32_t const stencil[3], struct port_vulkan_image const *image, struct port_vulkan_image const *depth,
-	struct port_vulkan_texture *const textures[], VkSampler const samplers[], uint32_t first_vertex)
+	struct port_vulkan_texture *const textures[], VkSampler const samplers[], uint32_t first, size_t bytes)
 {
 	int stage;
 	if (!port_vk_held.count || !port_vk_merging ||
-		port_vk_open_colour != image || port_vk_open_depth != depth ||
-		first_vertex != port_vk_held.first + port_vk_held.count ||
+		port_vk_open_color != image || port_vk_open_depth != depth ||
+		first != port_vk_held.first + port_vk_held.count ||
 		!port_vk_kept_state.pipeline_set || port_vk_kept_state.pipeline != pipeline ||
 		!port_vk_kept_state.view_set || memcmp(&port_vk_kept_state.scissor, scissor, sizeof(*scissor)) != 0 ||
 		!port_vk_kept_state.blend_set || memcmp(port_vk_kept_state.blend, blend, 4 * sizeof(float)) != 0 ||
@@ -23,16 +23,15 @@ static int port_vk_held_takes(VkPipeline pipeline, VkRect2D const *scissor, floa
 		if (port_vk_held.views[stage] != (textures[stage] ? textures[stage]->view : VK_NULL_HANDLE) ||
 			port_vk_held.samplers[stage] != samplers[stage])
 			return 0;
-	return memcmp(port_vk_uniforms[0], port_vk_uniforms[1], sizeof(port_vk_uniforms[0])) == 0;
+	return memcmp(port_vk_uniforms[0], port_vk_uniforms[1], bytes) == 0;
 }
 
-/* Copies the pixel state and disables work unnecessary for a depth-only pass. Blending has no effect.
+/* Disables work unnecessary for a depth-only pass. Blending has no effect.
    Keeps the pixel program and texture reads when an alpha test or alpha kill can
    discard a pixel before it updates depth or stencil. */
-static void port_vk_reduce(struct port_pixel_state const *pixel, struct port_pixel_state *reduced)
+static void port_vk_reduce(struct port_pixel_state *reduced)
 {
 	int stage;
-	*reduced = *pixel;
 	reduced->blend = 0;
 	if (!reduced->alpha_test && !reduced->kill)
 	{
@@ -41,15 +40,6 @@ static void port_vk_reduce(struct port_pixel_state const *pixel, struct port_pix
 		for (stage = 0; stage < PORT_TEXTURE_STAGES; stage++)
 			reduced->samplers[stage].on = 0;
 	}
-}
-
-enum { PORT_VK_PROJECT_2D = 1, PORT_VK_PROJECT_3D = 2 };
-
-/* the texture modes that read a texel */
-static int port_vk_mode_reads(DWORD mode)
-{
-	return mode == PORT_VK_PROJECT_2D || mode == PORT_VK_PROJECT_3D || mode == PORT_VK_BUMP_ENV_MAP ||
-		port_pixel_mode_looks_up(mode);
 }
 
 /* Build the pipeline key for a PORT_VK_PASS_* pass, leaving the shader for the caller.

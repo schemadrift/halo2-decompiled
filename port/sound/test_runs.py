@@ -5,6 +5,10 @@ from pathlib import Path
 import re
 import subprocess
 
+FRAMES_PER_SECOND = 48000
+FRAMES_PER_MS = FRAMES_PER_SECOND // 1000
+STEREO_FRAME_BYTES = 4  # two 16-bit samples
+
 # The mixer only copies a block into the queue. Allow for scheduling delays on a busy machine:
 # one slow write per hundred, or per thousand in the minute-long test, with at least one allowed.
 # A write that reaches LONGEST_WRITE_EVER_US could mean the mixer waits for a stalled host (test_queue.py).
@@ -31,7 +35,7 @@ def wrapped_product_modulo(i, step, modulus):
 def numbered(count):
     """Return COUNT stereo frames as bytes. The left sample holds the low 15 bits of the frame
     number and the right sample holds the rest. Numbering starts at zero."""
-    samples = array.array("h", bytes(4 * count))
+    samples = array.array("h", bytes(STEREO_FRAME_BYTES * count))
     samples[0::2] = array.array("h", (i & 0x7fff for i in range(count)))
     samples[1::2] = array.array("h", (i >> 15 for i in range(count)))
     return samples.tobytes()
@@ -40,8 +44,9 @@ def numbered(count):
 def first_difference(data, wanted):
     """Return the index of the first differing four-byte stereo frame.
     If all shared frames match, return the shorter stream's frame count."""
-    return next((i // 4 for i in range(0, min(len(data), len(wanted)), 4) if data[i:i + 4] != wanted[i:i + 4]),
-                min(len(data), len(wanted)) // 4)
+    size = STEREO_FRAME_BYTES
+    shared = min(len(data), len(wanted))
+    return next((i // size for i in range(0, shared, size) if data[i:i + size] != wanted[i:i + size]), shared // size)
 
 
 class OutputRun:
@@ -74,7 +79,7 @@ class OutputRun:
         return [left + (right << 15) for left, right in zip(samples[0::2], samples[1::2])]
 
     def value(self, key):
-        """The words behind KEY in the line that begins with it"""
+        """Return the words after KEY on the first line that starts with KEY and a space, or None if no line matches."""
         line = next((line for line in self.stdout if line.startswith(key + " ")), None)
         return line.split()[1:] if line else None
 
@@ -90,22 +95,26 @@ class OutputRun:
         return [line for line in self.calls if line.split(" ")[0] not in NOT_IN_PLAIN_CALLS]
 
     def counts(self, kind):
-        """(underruns, dropped frames) by the output's first matching line, omitted when both are nothing"""
+        """Return (underruns, dropped frames) from the first line that gives them for the output KIND.
+        Return (0, 0) without such a line: the output prints none when both are zero."""
         for line in self.stderr:
             match = re.fullmatch(rf"sound: {kind} output: (\d+) underruns, (\d+) frames dropped", line)
             if match:
                 return int(match[1]), int(match[2])
         return 0, 0
 
+    @staticmethod
+    def no_frame_was_lost(line, kind=r"\w+"):
+        """Whether a line tells of underruns that lost no frame, on the output KIND or on any."""
+        return re.fullmatch(rf"sound: {kind} output: \d+ underruns, 0 frames dropped", line) is not None
+
     def has_unexpected_messages(self, kind):
         """Return True for any message except KIND's underrun counts with zero dropped frames."""
-        return any(not re.fullmatch(rf"sound: {kind} output: \d+ underruns, 0 frames dropped", line)
-                   for line in self.stderr)
+        return any(not self.no_frame_was_lost(line, kind) for line in self.stderr)
 
     def said(self):
         """The lines it said, but for a busy machine's underruns that lost no frame"""
-        return [line for line in self.stderr
-                if not re.fullmatch(r"sound: \w+ output: \d+ underruns, 0 frames dropped", line)]
+        return [line for line in self.stderr if not self.no_frame_was_lost(line)]
 
     def write_problems(self, a_thousand=False):
         """Return problems with the mixer's write times or a missing or incomplete WRITES line.
@@ -113,9 +122,10 @@ class OutputRun:
         Allow one slow write per hundred, or per thousand if A_THOUSAND is true. Always allow at least one.
         A write that reaches LONGEST_WRITE_EVER_US always fails the check.
         """
-        if len(self.value("WRITES") or ()) != 3:
+        writes = self.value("WRITES")
+        if not writes or len(writes) != 3:
             return ["no WRITES line"]
-        count, longest, slow = map(int, self.value("WRITES"))
+        count, longest, slow = map(int, writes)
         problems = []
         if slow > max(1, count // (1000 if a_thousand else 100)):
             problems.append(f"{slow} of {count} writes over {LONGEST_WRITE_US // 1000} ms")
@@ -124,28 +134,31 @@ class OutputRun:
         return problems
 
     def write_text(self):
-        """The same in words, for a check's label"""
+        """The longest write and the number of slow ones in words, for a check's label"""
         count, longest, slow = self.value("WRITES") or ("0", "?", "0")
         return f"longest write {longest} us" + (
             f", {slow} of {count} over {LONGEST_WRITE_US // 1000} ms" if slow != "0" else "")
 
     def pace_problems(self, devices=1):
-        """Whether each of the run's devices gave its frames their time (PACE_SPARE_US)"""
+        """Return a problem unless each of the run's DEVICES gave its frames their time to within PACE_SPARE_US.
+        An empty list means that all of them did."""
         paces = [tuple(map(int, line.split()[1:])) for line in self.calls if line.startswith("pace ")]
-        if len(paces) != devices or any(abs(us - frames * 1000000 / 48000) > PACE_SPARE_US for frames, us in paces):
+        if len(paces) != devices or any(abs(us - frames * 1000000 / FRAMES_PER_SECOND) > PACE_SPARE_US for frames, us in paces):
             return [f"the stand-in's pace (frames, microseconds): {paces[:4]}"]
         return []
 
 
 def hold_up_problems(spells):
-    """Dry spells that are more than a busy machine's"""
+    """Return the problems with dry spells that a busy machine does not explain.
+    These are spells of LONGEST_HOLD_UP_US or more, and a total of HOLD_UPS_TOTAL_US or more."""
     problems = []
     long_ones = [spell for spell in spells if spell[0] >= LONGEST_HOLD_UP_US]
     if long_ones:
         problems.append(f"dry spells of {LONGEST_HOLD_UP_US // 1000} ms or more (us, frames, since the write "
                         f"before, in hand): {long_ones[:5]}")
-    if sum(spell[0] for spell in spells) >= HOLD_UPS_TOTAL_US:
-        problems.append(f"{len(spells)} dry spells, {sum(spell[0] for spell in spells)} us in all: {spells[:5]}")
+    total_us = sum(spell[0] for spell in spells)
+    if total_us >= HOLD_UPS_TOTAL_US:
+        problems.append(f"{len(spells)} dry spells, {total_us} us in all: {spells[:5]}")
     return problems
 
 
@@ -226,7 +239,11 @@ class Checks:
         If nothing fails in LATER, also clear earlier failures that have no matching check in LATER.
         This includes an exception that ends the earlier run but does not recur."""
         for key, (line, good) in list(self.results.items()):
-            if not good and later.results.get(key, ("", not later.failed))[1]:
+            if good:
+                continue
+            result = later.results.get(key)
+            passed = result[1] if result is not None else not later.failed
+            if passed:
                 del self.results[key]
                 self.again.append(f"{self.title}: run again after a hold-up of {held_up * 1000:.0f} ms: {line}")
         for key, result in later.results.items():

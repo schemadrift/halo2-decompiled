@@ -1,16 +1,25 @@
 /* port/window/window_player.c: the player's keyboard and mouse on their way into
-   the game. The game reads gamepads and nothing else, so they are one, in a port
-   of the runtime's (port/runtime/host_input.h). Which key drives what on it is
+   the game. The keyboard and mouse act as one gamepad in a port of the runtime's
+   (port/runtime/host_input.h). With direct mouse aiming, the game also reads the
+   mouse's turn separately. Which key drives what on it is
    the map's (window_map.c); this file has what a key, a button, the wheel and the
-   mouse do over time:
+   mouse do over time. It also takes the keys that switch the full screen, and it
+   captures the mouse while the window has the focus, where the setting allows that.
 
-   - a key held is a button at its end, a bit, or a stick pushed to one side;
-   - the mouse's speed is the right stick, from just past the game's own dead zone
-     on, so the slowest motion already turns; or, with
+   Start at port_window_give_state, which builds one state of the gamepad and gives it
+   to the runtime. The input comes in at port_window_key, port_window_button,
+   port_window_moved and port_window_wheel. The rules:
+
+   - a key held is an analog button pressed all the way, a digital button, or a stick
+     pushed to one side. The walk key limits how far keys push the left stick;
+   - the mouse's speed sets the right stick's travel beyond the game's own dead
+     zone. Very slow motion can round down to zero. With
      HALO2_PORT_WINDOW_MOUSE_AIM=1, its motion is an angle that the view turns by
      (port_window_mouse_turn, for mouse_look.cpp);
-   - a tap shorter than a frame still reaches one of the game's reads, and the
-     second of two after the game sees the key up (port_window_pressed);
+   - a tap shorter than a frame can wait for a read. The window shows the
+     key up between two queued presses. A short timed release can merge
+     two taps (port_window_pressed). If the last known read was more than
+     a second ago, port_window_show keeps at most one waiting press per key;
    - while game time runs, a button state stays for two reads and until the
      update count changes after the second read. A picture may have no update.
      The wait ends after 0.1 seconds even if no update comes (port_window_kept);
@@ -28,36 +37,38 @@
 #include <string.h>
 
 #include "window_parts.h"
+#include "crouch.h"
 
 /* what a runtime may be without: null there */
 extern __typeof__(port_gamepad_away) port_gamepad_away __attribute__((weak));
 extern __typeof__(port_gamepad_forgotten) port_gamepad_forgotten __attribute__((weak));
 extern __typeof__(port_gamepad_lend) port_gamepad_lend __attribute__((weak));
+extern __typeof__(port_gamepad_release_keys) port_gamepad_release_keys __attribute__((weak));
 extern __typeof__(port_gamepad_seat) port_gamepad_seat __attribute__((weak));
 
 /* keys the window takes for itself (USB HID usages): F11, which a setting can
    change, and Enter and the keypad's Enter with one of the two Alt keys */
 #define PORT_WINDOW_F11 68
 #define PORT_WINDOW_ENTER 40
+#define PORT_WINDOW_ESCAPE 41
 #define PORT_WINDOW_KEYPAD_ENTER 88
 #define PORT_WINDOW_LEFT_ALT 226
 #define PORT_WINDOW_RIGHT_ALT 230
-/* the mouse's buttons, which stand behind the keys in the list of presses */
+/* Mouse buttons follow the keys in the presses array. */
 #define PORT_WINDOW_BUTTONS 8
 #define PORT_WINDOW_PRESSES (PORT_WINDOW_KEYS + PORT_WINDOW_BUTTONS)
 #define PORT_WINDOW_WHEEL_LIMIT 4 /* most notches waiting in either direction */
-/* the game's own dead zone of a thumbstick, on each axis (input_gamepads.cpp,
-   input_thumbstick_dead_zone) */
-#define PORT_WINDOW_DEAD_ZONE 9000
 #define PORT_WINDOW_MIN_STICK 1e-6 /* smallest fraction of travel accepted for walking or mouse motion */
-/* the mouse's speed, in pixels a second, that takes the stick to its end at
-   sensitivity 1, and the shortest time a speed is taken over (seconds) */
+/* the mouse's speed, in reported units per second, that takes the stick to its
+   end at sensitivity 1, and the shortest time a speed is taken over (seconds).
+   The Windows backend passes on raw relative counts and converts absolute positions to motion in pixels. */
 #define PORT_WINDOW_FULL_SPEED 1000.0
 #define PORT_WINDOW_SAMPLE 0.008
-/* what a pixel of the mouse's motion turns the view by at sensitivity 1, where the
-   mouse aims itself: a twentieth of a degree, in radians */
+/* the turn per reported unit of mouse motion at sensitivity 1, where the mouse
+   aims itself, before the game scales it. A twentieth of a degree, in radians. */
 #define PORT_WINDOW_TURN (0.05 * 3.14159265358979 / 180.0)
-/* a key up for less than this was not let go (milliseconds; port_window_pressed) */
+/* Ignore a shorter release between timed presses if the previous press still
+   counts or waits (milliseconds, port_window_pressed). */
 #define PORT_WINDOW_GAP 33
 /* what a read had is kept for an update no longer than this (seconds): the updates
    come 30 times a second, and a game that has none for longer is doing something
@@ -72,8 +83,9 @@ extern __typeof__(port_gamepad_seat) port_gamepad_seat __attribute__((weak));
 #define PORT_WINDOW_ALL_PORTS ((1u << (PORT_WINDOW_FOURTH + 1)) - 1u)
 static const char port_window_shares[] = "four gamepads are plugged in: the last one and the keyboard are one player's";
 
-/* A hand-over gives the runtime a gamepad state for the game to read.
-   Keep the last state the game read until an update sees it (port_window_kept). */
+/* What the game's last reads had of a key, a mouse button or the wheel. It is kept
+   until an update of the game sees it (port_window_kept). In this file a hand-over
+   gives the runtime a gamepad state for the game to read. */
 struct port_window_keep
 {
 	unsigned char shown; /* down or up; the wheel's direction */
@@ -86,9 +98,10 @@ struct port_window_keep
 struct port_window_press
 {
 	struct port_window_keep keep;
-	unsigned let_go;       /* the system's time when it last came up, where */
-	unsigned char timed;   /* that is known */
+	unsigned let_go;       /* the system's time when it last came up (milliseconds) */
+	unsigned char timed;   /* whether let_go is known */
 	unsigned char held;    /* as the player has it now */
+	unsigned char blocked; /* held across a change of map, until released */
 	unsigned char waiting; /* presses the game has not had yet, two at most */
 	unsigned char given;   /* as the game's last read had it */
 	unsigned char shown;   /* as the last hand-over has it */
@@ -102,12 +115,19 @@ static struct
 	/* the settings: the map, the key for full screen, the mouse's sensitivity,
 	   whether it may be captured and whether it aims itself, and how far the walk
 	   key lets the left stick go (above 0, up to 1) */
-	struct port_window_map map;
-	unsigned fullscreen_key;
+	struct port_window_map map, menu;
+	int screen;
+	double play_until; /* a report of play expires after half a second */
+	int uses_actions, actions_current;
+	struct port_window_actions actions;
+	int crouching; /* left stick button on the last read */
+	unsigned fullscreen_key, look_key;
 	int may_capture, mouse_aims;
-	double sensitivity, walk;
+	double sensitivity, zoom_factor, walk;
+	int zoomed_controller; /* whose mouse pushes the right stick while zoomed, or -1 */
 	/* the gamepad's port (-1: none), a gamepad script's port (-1: none), and
-	   whether a gamepad of the PC shares the keyboard's port */
+	   whether the keyboard shares its port with a gamepad of the PC, which need
+	   not be plugged in */
 	int port, script_port, beside;
 	/* the window's focus, now and ever; the mouse's capture, asked for and had; and
 	   whether the window is closed: nothing changes any more */
@@ -123,21 +143,23 @@ static struct
 	int message_timed;
 	/* the wheel: the notches waiting (up positive), and the one being given: its
 	   direction, and the reads left with its button down and then up */
-	int wheel_waiting, wheel_direction, wheel_down_left, wheel_up_left;
+	int wheel_waiting, wheel_direction, wheel_reads_down, wheel_reads_up;
 	struct port_window_keep wheel_keep;
 	/* the mouse as a stick: its motion since the last sample, when that was, and
 	   the speed then, as a part of the stick's travel (y down) */
-	double motion_x, motion_y, sampled, speed_x, speed_y;
-	/* and as a turn: its motion since the game's last read, and that read's turn
-	   until the game has taken it (in pixels) */
+	double motion_x, motion_y, sampled_at, speed_x, speed_y;
+	/* and as a turn, in reported mouse units. Each before-read callback replaces
+	   the turn with the accumulated motion. Taking the turn clears it.
+	   Releasing all input clears both the motion and the turn. */
 	double moved_x, moved_y, turn_x, turn_y;
-	/* the last hand-over was one that the game read at once; when the game was last
-	   known to read, and when its last read of this port was; and how often the
-	   runtime had forgotten the presses that were over (port_window_forget) */
+	/* whether the last hand-over came from the before-read callback, when the
+	   window last counted a read, when that callback last supplied this port's
+	   state, and how often the runtime cleared pending presses (port_window_forget) */
 	int given_to_read;
 	double game_read_at, port_read_at;
 	unsigned forgotten;
-} port_window_player = {.port = -1, .script_port = -1};
+} port_window_player = {.port = -1, .script_port = -1, .screen = PORT_WINDOW_PLAY,
+	.zoomed_controller = -1, .look_key = PORT_WINDOW_KEYS};
 
 /* ---- settings ---- */
 
@@ -157,29 +179,42 @@ static double port_window_ask_number(const char *name, double low, double high, 
 	return usual;
 }
 
-static unsigned port_window_ask_fullscreen_key(void)
+static unsigned port_window_ask_key(const char *name, unsigned usual, const char *warning)
 {
-	const char *value = port_window_setting("HALO2_PORT_WINDOW_FULLSCREEN_KEY");
+	const char *value = port_window_setting(name);
 	struct port_window_input key;
 	if (!value)
-		return PORT_WINDOW_F11;
+		return usual;
 	if (port_window_named(value, strlen(value), "none"))
-		return PORT_WINDOW_KEYS; /* no key has this number; Alt and Enter still switch */
+		return PORT_WINDOW_KEYS; /* no key has this number */
 	if (port_window_input_named(value, strlen(value), &key) && key.kind == PORT_WINDOW_KEY)
 		return key.code;
-	port_window_note("HALO2_PORT_WINDOW_FULLSCREEN_KEY names no key (a key's name as in a map, or none); the key is F11");
-	return PORT_WINDOW_F11;
+	port_window_note(warning);
+	return usual;
 }
+
+/* Whether the window may hold the mouse's pointer. A phone has none. */
+#ifdef __ANDROID__
+static int port_window_ask_capture(void) { return 0; }
+#else
+static int port_window_ask_capture(void)
+{
+	const char *capture = port_window_setting("HALO2_PORT_WINDOW_CAPTURE");
+	return !(capture && strcmp(capture, "0") == 0);
+}
+#endif
 
 void port_window_player_ask(void)
 {
-#ifndef __ANDROID__ /* a phone has no pointer to hold */
-	const char *capture = port_window_setting("HALO2_PORT_WINDOW_CAPTURE");
-	port_window_player.may_capture = !(capture && strcmp(capture, "0") == 0);
-#endif
-	port_window_player.fullscreen_key = port_window_ask_fullscreen_key();
+	port_window_player.may_capture = port_window_ask_capture();
+	port_window_player.fullscreen_key = port_window_ask_key("HALO2_PORT_WINDOW_FULLSCREEN_KEY", PORT_WINDOW_F11,
+		"HALO2_PORT_WINDOW_FULLSCREEN_KEY names no key (a key's name as in a map, or none); the key is F11");
+	port_window_player.look_key = port_window_ask_key("HALO2_PORT_LOOK_KEY", PORT_WINDOW_KEYS,
+		"HALO2_PORT_LOOK_KEY names no keyboard key. Use a key name from the map, such as f9.");
 	port_window_player.sensitivity = port_window_ask_number("HALO2_PORT_WINDOW_MOUSE", 0.0, 100.0, 1.0,
 		"HALO2_PORT_WINDOW_MOUSE is not a number from 0 to 100; the mouse's sensitivity is 1");
+	port_window_player.zoom_factor = port_window_ask_number("HALO2_PORT_WINDOW_MOUSE_ZOOM", 0.1, 10.0, 1.0,
+		"HALO2_PORT_WINDOW_MOUSE_ZOOM must be from 0.1 to 10. The zoom factor for the mouse is 1");
 	port_window_player.mouse_aims = port_window_setting_is_on("HALO2_PORT_WINDOW_MOUSE_AIM", "the mouse is the right stick");
 	port_window_player.walk = port_window_ask_number("HALO2_PORT_WINDOW_WALK", PORT_WINDOW_MIN_STICK, 1.0, 0.5,
 		"HALO2_PORT_WINDOW_WALK is not a number above 0 and up to 1; the walk key pushes the left stick half way");
@@ -187,8 +222,8 @@ void port_window_player_ask(void)
 
 /* ---- presses (lock held) ---- */
 
-/* the game has read the last hand-over: what that showed is over. A second call
-   changes nothing */
+/* Marks what the last hand-over showed as read by the game, and takes off the waiting
+   press that it used up. A second call changes nothing */
 static void port_window_press_read(struct port_window_press *press)
 {
 	press->given = press->shown;
@@ -196,7 +231,8 @@ static void port_window_press_read(struct port_window_press *press)
 	press->consumes_waiting_press = 0;
 }
 
-/* Return 1 if the game read the last state, either at hand-over or later through the runtime. */
+/* Return 1 if the last state came from the before-read callback or the runtime
+   reports it as read. The callback also runs when the runtime chooses player one. */
 static inline __attribute__((always_inline)) int port_window_state_was_read(void)
 {
 	return port_window_player.given_to_read || port_gamepad_state_read(port_window_player.port);
@@ -214,7 +250,12 @@ static inline __attribute__((always_inline)) int port_window_state_was_read(void
 static void port_window_pressed(struct port_window_press *press, int down, int scripted)
 {
 	const int timed = port_window_player.message_timed && !scripted;
-	const int again = down && !press->held;
+	const int newly_down = down && !press->held;
+	if (press->blocked)
+	{
+		press->blocked = down != 0;
+		return;
+	}
 	if (port_window_player.port >= 0 && port_window_state_was_read())
 		port_window_press_read(press);
 	if (!down && press->held)
@@ -223,7 +264,7 @@ static void port_window_pressed(struct port_window_press *press, int down, int s
 		press->timed = (unsigned char)timed;
 	}
 	press->held = (unsigned char)(down != 0);
-	if (!again || press->waiting >= (press->given ? 1 : 2))
+	if (!newly_down || press->waiting >= (press->given ? 1 : 2))
 		return;
 	if (timed && press->timed && (press->given || press->waiting) &&
 		port_window_player.message_time - press->let_go < PORT_WINDOW_GAP)
@@ -309,47 +350,66 @@ static int port_window_show_wheel(int seen, const struct port_window_ticks *tick
 {
 	const int kept = ticks && port_window_kept(&port_window_player.wheel_keep, ticks);
 	int wheel = 0;
-	if (seen && port_window_player.wheel_down_left)
+	if (seen && port_window_player.wheel_reads_down)
 	{
-		if (port_window_player.wheel_down_left > 1 || !kept)
-			port_window_player.wheel_down_left--;
-		if (port_window_player.wheel_down_left == 0)
-			port_window_player.wheel_up_left = 1;
+		if (port_window_player.wheel_reads_down > 1 || !kept)
+			port_window_player.wheel_reads_down--;
+		if (port_window_player.wheel_reads_down == 0)
+			port_window_player.wheel_reads_up = 1;
 	}
-	else if (seen && port_window_player.wheel_up_left && !kept)
-		port_window_player.wheel_up_left--;
-	if (!port_window_player.wheel_down_left && !port_window_player.wheel_up_left && port_window_player.wheel_waiting)
+	else if (seen && port_window_player.wheel_reads_up && !kept)
+		port_window_player.wheel_reads_up--;
+	if (!port_window_player.wheel_reads_down && !port_window_player.wheel_reads_up && port_window_player.wheel_waiting)
 	{
-		port_window_player.wheel_direction = port_window_player.wheel_waiting > 0 ? 1 : 2;
+		port_window_player.wheel_direction =
+			port_window_player.wheel_waiting > 0 ? PORT_WINDOW_WHEEL_UP : PORT_WINDOW_WHEEL_DOWN;
 		port_window_player.wheel_waiting += port_window_player.wheel_waiting > 0 ? -1 : 1;
-		port_window_player.wheel_down_left = 2;
+		port_window_player.wheel_reads_down = 2;
 	}
-	if (port_window_player.wheel_down_left)
+	if (port_window_player.wheel_reads_down)
 		wheel = port_window_player.wheel_direction;
 	if (ticks)
 		port_window_keep_note(&port_window_player.wheel_keep, wheel, ticks);
 	return wheel;
 }
 
-/* Discard pending presses and wheel notches when the runtime forgets
-   past input. Keep keys and buttons that the player still holds.
-   The runtime does this when a film starts or the loading behind it ends
-   (host_input.h, port_gamepad_film). */
-static void port_window_forget(void)
+/* Drop queued presses and notches and stop waiting for a game update to see the last state. */
+static void port_window_drop_pending_input(void)
 {
-	const unsigned forgotten = port_gamepad_forgotten ? port_gamepad_forgotten() : 0;
 	int i;
-	if (forgotten == port_window_player.forgotten)
-		return;
-	port_window_player.forgotten = forgotten;
 	for (i = 0; i < PORT_WINDOW_PRESSES; i++)
 	{
 		struct port_window_press *press = &port_window_player.presses[i];
 		press->waiting = press->consumes_waiting_press = 0;
 		press->keep.reads = 0;
 	}
-	port_window_player.wheel_waiting = port_window_player.wheel_down_left = port_window_player.wheel_up_left = 0;
+	port_window_player.wheel_waiting = 0;
 	port_window_player.wheel_keep.reads = 0;
+}
+
+/* Discard pending presses and wheel notches when the runtime forgets
+   past input. Keep keys and buttons that the player still holds.
+   The runtime does this when a film starts. During a film it also does
+   this when a port is read more than a second after both the start of
+   the film and the last read of that port (host_input.h, port_gamepad_film). */
+static void port_window_forget(void)
+{
+	const unsigned forgotten = port_gamepad_forgotten ? port_gamepad_forgotten() : 0;
+	if (forgotten == port_window_player.forgotten)
+		return;
+	port_window_player.forgotten = forgotten;
+	port_window_player.play_until = 0;
+	port_window_drop_pending_input();
+	/* Unlike a loss of focus, a runtime reset also cancels the notch in progress. */
+	port_window_player.wheel_reads_down = port_window_player.wheel_reads_up = 0;
+}
+
+static void port_window_stop_motion(void)
+{
+	port_window_player.motion_x = port_window_player.motion_y = 0;
+	port_window_player.speed_x = port_window_player.speed_y = 0;
+	port_window_player.moved_x = port_window_player.moved_y = 0;
+	port_window_player.turn_x = port_window_player.turn_y = 0;
 }
 
 /* every key and button up, the mouse still. A wheel notch under way finishes.
@@ -357,19 +417,101 @@ static void port_window_forget(void)
 static void port_window_let_go(void)
 {
 	int i;
+	port_window_drop_pending_input();
 	for (i = 0; i < PORT_WINDOW_PRESSES; i++)
-	{
-		struct port_window_press *press = &port_window_player.presses[i];
-		press->held = press->waiting = press->consumes_waiting_press = 0;
-		press->keep.reads = 0;
-	}
+		port_window_player.presses[i].held = port_window_player.presses[i].blocked = 0;
 	memset(port_window_player.key_taken, 0, sizeof(port_window_player.key_taken));
-	port_window_player.wheel_waiting = 0;
-	port_window_player.wheel_keep.reads = 0;
-	port_window_player.motion_x = port_window_player.motion_y = 0;
-	port_window_player.speed_x = port_window_player.speed_y = 0;
-	port_window_player.moved_x = port_window_player.moved_y = 0;
-	port_window_player.turn_x = port_window_player.turn_y = 0;
+	port_window_stop_motion();
+}
+
+/* A held key must come up before it can do a different job. Discard
+   short taps too, even when a game update has yet to see them. */
+static void port_window_block(struct port_window_press *press)
+{
+	const int blocked = press->held || press->blocked;
+	*press = (struct port_window_press){.blocked = blocked};
+}
+
+/* Cancel pending and active notches in the given direction, or both
+   directions for zero. A weapon switch in the other direction continues. */
+static void port_window_cancel_wheel(int direction)
+{
+	int waiting = port_window_player.wheel_waiting;
+	if (!direction || (direction == PORT_WINDOW_WHEEL_UP ? waiting > 0 : waiting < 0))
+		port_window_player.wheel_waiting = 0;
+	if (!direction || port_window_player.wheel_direction == direction)
+	{
+		port_window_player.wheel_reads_down = port_window_player.wheel_reads_up = 0;
+		port_window_player.wheel_keep.reads = 0;
+	}
+}
+
+static void port_window_change_screen(int screen)
+{
+	if (port_window_player.screen == screen)
+		return;
+	port_window_player.screen = screen;
+	port_window_player.actions_current = 0;
+	for (int i = 0; i < PORT_WINDOW_PRESSES; i++)
+		port_window_block(&port_window_player.presses[i]);
+	port_window_cancel_wheel(0);
+	port_window_stop_motion();
+}
+
+/* Return the keyboard's current controller with the player lock held.
+   The title can swap seats. Without a seat lookup, use the port number. */
+static int port_window_keyboard_controller(void)
+{
+	const int port = port_window_player.port;
+	return port_gamepad_seat ? port_gamepad_seat(port) : port;
+}
+
+/* Update the keyboard's input mode and return 1 when its player needs
+   action bindings in play. Ignore other players' menus in split screen.
+   After half a second without a play report, check the front menu again. */
+int PORT_WINDOW_CALL port_window_report_input_mode(int controller, int menu_or_pause)
+{
+	int report_actions = 0;
+	pthread_mutex_lock(&port_window_player_lock);
+	if (port_window_player.port >= 0 && controller == port_window_keyboard_controller())
+	{
+		port_window_player.play_until = menu_or_pause ? 0 : port_window_clock() + 0.5;
+		if (!menu_or_pause || port_window_player.screen == PORT_WINDOW_PLAY)
+			port_window_change_screen(menu_or_pause ? PORT_WINDOW_MENU : PORT_WINDOW_PLAY);
+		report_actions = !menu_or_pause && port_window_player.uses_actions;
+	}
+	pthread_mutex_unlock(&port_window_player_lock);
+	return report_actions;
+}
+
+/* Change only the keys assigned to actions. For example, dropping a
+   weapon must release its trigger while W can stay down. An inactive
+   key held into a situation where it works needs a fresh press too. */
+void PORT_WINDOW_CALL port_window_set_actions(const struct port_window_actions *actions)
+{
+	pthread_mutex_lock(&port_window_player_lock);
+	if (!port_window_player.actions_current || memcmp(actions, &port_window_player.actions, sizeof(*actions)))
+	{
+		struct port_window_map *map = &port_window_player.map;
+		port_window_player.actions = *actions;
+		port_window_player.actions_current = 1;
+		port_window_map_actions(map, actions);
+		for (int i = 0; i < map->count; i++)
+		{
+			const struct port_window_binding *binding = &map->bindings[i];
+			const struct port_window_input *input = &binding->input;
+			if (binding->element < PORT_WINDOW_FIRST_ACTION)
+				continue;
+			if (input->kind == PORT_WINDOW_WHEEL)
+				port_window_cancel_wheel(input->code);
+			else
+			{
+				int base = input->kind == PORT_WINDOW_BUTTON ? PORT_WINDOW_KEYS : 0;
+				port_window_block(&port_window_player.presses[base + input->code]);
+			}
+		}
+	}
+	pthread_mutex_unlock(&port_window_player_lock);
 }
 
 /* ---- the gamepad's state (lock held) ---- */
@@ -377,7 +519,7 @@ static void port_window_let_go(void)
 /* what the map makes of the keys, the mouse and the wheel at a hand-over */
 struct port_window_pad
 {
-	int down[PORT_WINDOW_ELEMENTS]; /* the buttons, the sticks' sides, the walk key */
+	int down[PORT_WINDOW_FIRST_ACTION]; /* the buttons, the sticks' sides, the walk key */
 	double axis[4];                 /* the mouse as a stick, y down */
 	double turn[2];                 /* and as a turn of the view itself, right and down */
 };
@@ -388,25 +530,36 @@ static void port_window_bind(const struct port_window_binding *binding, int whee
 {
 	const struct port_window_input *input = &binding->input;
 	const double way = input->reversed ? -1.0 : 1.0;
-	const int down = input->code; /* the mouse's motion: 0 across, 1 down */
+	const int vertical = input->code; /* the mouse's motion: 0 across, 1 down */
+	int element = binding->element;
+	if (element >= PORT_WINDOW_FIRST_ACTION)
+	{
+		if (port_window_player.screen != PORT_WINDOW_PLAY || !port_window_player.actions_current ||
+			binding->action_button < 0 || binding->action_button >= PORT_WINDOW_STICK_SIDES)
+			return;
+		element = binding->action_button;
+	}
 	switch (input->kind)
 	{
 	case PORT_WINDOW_KEY:
-		pad->down[binding->element] |= port_window_player.presses[input->code].shown;
+		if (port_window_player.screen == PORT_WINDOW_TITLE_SCREEN && input->code == PORT_WINDOW_ESCAPE && !binding->by_player)
+			pad->down[PORT_WINDOW_START] |= port_window_player.presses[input->code].shown;
+		else
+			pad->down[element] |= port_window_player.presses[input->code].shown;
 		break;
 	case PORT_WINDOW_BUTTON:
-		pad->down[binding->element] |= port_window_player.presses[PORT_WINDOW_KEYS + input->code].shown;
+		pad->down[element] |= port_window_player.presses[PORT_WINDOW_KEYS + input->code].shown;
 		break;
 	case PORT_WINDOW_WHEEL:
-		pad->down[binding->element] |= wheel == input->code;
+		pad->down[element] |= wheel == input->code;
 		break;
 	case PORT_WINDOW_MOTION:
 		if (port_window_player.mouse_aims && binding->element >= PORT_WINDOW_RIGHT_STICK)
 			pad->turn[binding->element - PORT_WINDOW_RIGHT_STICK] +=
-				way * (down ? port_window_player.moved_y : port_window_player.moved_x);
+				way * (vertical ? port_window_player.moved_y : port_window_player.moved_x);
 		else
 			pad->axis[binding->element - PORT_WINDOW_AXES] +=
-				way * (down ? port_window_player.speed_y : port_window_player.speed_x);
+				way * (vertical ? port_window_player.speed_y : port_window_player.speed_x);
 		break;
 	}
 }
@@ -435,29 +588,43 @@ static short port_window_stick(int plus, int minus, double mouse, double part)
 	return (short)(mouse < 0 ? -magnitude : magnitude);
 }
 
-/* the pad to the runtime, in the game's own form */
-static void port_window_hand_over(const struct port_window_pad *pad)
+/* Gives the pad to the runtime in the game's own form. It goes in as a gamepad with
+   a port of its own, or beside a real gamepad that shares the port */
+static void port_window_hand_over(const struct port_window_pad *pad, int from_read)
 {
 	/* The walk key limits only the left stick. Keys push the right stick all
 	   the way, and mouse speed sets its deflection. The game's y is up. */
-	const int *side = &pad->down[PORT_WINDOW_HALVES];
-	const double walk = pad->down[PORT_WINDOW_WALK] ? port_window_player.walk : 1.0;
-	const short left_x = port_window_stick(side[0], side[1], pad->axis[0], walk);
-	const short left_y = port_window_stick(side[3], side[2], -pad->axis[1], walk);
-	const short right_x = port_window_stick(side[4], side[5], pad->axis[2], 1.0);
-	const short right_y = port_window_stick(side[7], side[6], -pad->axis[3], 1.0);
+	const int *down = pad->down;
+	const int moving_by_key = down[PORT_WINDOW_LEFT_STICK_RIGHT] != down[PORT_WINDOW_LEFT_STICK_LEFT] ||
+		down[PORT_WINDOW_LEFT_STICK_UP] != down[PORT_WINDOW_LEFT_STICK_DOWN];
+	const double walk = down[PORT_WINDOW_WALK] ? port_window_player.walk : 1.0;
+	short left_x = port_window_stick(down[PORT_WINDOW_LEFT_STICK_RIGHT], down[PORT_WINDOW_LEFT_STICK_LEFT],
+		pad->axis[0], walk);
+	short left_y = port_window_stick(down[PORT_WINDOW_LEFT_STICK_UP], down[PORT_WINDOW_LEFT_STICK_DOWN],
+		-pad->axis[1], walk);
+	const short right_x = port_window_stick(down[PORT_WINDOW_RIGHT_STICK_RIGHT], down[PORT_WINDOW_RIGHT_STICK_LEFT],
+		pad->axis[2], 1.0);
+	const short right_y = port_window_stick(down[PORT_WINDOW_RIGHT_STICK_UP], down[PORT_WINDOW_RIGHT_STICK_DOWN],
+		-pad->axis[3], 1.0);
 	const int port = port_window_player.port;
 	unsigned short buttons = 0;
 	unsigned char analog[8];
 	int i, held = 0;
+	/* Look for the edge of the mapped button, not of any one of its
+	   keys. A frame that merely publishes the state cannot spend it. */
+	if (moving_by_key && down[PORT_WINDOW_LEFT_THUMB] && !port_window_player.crouching &&
+		port_window_player.screen == PORT_WINDOW_PLAY)
+		port_crouch_stick(&left_x, &left_y);
+	if (from_read)
+		port_window_player.crouching = down[PORT_WINDOW_LEFT_THUMB];
 	for (i = 0; i < 8; i++)
 	{
-		analog[i] = pad->down[i] ? 255 : 0;
-		if (pad->down[PORT_WINDOW_DPAD_UP + i])
+		analog[i] = down[i] ? 255 : 0;
+		if (down[PORT_WINDOW_DPAD_UP + i])
 			buttons |= (unsigned short)(1u << i);
 	}
 	for (i = 0; i < PORT_WINDOW_AXES; i++)
-		held |= pad->down[i];
+		held |= down[i];
 	/* a player of its own until a gamepad takes the keyboard's port:
 	   that one shares it */
 	if (!port_window_player.beside && !port_gamepad_lend)
@@ -478,15 +645,46 @@ static void port_window_hand_over(const struct port_window_pad *pad)
 		port_gamepad_beside(port, buttons, analog, left_x, left_y, right_x, right_y);
 }
 
+#if defined(__ANDROID__) || defined(PORT_ANDROID_TEST)
+static void port_window_refresh_screen(int from_read, double now)
+{
+	(void)from_read;
+	(void)now;
+}
+#else
+/* Standalone graphics tests link the window without the game's menus.
+   They keep the initial play map. */
+extern __typeof__(port_window_menu_screen) port_window_menu_screen __attribute__((weak));
+
+/* Check the front menu on the game thread once play reports stop.
+   Keep any key already waiting at the first read, such as Start. */
+static void port_window_refresh_screen(int from_read, double now)
+{
+	if (!from_read || !port_window_menu_screen)
+		return;
+	if (port_window_player.play_until && now <= port_window_player.play_until)
+		return;
+	port_window_player.actions_current = 0;
+	port_window_player.zoomed_controller = -1;
+	const int screen = port_window_menu_screen();
+	if (!port_window_player.port_read_at)
+		port_window_player.screen = screen;
+	else
+		port_window_change_screen(screen);
+}
+#endif
+
 /* Build the gamepad state from the keys, buttons, wheel and mouse and
    send it to the runtime. Each such transfer is a hand-over.
-   If from_read is true, the game reads the state at once. Otherwise
-   the hand-over follows the frame's events and the state stays in the
-   runtime until the next hand-over.
+   If from_read is true, the before-read callback supplies the state.
+   The window counts it as read at once, even when the runtime only polls
+   the port to choose player one. Other hand-overs follow events or clear
+   the controls when the window closes. The state stays in the runtime
+   until the next hand-over.
 
-   A press (port_window_pressed) must reach one read of the game's. What a hand-over
-   shows holds until the game has read it: at once for a read's own hand-over, later for
-   a frame's (port_gamepad_state_read). In a frame of more than half a second,
+   A press (port_window_pressed) must reach one read of the game's. For a frame's
+   hand-over, the window checks port_gamepad_state_read to learn whether the game
+   has read it. In a frame of more than half a second,
    port_window_answer can take events several times before the game reads
    the port. A tap must survive those hand-overs even if the key comes up
    between them. Wheel notches also wait for reads, so three notches in
@@ -497,12 +695,18 @@ static void port_window_give_state(int from_read)
 	struct port_window_ticks clock = {0, 0, now};
 	const struct port_window_ticks *ticks = from_read ? &clock : NULL;
 	struct port_window_pad pad;
+	const struct port_window_map *map;
 	int i, wheel, seen, away;
 	if (port_window_player.port < 0)
 		return;
 	clock.runs = port_window_level_ticks(&clock.count);
 	port_window_forget();
+	port_window_refresh_screen(from_read, now);
 	seen = port_window_state_was_read();
+	/* A removed pad cannot read a release before the next press. */
+	if (port_window_player.beside && !port_gamepad_beside_there(port_window_player.port))
+		for (i = 0; i < PORT_WINDOW_PRESSES; i++)
+			port_window_player.presses[i].given = port_window_player.presses[i].shown = 0;
 	port_window_player.given_to_read = from_read;
 	away = port_window_player.game_read_at > 0 && now - port_window_player.game_read_at > PORT_WINDOW_AWAY;
 	if (seen || from_read)
@@ -511,8 +715,20 @@ static void port_window_give_state(int from_read)
 		port_window_show(&port_window_player.presses[i], seen, away, ticks);
 	wheel = port_window_show_wheel(seen, ticks);
 	memset(&pad, 0, sizeof(pad));
-	for (i = 0; i < port_window_player.map.count; i++)
-		port_window_bind(&port_window_player.map.bindings[i], wheel, &pad);
+	/* The on-screen keyboard uses both triggers for cursor movement,
+	   stick clicks for Shift and Start for Done. Keep its old bindings. */
+	map = port_window_player.screen == PORT_WINDOW_PLAY || port_window_player.screen == PORT_WINDOW_TYPING ?
+		&port_window_player.map : &port_window_player.menu;
+	for (i = 0; i < map->count; i++)
+		port_window_bind(&map->bindings[i], wheel, &pad);
+	/* Scale only mouse motion mapped to look. Keys still take precedence
+	   and port_window_stick limits each axis just as for a fast mouse. */
+	if (port_window_player.zoomed_controller >= 0 && port_window_player.screen == PORT_WINDOW_PLAY &&
+		port_window_player.zoomed_controller == port_window_keyboard_controller())
+	{
+		pad.axis[2] *= port_window_player.zoom_factor;
+		pad.axis[3] *= port_window_player.zoom_factor;
+	}
 	/* a turn the game did not take is over: it was in a menu, or loading, and the view
 	   must not jump when it plays again */
 	if (from_read)
@@ -521,20 +737,20 @@ static void port_window_give_state(int from_read)
 		port_window_player.turn_y = pad.turn[1];
 		port_window_player.moved_x = port_window_player.moved_y = 0;
 	}
-	port_window_hand_over(&pad);
+	port_window_hand_over(&pad, from_read);
 }
 
 /* the mouse's speed over its motion since the last sample, once that is long enough to
    measure */
 static void port_window_sample(double now)
 {
-	const double elapsed = now - port_window_player.sampled;
+	const double elapsed = now - port_window_player.sampled_at;
 	if (elapsed < PORT_WINDOW_SAMPLE)
 		return;
 	port_window_player.speed_x = port_window_player.motion_x / elapsed * port_window_player.sensitivity / PORT_WINDOW_FULL_SPEED;
 	port_window_player.speed_y = port_window_player.motion_y / elapsed * port_window_player.sensitivity / PORT_WINDOW_FULL_SPEED;
 	port_window_player.motion_x = port_window_player.motion_y = 0;
-	port_window_player.sampled = now;
+	port_window_player.sampled_at = now;
 }
 
 /* ---- the hand-overs ---- */
@@ -580,23 +796,44 @@ int port_window_player_switches(void)
 	return switches;
 }
 
+/* The title can exchange controller numbers while the port stays put.
+   Check the current assignment with the player lock held. */
+static int port_window_has_mouse(int controller)
+{
+	return !port_window_player.ended && port_window_player.port >= 0 && controller == port_window_keyboard_controller();
+}
+
 int PORT_WINDOW_CALL port_window_mouse_aims(int port)
 {
 	int aims;
 	pthread_mutex_lock(&port_window_player_lock);
-	aims = port_window_player.mouse_aims && !port_window_player.ended && port_window_player.port >= 0 &&
-		port == (port_gamepad_seat ? port_gamepad_seat(port_window_player.port) : port_window_player.port);
+	aims = port_window_player.mouse_aims && port_window_has_mouse(port);
 	pthread_mutex_unlock(&port_window_player_lock);
 	return aims;
 }
 
-void PORT_WINDOW_CALL port_window_mouse_turn(float *right, float *down)
+int PORT_WINDOW_CALL port_window_mouse_turn(int controller, int zoomed, float *right, float *down)
 {
+	int aims = 0;
 	pthread_mutex_lock(&port_window_player_lock);
-	*right = (float)(port_window_player.turn_x * port_window_player.sensitivity * PORT_WINDOW_TURN);
-	*down = (float)(port_window_player.turn_y * port_window_player.sensitivity * PORT_WINDOW_TURN);
-	port_window_player.turn_x = port_window_player.turn_y = 0;
+	if (!port_window_player.mouse_aims)
+	{
+		/* The game has already read this picture's stick. */
+		if (port_window_player.zoom_factor != 1.0 && port_window_has_mouse(controller))
+			port_window_player.zoomed_controller = zoomed ? controller : -1;
+	}
+	else if (port_window_has_mouse(controller))
+	{
+		double sensitivity = port_window_player.sensitivity;
+		if (zoomed && port_window_player.zoom_factor != 1.0)
+			sensitivity *= port_window_player.zoom_factor;
+		*right = (float)(port_window_player.turn_x * sensitivity * PORT_WINDOW_TURN);
+		*down = (float)(port_window_player.turn_y * sensitivity * PORT_WINDOW_TURN);
+		port_window_player.turn_x = port_window_player.turn_y = 0;
+		aims = 1;
+	}
 	pthread_mutex_unlock(&port_window_player_lock);
+	return aims;
 }
 
 /* ---- the focus and the capture ---- */
@@ -611,7 +848,8 @@ static void port_window_capture(int on)
 	pthread_mutex_unlock(&port_window_player_lock);
 	done = port_window_backend_used()->capture(on);
 	pthread_mutex_lock(&port_window_player_lock);
-	port_window_player.captured = on && done;
+	if (port_window_player.capture_wanted == on) /* else the focus went or came during the call */
+		port_window_player.captured = on && done;
 	pthread_mutex_unlock(&port_window_player_lock);
 	if (on && !done)
 		port_window_note("the window library cannot capture the mouse here; its motion still reaches the "
@@ -649,7 +887,12 @@ void port_window_on_focus(int gained)
 		port_window_player.had_focus |= gained != 0;
 		/* keys let go elsewhere never come back up here: nothing stays held */
 		if (!gained)
+		{
 			port_window_let_go();
+			memset(port_window_player.presses, 0, sizeof(port_window_player.presses));
+			if (port_gamepad_release_keys)
+				port_gamepad_release_keys(port_window_player.port);
+		}
 	}
 	pthread_mutex_unlock(&port_window_player_lock);
 	if (ended)
@@ -664,7 +907,7 @@ void port_window_player_end(void)
 	port_window_player.ended = 1;
 	port_window_player.focused = 0;
 	port_window_let_go();
-	port_window_player.wheel_down_left = port_window_player.wheel_up_left = 0;
+	port_window_player.wheel_reads_down = port_window_player.wheel_reads_up = 0;
 	port_window_give_state(0);
 	pthread_mutex_unlock(&port_window_player_lock);
 	port_window_pads_away(1);
@@ -689,35 +932,51 @@ static int port_window_own_key(unsigned key)
 		(presses[PORT_WINDOW_LEFT_ALT].held || presses[PORT_WINDOW_RIGHT_ALT].held));
 }
 
+/* The window can be on a thread of its own. Only the count crosses to the device. */
+static unsigned port_window_looks;
+
+unsigned PORT_WINDOW_CALL port_window_look_presses(void)
+{
+	return __atomic_load_n(&port_window_looks, __ATOMIC_RELAXED);
+}
+
 void port_window_key(unsigned key, int down, int scripted)
 {
 	if (key >= PORT_WINDOW_KEYS)
 		return;
 	pthread_mutex_lock(&port_window_player_lock);
-	if (port_window_player.ended)
-		;
-	else if (down && port_window_own_key(key))
+	if (!port_window_player.ended)
 	{
-		/* the switch is made after the events (port_window_on_switch); the key is the
-		   window's until it comes up */
-		port_window_player.key_taken[key] = 1;
-		port_window_player.switches++;
+		if (key == port_window_player.look_key)
+		{
+			if (down && !port_window_player.key_taken[key])
+				__atomic_add_fetch(&port_window_looks, 1, __ATOMIC_RELAXED);
+			port_window_player.key_taken[key] = down != 0;
+		}
+		else if (down && port_window_own_key(key))
+		{
+			/* the switch is made after the events (port_window_on_switch); the key is the
+			   window's until it comes up */
+			port_window_player.key_taken[key] = 1;
+			port_window_player.switches++;
+		}
+		else if (port_window_player.key_taken[key])
+		{
+			if (!down)
+				port_window_player.key_taken[key] = 0;
+		}
+		else
+			port_window_pressed(&port_window_player.presses[key], down, scripted);
 	}
-	else if (port_window_player.key_taken[key])
-	{
-		if (!down)
-			port_window_player.key_taken[key] = 0;
-	}
-	else
-		port_window_pressed(&port_window_player.presses[key], down, scripted);
 	pthread_mutex_unlock(&port_window_player_lock);
 }
 
 /* whether the mouse is the window's now (lock held): only while the window has the
    focus. A window system also sends the motion and the wheel of a pointer that merely
    crosses a window in the background, and some presses there; the player is then at
-   another window, and the game must not turn its view or change its weapon. (The keys
-   come with the focus alone.) scripted: a step of the key script, which counts with or
+   another window, and the game must not turn its view or change its weapon. (Keys
+   normally come with the focus. The Windows backend simulates Escape if it
+   thinks Ctrl+Escape took the focus.) scripted: a step of the key script, which counts with or
    without the focus. It is told with the step and not kept beside it, as the player's
    mouse may come on the window's own thread at the same moment */
 static int port_window_mouse_counts(int scripted)
@@ -727,7 +986,7 @@ static int port_window_mouse_counts(int scripted)
 
 void port_window_button(unsigned button, int down, int scripted)
 {
-	int again = 0;
+	int recapture = 0;
 	if (button >= PORT_WINDOW_BUTTONS)
 		return;
 	pthread_mutex_lock(&port_window_player_lock);
@@ -737,10 +996,10 @@ void port_window_button(unsigned button, int down, int scripted)
 		port_window_pressed(&port_window_player.presses[PORT_WINDOW_KEYS + button], down, scripted);
 		/* a click in a focused window whose capture was let go or refused asks for it
 		   again */
-		again = down && port_window_player.focused && port_window_player.may_capture && !port_window_player.captured;
+		recapture = down && port_window_player.focused && port_window_player.may_capture && !port_window_player.captured;
 	}
 	pthread_mutex_unlock(&port_window_player_lock);
-	if (again)
+	if (recapture)
 		port_window_capture(1);
 }
 
@@ -837,17 +1096,27 @@ static void port_window_plug_in(void)
 	if (port_window_player.port >= 0)
 		port_gamepad_port_calls(port_window_player.port, port_window_before_read);
 }
+
+/* Reads the map and the script of keys, then plugs the window in as a gamepad. */
+static void port_window_connect_controls(void)
+{
+	port_window_map_read(&port_window_player.map, &port_window_player.menu, port_window_player.fullscreen_key);
+	for (int i = 0; i < port_window_player.map.count; i++)
+		if (port_window_player.map.bindings[i].element >= PORT_WINDOW_FIRST_ACTION)
+			port_window_player.uses_actions = 1;
+	port_window_script_read();
+	port_window_plug_in();
+}
+#else
+/* Nothing to connect in the app: it hands on the pads, and there is no window that would be one. */
+static void port_window_connect_controls(void) {}
 #endif
 
 void port_window_player_open(void)
 {
 	pthread_mutex_lock(&port_window_player_lock);
-#ifndef __ANDROID__ /* the app has the screen and the pads of its own */
-	port_window_map_read(&port_window_player.map, port_window_player.fullscreen_key);
-	port_window_script_read();
-	port_window_plug_in();
-#endif
-	port_window_player.sampled = port_window_clock();
+	port_window_connect_controls();
+	port_window_player.sampled_at = port_window_clock();
 	pthread_mutex_unlock(&port_window_player_lock);
 }
 

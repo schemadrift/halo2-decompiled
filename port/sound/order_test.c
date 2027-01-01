@@ -1,7 +1,7 @@
 /* The device's start-up and shutdown order: for test.py's "device order" and
    "order in a wave file" (test_clock.py). The output opens with the device and
    closes with it, a device made again opens it again, and the end of the process
-   closes one that was never released. "order" makes the device three times, on
+   closes one that was never released. The test makes the device three times, on
    the real clock with the output that the environment names:
 
      1. the device, and a second reference to it that is given back at once and
@@ -16,12 +16,12 @@
 
      THREADS WHEN COUNT    the process's threads before the first device, with
                            the first and with the third; "none" but on Linux
-     OPEN DEVICE LIVE US   whether a host's output plays, and how long the call
-                           that made the device took (under Wine the first loads
-                           the wave library)
-     EXTRA LIVE            whether it still plays without the second reference
+     OPEN DEVICE LIVE US   whether a host output has a queue, even if it waits
+                           for a device, and how long the call that made the
+                           device took (under Wine the first loads the wave library)
+     EXTRA LIVE            whether the queue remains without the second reference
      RELEASED DEVICE LIVE US
-                           whether one still plays, and how long the release took
+                           whether a queue remains, and how long the release took
      SESSION DEVICE US     from the end of the call that made the device to its
                            release or the program's end. The device's clock starts
                            inside that call, once the output is open
@@ -29,18 +29,15 @@
 
    Times are in microseconds. It builds for Linux and, with the port's Windows
    command, for Windows. */
-#include "checks.h"
+#include "stereo_buffer_test.h"
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 #ifdef __linux__
 #include <dirent.h>
 #endif
 
 ENTRY(DirectSoundCreate, 12);
-ENTRY(DirectSoundCreateBuffer, 8);
 ENTRY(DirectSoundDoWork, 0);
-ENTRY(IDirectSoundBuffer_SetBufferData, 12);
 ENTRY(IDirectSoundBuffer_Play, 16);
 ENTRY(IDirectSoundBuffer_Release, 4);
 ENTRY(IDirectSound_Release, 4);
@@ -64,11 +61,12 @@ static int threads(void)
     DIR *tasks = opendir("/proc/self/task");
     struct dirent *entry;
     int count = 0;
-    while (tasks && (entry = readdir(tasks)))
+    if (!tasks)
+        return -1;
+    while ((entry = readdir(tasks)))
         count += entry->d_name[0] != '.';
-    if (tasks)
-        closedir(tasks);
-    return tasks ? count : -1;
+    closedir(tasks);
+    return count;
 #else
     return -1;
 #endif
@@ -86,14 +84,9 @@ static void print_threads(const char *when)
 /* A buffer playing one of the sounds from its start, or NULL. */
 static LPDIRECTSOUNDBUFFER play(int16_t *samples, unsigned frames)
 {
-    static WAVEFORMATEX format = {WAVE_FORMAT_PCM, 2, rate, 4 * rate, 4, 16, 0};
-    DSBUFFERDESC desc = {sizeof(DSBUFFERDESC), 0, 0, &format, NULL, 0};
-    LPDIRECTSOUNDBUFFER b = NULL;
-    DirectSoundCreateBuffer(&desc, &b);
-    if (b) {
-        IDirectSoundBuffer_SetBufferData(b, samples, frames * 4);
+    LPDIRECTSOUNDBUFFER b = test_stereo_buffer(samples, frames);
+    if (b)
         IDirectSoundBuffer_Play(b, 0, 0, 0);
-    }
     return b;
 }
 
@@ -111,7 +104,8 @@ static LPDIRECTSOUND make(unsigned number, uint64_t *made)
     return sound;
 }
 
-/* The game for MS milliseconds: a work call after each frame of 50. */
+/* Stands in for the game for MS milliseconds: calls DirectSoundDoWork after
+   every pause of 50 ms. The last pause can be shorter. */
 static void frames_for(unsigned ms)
 {
     for (unsigned spent = 0; spent < ms; spent += 50) {
@@ -177,8 +171,8 @@ static int order(void)
 
 int main(int argc, char **argv)
 {
-    if (argc != 2 || strcmp(argv[1], "order")) {
-        printf("usage: order_test order\n");
+    if (argc != 1) {
+        printf("usage: order_test\n");
         return 2;
     }
     int code = order();

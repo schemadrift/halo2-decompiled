@@ -24,15 +24,36 @@
    the settings the test is started with. With HALO2_PORT_RASTER_QUEUE=notes
    the queue's notes come at the end.
 
-   Prints "waiting_bands: <scenes> scenes, <draws> draws, <met> of them behind
-   an earlier one they meet, <passes> behind some rows, <opened> bands opened,
-   <slept> sleeps, <called> called, <waited> waits by a second thread, <wrong>
-   wrong". */
+   Argument 1: how many scenes.
+   Argument 2 holds the program to that many processors, as a small PC has.
+   In automatic mode with 2 to 16 workers, all start active. After the
+   first sleep, the last worker is active only while the device's thread
+   reports that it sleeps. It checks the limit between calls for work.
+   With argument 3 three
+   of four requests for a list's memory are refused while the draws go through
+   the queue. A draw refused a place is made at once, in pieces if its
+   own buffer cannot hold the whole list. No draw may be lost.
+
+   Prints "waiting_bands: <scenes> scenes, <draws> draws, <met> draws waiting
+   for a whole earlier draw, <passes> draws depending on specific rows,
+   <opened> bands opened, <slept> sleeps, <called> called, <waited> waits
+   by a second thread, <wrong> wrong". Each draw counts at most once in
+   each of <met> and <passes>. A draw counts in <passes> even if the rows
+   are ready when needed. <opened> is how often a waiting band was opened
+   again. <slept> and <called> are how often a thread went to sleep and was
+   called back to work. */
 
 #define _GNU_SOURCE   /* the clocks, for the settings that need one */
 #include <math.h>
+#include <sched.h>
 #include <stdio.h>
+#include <stdlib.h>
 
+static void *test_malloc(size_t bytes);
+
+#define malloc(bytes) test_malloc(bytes)
+#include "../../graphics/graphics_queue_triangles.c"
+#undef malloc
 #include "../../graphics/graphics_queue.c"
 #include "../../graphics/graphics_bands.c"
 #include "../../graphics/graphics_meets.c"
@@ -46,7 +67,7 @@
 #define TEST_BLOCKS 6
 #define TEST_DRAWS 240
 #define TEST_COPIES 6
-#define TEST_MESH 24
+#define TEST_MESH 40
 #define TEST_POLL_NANOSECONDS 200000
 
 struct test_memory
@@ -57,6 +78,21 @@ struct test_memory
 static struct test_memory test_before, test_after[2];
 static struct port_pixel_counts test_counts;
 
+/* Stands in for malloc where the queue's triangles ask for memory. While test_refuses is set it refuses three requests of
+   four, so a draw that gets no place in the queue may find no memory when it is made at once either. */
+static int test_refuses;
+static unsigned test_asked, test_refused;
+
+static void *test_malloc(size_t bytes)
+{
+	if (test_refuses && test_asked++ % 4)
+	{
+		test_refused++;
+		return NULL;
+	}
+	return malloc(bytes);
+}
+
 /* whether a visibility test counts now */
 static unsigned long test_counting;
 
@@ -66,7 +102,9 @@ unsigned long port_visibility_serial(void)
 }
 
 /* a picture's place: whole blocks, half a block on now and then, and one
-   place in four with rows twice as long (half as many) */
+   place in four with rows twice as long (half as many). AT is the number of
+   its first word in the memory, PITCH a row's bytes, WIDTH and HEIGHT are in
+   pixels */
 struct test_place
 {
 	unsigned at, pitch, width, height;
@@ -91,7 +129,7 @@ static void test_texture(struct port_sampler *s, DWORD *words, struct test_place
 	memset(s, 0, sizeof(*s));
 	s->on = 1;
 	s->kind = PORT_TEXEL_ARGB8888;
-	s->format = 0x12;
+	s->format = TEST_LINEAR_ARGB8888;
 	s->linear = 1;
 	s->mip_levels = 1;
 	s->mag_filter = s->min_filter = test_next(2) ? D3DTEXF_LINEAR : D3DTEXF_POINT;
@@ -174,7 +212,7 @@ static void test_clear(struct port_target *target)
 		}
 }
 
-/* a draw's state: a texel times the first colour, and a constant; the texture
+/* a draw's state: a texel times the first color, and a constant; the texture
    most often what the draw before wrote (BEFORE), else anything, the depth
    buffers among it */
 static void test_random_state(struct test_memory *m, struct port_pixel_state *p, struct test_place target, struct test_place before)
@@ -194,7 +232,7 @@ static void test_random_state(struct test_memory *m, struct port_pixel_state *p,
 		struct test_place d = test_place(1);
 		if (d.pitch == target.pitch)
 		{
-			p->depth = 1;
+			p->depth = TEST_DEPTH_Z;
 			p->depth_function = test_next(2) ? D3DCMP_LESSEQUAL : D3DCMP_ALWAYS;
 			p->writes_depth = test_next(3) != 0;
 			test_depth_in(p, m->words + d.at, d.width, d.height);
@@ -247,6 +285,15 @@ static unsigned test_random_mesh(struct port_triangle *list, struct port_target 
 	return 2 * count;
 }
 
+/* the device's thread asleep for a moment, as it is until a blank of the display */
+static void test_sleep(void)
+{
+	struct timespec const nap = { 0, TEST_POLL_NANOSECONDS };
+	port_raster_device_sleeps(1);
+	nanosleep(&nap, NULL);
+	port_raster_device_sleeps(0);
+}
+
 /* a scene, drawn with the queue as it is: every random number is drawn
    whatever way the draws go */
 static void test_scene(struct test_memory *m, unsigned long long state)
@@ -267,6 +314,13 @@ static void test_scene(struct test_memory *m, unsigned long long state)
 		if (test_next(often) == 0)
 			target_at = test_place(0);
 		target = test_target_of(m->words + target_at.at, target_at.width, target_at.height);
+		if (test_next(12) == 0)
+			test_sleep();
+		if (test_refuses && n % 4 == 0)   /* (a place keeps its memory, and would soon ask for none) */
+		{
+			port_queued_triangles_free(&port_raster_at_once);
+			port_raster_lists_empty(NULL);
+		}
 		if (kind == 0)
 			test_own_write(m);
 		else if (kind == 1 && target_at.pitch == TEST_SIDE * 4 && copies < TEST_COPIES)
@@ -323,10 +377,39 @@ static int test_fast_ones(void)
 		port_raster_fast_ones(two, 8) == 2 && port_raster_fast_ones(near, 4) == 4;
 }
 
+/* Try to limit the program to COUNT of its allowed processors, or all
+   of them if there are fewer. Remove the thread count setting so the
+   drawing chooses how many threads to start. */
+static void test_hold_to(unsigned count)
+{
+	cpu_set_t allowed, held;
+	int i;
+	unsetenv("HALO2_PORT_RASTER_THREADS");   /* (the emulator's runs ask for a count) */
+	CPU_ZERO(&held);
+	if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0)
+		return;
+	for (i = 0; i < CPU_SETSIZE && (unsigned)CPU_COUNT(&held) < count; i++)
+		if (CPU_ISSET(i, &allowed))
+			CPU_SET(i, &held);
+	sched_setaffinity(0, sizeof(held), &held);
+}
+
+/* Return true if the active limit ranges from all but one thread to all threads and now excludes the last one.
+   With fewer than two threads there is none to park, and the answer is true. */
+static int test_last_thread_lent(void)
+{
+	return port_pipe_threads < 2 || (port_pipe_active == port_pipe_threads - 1 &&
+		port_pipe_follow_least == port_pipe_threads - 1 && port_pipe_follow_most == port_pipe_threads);
+}
+
 int main(int argc, char **argv)
 {
 	unsigned scenes = test_count_of(argc, argv, 100), s, k, wrong = !test_fast_ones();
+	unsigned long slept, called;
+	int const held = argc > 2, refuses = argc > 3;
 	pthread_t other;
+	if (held)
+		test_hold_to((unsigned)atoi(argv[2]));
 	port_raster_queue_on();   /* (its setting read, before the modes set here) */
 	if (pthread_create(&other, NULL, test_waits, NULL) != 0)
 		return 2;
@@ -340,7 +423,9 @@ int main(int argc, char **argv)
 		port_raster_queue_mode = PORT_QUEUE_OFF;
 		test_scene(&test_after[0], state);
 		port_raster_queue_mode = PORT_QUEUE_ON;
+		test_refuses = refuses;
 		test_scene(&test_after[1], state);
+		test_refuses = 0;
 		if (memcmp(&test_after[1], &test_after[0], sizeof(test_after[0])) != 0 && wrong++ < 5)
 		{
 			BYTE const *immediate = (BYTE const *)&test_after[0], *queued = (BYTE const *)&test_after[1];
@@ -348,6 +433,7 @@ int main(int argc, char **argv)
 				;
 			fprintf(stderr, "waiting_bands: scene %u differs through the queue, first at word %u\n", s, (unsigned)(k / sizeof(DWORD)));
 		}
+		/* (the next scene starts seven random numbers after this one's start) */
 		test_state = state;
 		for (k = 0; k < 7; k++)
 			test_next(2);
@@ -356,10 +442,27 @@ int main(int argc, char **argv)
 	if (port_raster_queue_notes)
 		port_raster_notes();
 	/* (HALO2_PORT_RASTER_PIPE=check: what it found) */
-	wrong += (unsigned)port_pipe_changed;
+	wrong += (unsigned)port_pipe_totals.check_failures;
+	if (refuses && test_refused < 10 * scenes)
+	{
+		fprintf(stderr, "waiting_bands: only %u lists refused\n", test_refused);
+		wrong++;
+	}
+	if (held && !test_last_thread_lent())
+	{
+		fprintf(stderr, "waiting_bands: %u threads, at work %u, between %u and %u\n", port_pipe_threads, port_pipe_active,
+			port_pipe_follow_least, port_pipe_follow_most);
+		wrong++;
+	}
 	pthread_join(other, NULL);
-	printf("waiting_bands: %u scenes, %u draws, %lu of them behind an earlier one they meet, %lu behind some rows, %lu bands opened, "
-		"%lu sleeps, %lu called, %lu waits by a second thread, %u wrong\n", scenes, scenes * TEST_DRAWS,
-		port_pipe_waited_meet, port_pipe_followed, port_pipe_opened, port_pipe_slept, port_pipe_called, test_waited, wrong);
+	/* The drawing workers are detached. They can still go to sleep after the last draw. */
+	pthread_mutex_lock(&port_pipe_lock);
+	slept = port_pipe_slept;
+	called = port_pipe_called;
+	pthread_mutex_unlock(&port_pipe_lock);
+	printf("waiting_bands: %u scenes, %u draws, %lu draws waiting for a whole earlier draw, %lu draws depending on specific rows, "
+		"%lu bands opened, %lu sleeps, %lu called, %lu waits by a second thread, %u wrong\n", scenes, scenes * TEST_DRAWS,
+		port_pipe_totals.whole_waits, port_pipe_totals.row_waits, port_pipe_opened,
+		slept, called, test_waited, wrong);
 	return wrong != 0;
 }

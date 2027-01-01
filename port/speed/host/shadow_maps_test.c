@@ -48,8 +48,6 @@
 #define TEST_HEIGHT 64
 #define TEST_NEAR 0.004   /* of a texel: as near an edge as the pixel stage's single precision can stand from the double here */
 
-enum { TEST_ADDRESS_MIRROR = 2 };
-
 struct test_draw
 {
 	DWORD target[TEST_WIDTH * TEST_HEIGHT];
@@ -170,7 +168,8 @@ static void test_random_map(struct test_map *map, int beside)
 	}
 }
 
-/* the map given to the device, in STAGE; WILD: any filter from far away */
+/* Gives the device the map as the texture of STAGE, with T as its header.
+   With WILD the minifying filter is random and can differ from the map's. */
 static void test_give(struct test_map const *map, unsigned stage, struct D3DPixelContainer *t, int wild)
 {
 	DWORD *state = D3D__TextureState[stage];
@@ -210,16 +209,16 @@ static void test_random_places(struct test_map *map, double steps)
 	p[3].down = test_next(2) ? 0.0 : (double)test_part() / TEST_HEIGHT;
 }
 
-/* a program that gives one stage's answer for the colour and one's for the
+/* a program that gives one stage's answer for the color and one's for the
    alpha */
-static void test_program(struct port_pixel_state *pixel, unsigned modes, unsigned colour, unsigned alpha)
+static void test_program(struct port_pixel_state *pixel, unsigned modes, unsigned color_stage, unsigned alpha)
 {
 	unsigned stage;
 	memset(pixel, 0, sizeof(*pixel));
 	pixel->on = pixel->program = 1;
 	pixel->definition.PSTextureModes = modes;
 	pixel->definition.PSCombinerCount = 1;
-	pixel->definition.PSFinalCombinerInputsABCD = PORT_REG_T0 + colour;
+	pixel->definition.PSFinalCombinerInputsABCD = PORT_REG_T0 + color_stage;
 	pixel->definition.PSFinalCombinerInputsEFG = (0x10u | (PORT_REG_T0 + alpha)) << 8;
 	pixel->counts = &port_pixel_counts;
 	for (stage = 0; stage < 3; stage++)
@@ -229,8 +228,10 @@ static void test_program(struct port_pixel_state *pixel, unsigned modes, unsigne
 	}
 }
 
-/* the map as the draw's own depth buffer (the draw is then waited for as any
-   other, and its map summed): its bytes */
+/* Makes the map the draw's own depth buffer, with a random depth test, and
+   returns the map's size in bytes. PHYSICAL is the map's address for the
+   device. The draw is waited for as any other, and main then adds these bytes
+   to the checksum. */
 static size_t test_own_depth(struct port_pixel_state *pixel, struct test_map const *map, DWORD physical)
 {
 	pixel->depth = D3DZB_USEW;
@@ -246,7 +247,9 @@ static size_t test_own_depth(struct port_pixel_state *pixel, struct test_map con
 	return (size_t)map->pitch * map->high;
 }
 
-/* Two of the eight choices try the first map as the draw's own depth buffer. */
+/* What a wild draw does out of the ordinary, one of eight at random. Every
+   other draw is TEST_ORDINARY. The two TEST_OWN_DEPTH values do the same: they
+   use the first map as the draw's own depth buffer if it is stored in rows. */
 enum test_map_case
 {
 	TEST_ORDINARY, TEST_ZERO_DIVISOR, TEST_DIVISOR_CROSSES_ZERO, TEST_HUGE_COORDINATES,
@@ -319,11 +322,11 @@ static void test_one(struct test_draw *d)
 	static struct D3DPixelContainer textures[3];
 	struct test_map maps[3];
 	struct port_target target = test_target_of(d->target, TEST_WIDTH, TEST_HEIGHT);
-	unsigned stage, k, modes = 0, colour = test_next(3), alpha = test_next(3);
+	unsigned stage, k, modes = 0, color_stage = test_next(3), alpha = test_next(3);
 	enum test_map_case const variant = d->wild ? (enum test_map_case)test_next(TEST_MAP_CASES) : TEST_ORDINARY;
 	int const beside = test_next(3) != 0;
 	DWORD function = test_next(8) ? TEST_CMP_LESS + test_next(6) : test_next(2) ? TEST_CMP_NEVER : D3DCMP_ALWAYS;
-	struct test_map const *of[2] = { &maps[colour], &maps[alpha] };
+	struct test_map const *of[2] = { &maps[color_stage], &maps[alpha] };
 	port_pixel_kept_moved();
 	memset(D3D__TextureState, 0, sizeof(D3D__TextureState));
 	D3D__RenderState[D3DRS_SHADOWFUNC] = function;
@@ -342,7 +345,7 @@ static void test_one(struct test_draw *d)
 		memset(&maps[0].place[3], 0, sizeof(maps[0].place[3]));
 	else if (variant == TEST_DIVISOR_CROSSES_ZERO)
 		maps[1].place[3] = (struct test_plane){ -0.5, 1.0 / TEST_WIDTH, 0.0 };
-	test_program(&pixel, modes, colour, alpha);
+	test_program(&pixel, modes, color_stage, alpha);
 	d->depth = variant >= TEST_OWN_DEPTH && !maps[0].swizzled ? test_own_depth(&pixel, &maps[0], textures[0].Data) : 0;
 	test_corners(triangles, maps, variant);
 	for (k = 0; k < TEST_WIDTH * TEST_HEIGHT; k++)
@@ -352,7 +355,7 @@ static void test_one(struct test_draw *d)
 		d->target[k] = ~d->expected[k];
 	}
 	port_raster(&target, triangles, 2, 0, 0, TEST_WIDTH, TEST_HEIGHT, 0xffffffffu, &pixel);
-	/* and at once another compare, for a draw to come */
+	/* Set another compare at once. A draw still in the queue must keep its own. */
 	D3D__RenderState[D3DRS_SHADOWFUNC] = TEST_CMP_NEVER + test_next(8);
 }
 

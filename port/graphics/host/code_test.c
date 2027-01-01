@@ -3,7 +3,7 @@
    file and in a folder of the driver's own.
 
    The file: what is written comes back whole, for the same card and driver
-   alone. With any of its bytes turned, cut off at any length or a byte too
+   alone. With a bit of any byte flipped, cut off at any length or a byte too
    long it gives nothing and is gone. Bytes with an invalid driver header,
    too few bytes or too many are not written, and the old file stays when
    a new one cannot be written. With the setting at 0 nothing is read,
@@ -19,6 +19,8 @@
 
 #define _GNU_SOURCE
 #include <pthread.h>
+#include <signal.h>
+#include <sys/resource.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,6 +34,8 @@
 #define TEST_NAME "code"
 #include "host_test.h"
 
+/* the port's own folder, the kept file, the file that a new one is written to before it takes the kept
+   file's place, and the driver's folder; then the reads and child processes so far, for the last line */
 static char root[600], path[700], beside[720], folder[700];
 static unsigned long tries;
 
@@ -76,7 +80,8 @@ static void put(void const *bytes, long size)
 	fclose(file);
 }
 
-/* the driver's bytes that the checks below write: SMALL is this card's */
+/* the driver's bytes that the checks below write: SMALL stays the same, for this card. The checks fill OTHER
+   anew, for this card or another */
 static unsigned char small[1000], other[1000];
 
 /* no file yet, one that is written, and a newer one in its place */
@@ -89,6 +94,13 @@ static void written_and_read(void)
 		port_code_write(&card, small, sizeof(small)) && reads(&card, small, sizeof(small)) &&
 		reads(&card, small, sizeof(small)) && size_of(beside) < 0);
 	test_check("a new one takes the old one's place", port_code_write(&card, other, 900) && reads(&card, other, 900));
+}
+
+/* Write the damaged file and return true if the reader rejects it and removes it. */
+static int rejected_and_deleted(void const *bytes, long size)
+{
+	put(bytes, size);
+	return reads(&card, NULL, 0) && size_of(path) < 0;
 }
 
 /* a file with a byte changed, cut off or a byte too long: it gives nothing and is deleted */
@@ -104,18 +116,13 @@ static void damaged_file(void)
 	{
 		memcpy(turned, kept, (size_t)whole);
 		turned[i] ^= (unsigned char)(1u << (i & 7));
-		put(turned, whole);
-		wrong += !reads(&card, NULL, 0) || size_of(path) >= 0;
+		wrong += !rejected_and_deleted(turned, whole);
 	}
 	test_check("with any one of its bytes turned it gives nothing and is gone", !wrong);
 	for (i = wrong = 0; i < whole; i++)
-	{
-		put(kept, i);
-		wrong += !reads(&card, NULL, 0) || size_of(path) >= 0;
-	}
+		wrong += !rejected_and_deleted(kept, i);
 	test_check("cut off at any length it gives nothing and is gone", !wrong);
-	put(kept, whole + 1);
-	test_check("nor does one with a byte too many", reads(&card, NULL, 0) && size_of(path) < 0);
+	test_check("nor does one with a byte too many", rejected_and_deleted(kept, whole + 1));
 }
 
 /* Check that changing any part of the card or driver identity invalidates the saved file. */
@@ -164,13 +171,31 @@ static void test_cache_limits(void)
 static void test_failed_writes(void)
 {
 	static unsigned char newer[1000];
-	struct stat full;
-	int wrong;
+	struct rlimit before, limit;
+	void (*handler)(int);
+	int wrong = 0;
 	port_code_write(&card, small, sizeof(small));
 	bytes_of(newer, sizeof(newer), &card, 11);
-	wrong = symlink("/dev/full", beside);
-	test_check("on a full disk the old one stays, and nothing beside it", !wrong &&
-		!port_code_write(&card, newer, sizeof(newer)) && reads(&card, small, sizeof(small)) && lstat(beside, &full) != 0);
+	/* Let the system take the first half and refuse the rest, even when
+	   the actual write happens only as the stream is flushed. */
+	handler = signal(SIGXFSZ, SIG_IGN);
+	if (getrlimit(RLIMIT_FSIZE, &before) == 0)
+	{
+		limit = before;
+		limit.rlim_cur = sizeof(newer) / 2;
+		wrong = setrlimit(RLIMIT_FSIZE, &limit) || port_code_write(&card, newer, sizeof(newer));
+		wrong |= setrlimit(RLIMIT_FSIZE, &before);
+	}
+	else
+		wrong = 1;
+	signal(SIGXFSZ, handler);
+	test_check("on a full disk the old one stays, and nothing beside it",
+		!wrong && reads(&card, small, sizeof(small)) && size_of(beside) < 0);
+	/* A write interrupted before the rename leaves its work beside the old file. */
+	FILE *file = fopen(beside, "wb");
+	test_check("the next save reuses the interrupted file",
+		file && fwrite(newer, sizeof(newer), 1, file) == 1 && !fclose(file) &&
+		port_code_write(&card, small, sizeof(small)) && reads(&card, small, sizeof(small)) && size_of(beside) < 0);
 	/* the new file's place is taken by a folder */
 	mkdir(beside, 0700);
 	test_check("the old one stays when a new one cannot be written", !port_code_write(&card, NULL, 0) &&
@@ -198,6 +223,7 @@ static void test_directory_in_place(void)
 {
 	char inside[760];
 	mkdir(path, 0700);
+	test_check("a read error leaves the folder alone", reads(&card, NULL, 0) && size_of(path) >= 0);
 	snprintf(inside, sizeof(inside), "%s/kept", path);
 	mkdir(inside, 0700);
 	test_check("a folder in its place: nothing, and nothing left beside it",
@@ -234,7 +260,8 @@ static void *reader(void *missed)
 }
 
 /* Checks whether the driver gets the expected cache folder and size limit.
-   The child sets name to value first if name is not NULL. It calls port_code_folder
+   The child sets name to value first if name is not NULL. It starts THREADS readers of
+   the environment, at most four, that run meanwhile. It calls port_code_folder
    twice in either case. Each case needs its own process because the port chooses
    the folder once per run.
    Returns 1 if the settings match and CODE_TEST_FOLDER remains present, or 0 otherwise.

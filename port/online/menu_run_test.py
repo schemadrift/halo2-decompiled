@@ -62,7 +62,7 @@ int main(int count, char **words)
 	char over[4096];
 	snprintf(over, sizeof(over), "%s.over", words[0]);
 	fprintf(stderr, "it runs\n");
-	while (count == 1 && access(over, F_OK) != 0)
+	while (access(over, F_OK) != 0)
 		usleep(10000);
 	return 7;
 }
@@ -153,24 +153,26 @@ def a_caller_gets_its_own_calls():
         [("seldom", 0x1001, n) for n in range(1, 10)] + [("seldom", 0x2001, 10)]
     copy = types.SimpleNamespace(lines=[(float(i), line % call) for i, call in enumerate(calls)], moved=lambda: 0)
     names = types.SimpleNamespace(where=lambda at: {0x1000: "one", 0x2000: "two"}[at])
-    got = [" ".join(row.split()[2:]) for row in menu_report.summarise_calls(copy, names)[1:]]
+    got = [" ".join(row.split()[2:]) for row in menu_report.summarize_calls(copy, names)[1:]]
     assert got == ["often 18 (128+ in all) from one", "often 1 (128+ in all) from two", "seldom 9 from one", "seldom 1 from two"], got
 
 
 def windows_reports_the_callers():
-    """Use the load offset from the selected report and collapse adjacent duplicate callers."""
-    copy = types.SimpleNamespace(name="a", status=1, frames=0, windows=("test.exe", 0x1000))
+    """Check the place and the callers that the summary names for a Windows copy.
+    A crash report is used before the time limit's. Each report has an image base
+    of its own, which gives the load offset. Adjacent duplicate callers become one."""
+    copy = types.SimpleNamespace(name="a", status=1, snapshots_kept=0, windows=("test.exe", 0x1000))
     names = types.SimpleNamespace(where=lambda at: {0x1010: "here", 0x1020: "one", 0x1030: "two"}[at])
     limit = "port windows: the main thread at 0x00002010 (image base 0x00002000)"
     crash = "port windows: crash: exception 0x00000001 at 0x00003010 (image base 0x00003000)"
     callers = "  callers found on its stack (a stale one may be among them): "
     copy.lines = [(1, limit + "; stack: 0x00002021 0x00002021 0x00002031")]
-    assert menu_report.summarise_windows(copy, names, 1)[1:] == [
+    assert menu_report.summarize_windows(copy, names, 1)[1:] == [
         "  the main thread at the time limit: here", callers + "one <- two"]
     copy.lines.append((2, crash + "; stack: 0x00003031"))
-    assert menu_report.summarise_windows(copy, names, 1)[1:] == ["  exception 0x00000001 at here", callers + "two"]
+    assert menu_report.summarize_windows(copy, names, 1)[1:] == ["  exception 0x00000001 at here", callers + "two"]
     copy.lines = [(2, crash)]
-    assert menu_report.summarise_windows(copy, names, 1)[1:] == ["  exception 0x00000001 at here"]
+    assert menu_report.summarize_windows(copy, names, 1)[1:] == ["  exception 0x00000001 at here"]
 
 
 def plan_notes_follow_the_heading():
@@ -179,9 +181,9 @@ def plan_notes_follow_the_heading():
                                     list_views=[], guest_outcomes=[], account_views=[], end_views=[], profile_taken=None)
     copy = types.SimpleNamespace(planner=planner)
     heading = "  plan: 0 of 0 steps done; presses and waits: "
-    assert menu_report.summarise_plan(copy) == [heading + "0"]
+    assert menu_report.summarize_plan(copy) == [heading + "0"]
     planner.notes.append((1.2, "press A"))
-    assert menu_report.summarise_plan(copy) == [heading + "1", "        1.2 s  press A"]
+    assert menu_report.summarize_plan(copy) == [heading + "1", "        1.2 s  press A"]
 
 
 def names_and_counts_in_lists():
@@ -203,11 +205,12 @@ def session_changes_are_logged_once(d):
     symbols = [(0, "D", menu_screens.SESSION_MANAGER), (256, "D", menu_screens.SLOTS)]
     with mock.patch.object(menu_screens, "image_symbols", return_value=(symbols, 0)):
         session = menu_screens.Session("test")
-    copy = types.SimpleNamespace(name="a", folder=d, memory=lambda: (0, 0), lead_log=[], state_log=[], house_log=[])
-    address = 0x10000
+    copy = menu_copies.Copy("a", None, d)
+    copy.memory = lambda: (0, 0)
+    address = menu_screens.MIN_POINTER
     data = bytearray(address + menu_screens.SESSION_LIVE + 4)
-    data[0] = 1
-    data[menu_screens.SESSION_STATE] = 1
+    data[menu_screens.SESSION_INITIALIZED] = 1
+    data[menu_screens.SESSION_STATE] = menu_screens.SESSION_PRE_GAME
     struct.pack_into("<I", data, menu_screens.SESSION_OBJECT, address)
     data[address + menu_screens.SESSION_MEMBERS] = 1
     data[address + menu_screens.SESSION_PLAYERS] = 2
@@ -222,11 +225,11 @@ def session_changes_are_logged_once(d):
             data[address + menu_screens.SESSION_LIVE] = state
             session.look(copy, t, history)
             session.log_session_details(copy, t)
-        assert menu_screens.session_state(history[copy.name]) == 1
+        assert menu_screens.session_state(history[copy.name]) == menu_screens.SESSION_PRE_GAME
         data[menu_screens.SESSION_STATE] = menu_screens.SESSION_IN_GAME
         session.look(copy, 4, history)
         assert menu_screens.session_state(history[copy.name]) == menu_screens.SESSION_IN_GAME
-        data[0] = 0
+        data[menu_screens.SESSION_INITIALIZED] = 0
         session.look(copy, 5, history)
         assert menu_screens.session_state(history[copy.name]) is None
     with open(os.path.join(d, "session.txt")) as log:
@@ -265,4 +268,7 @@ def main():
 
 
 if __name__ == "__main__":
+    if "-h" in sys.argv[1:] or "--help" in sys.argv[1:]:
+        print(__doc__)
+        sys.exit(0)
     sys.exit(main())

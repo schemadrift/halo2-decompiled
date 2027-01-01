@@ -1,12 +1,13 @@
-// The friends that a character must not hit when it fires. A level can put more than 32 of them together, and the
-// players come on top.
-// @with src/quaternion_and_segment_math.cpp src/record_pool.cpp
+// Check that a character sees players in its line of fire even when 32 friends come first in the list. The game collects up
+// to 32 friends that the character must not hit, and a level can put more of them together. The players come on top,
+// and the console has no places left for them.
+// @with src/base/math/quaternion_and_segment_math.cpp src/base/record_pool.cpp
 
-#include "../../../src/ai.cpp"
+#include "../../../src/ai/ai.cpp"
 #include "record_pools.h"
 
 enum { FRIENDS = k_maximum_friendly_fire_capsules, PLAYERS = k_local_player_limit,
-	PROP_REFERENCE_OFFSET = 1000, ACTORS = 1 + FRIENDS, UNITS = FRIENDS + PLAYERS };
+	INITIAL_PLAYERS = 2, PROP_REFERENCE_OFFSET = 1000, ACTORS = 1 + FRIENDS, UNITS = FRIENDS + PLAYERS };
 
 s_record_pool *g_actors, *g_clumps, *g_object_headers, *g_player_records;
 s_current_game *g_current_game;
@@ -19,7 +20,7 @@ static s_object_common_datum bodies[UNITS];
 static s_player_datum *players[PLAYERS];
 static s_current_game game;
 
-/* Body N stands N yards to the east. */
+/* Body N stands N world units to the east. */
 void __stdcall biped_get_collision_capsule(long object_index, point3f *center, real *height, real *radius)
 {
 	center->x = (real)object_index;
@@ -37,7 +38,7 @@ static long hit_by_shot_at(real east, long friends, long excluded)
 {
 	point3f origin = { east, -5.0f, 0.0f };
 	vector3f direction = { 0.0f, 10.0f, 0.0f };
-	long blocker = NONE - 1;
+	long blocker = NONE - 1;	/* The game never gives this value, so a blocked shot without an answer fails the check. */
 
 	actors[friends].next_clump_actor_index = NONE;
 	bool clear = ai_firing_line_is_clear(0, excluded, &origin, &direction, &blocker);
@@ -70,18 +71,19 @@ static void port_test(void)
 	clump.first_actor_index = 0;
 	for (long i = 0; i < PLAYERS; i++)
 	{
-		players[i] = (s_player_datum *)(g_player_records->data +
-			(record_pool_allocate(g_player_records) & k_record_pool_index_mask) * sizeof(s_player_datum));
-		players[i]->unit_index = i < 2 ? FRIENDS + i : NONE;
+		s_player_datum *records = (s_player_datum *)g_player_records->data;
+		long const slot = record_pool_allocate(g_player_records) & k_record_pool_index_mask;
+		players[i] = &records[slot];
+		players[i]->unit_index = i < INITIAL_PLAYERS ? FRIENDS + i : NONE;
 	}
 
 	limit_check(hit_by_shot_at(2.0f, 3, NONE) == 2 && hit_by_shot_at(3.0f, 3, NONE) == NONE,
 		"a friend is seen, and a free line is free");
 	limit_check(hit_by_shot_at((real)FRIENDS, 3, NONE) == FRIENDS, "a player is seen too");
 	limit_check(hit_by_shot_at((real)FRIENDS, 3, FRIENDS) == NONE, "one that may be hit is not");
-	for (long i = 2; i < PLAYERS; i++)
+	for (long i = INITIAL_PLAYERS; i < PLAYERS; i++)
 		players[i]->unit_index = FRIENDS + i;
 	limit_check(hit_by_shot_at((real)(UNITS - 1), FRIENDS, NONE) == UNITS - 1,
-		"the last of four players behind 32 friends is seen");
+		"the last of four players is seen even with 32 friends listed first");
 	limit_check(hit_by_shot_at(-1.0f, FRIENDS, NONE) == NONE, "and a line past all of them is free");
 }

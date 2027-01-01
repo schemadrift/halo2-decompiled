@@ -1,11 +1,17 @@
-/* port/runtime/linux/sse_refused_test.c: the fix-up of aligned moves
-   (sse_fixup.c) where Linux refuses the two calls it reads and writes the
-   process's memory with, as a sandbox's rule does (Firejail's usual one names
-   the reading call) or a kernel built without them. A move that is not
-   aligned must still be made; a store whose end lies on a page that may not
+/* port/runtime/linux/sse_refused_test.c tests the fix-up in sse_fixup.c where
+   Linux refuses process_vm_readv and process_vm_writev, the two calls with
+   which it reads and writes the process's memory. The fix-up completes SSE
+   moves such as movaps, which fault when their address is not on a 16-byte
+   boundary.
+
+   A sandbox's rule can refuse the calls (Firejail's usual one names the
+   reading call), or the kernel can be built without them. A move that is not
+   aligned must still be made. A store whose end lies on a page that may not
    be written must change nothing and end the program as it would without the
-   fix-up. Host C, linked with the runtime's objects: the rule is put on a
-   child of the test, by the kernel's own filter of system calls. */
+   fix-up. The same checks run without a filter added by the test.
+
+   This is host C, linked with the runtime's objects. The rule is put on a
+   child of the test by seccomp, the kernel's own filter of system calls. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <signal.h>
@@ -27,7 +33,8 @@
 
 enum { FILTER_INSTALL_FAILED = 77, PAGE_BYTES = 0x1000, MOVE_BYTES = 16, HALF_STORE_BYTES = MOVE_BYTES / 2 };
 
-/* Return true if both memory calls will fail with the requested error. */
+/* Install a filter in this process that makes both memory calls fail with the
+   given error. Return true on success. */
 static int refuse(int error)
 {
 	struct sock_filter rules[] = {
@@ -39,6 +46,19 @@ static int refuse(int error)
 	};
 	struct sock_fprog program = {sizeof(rules) / sizeof(rules[0]), rules};
 	return prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 && prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program) == 0;
+}
+
+/* SIG_IGN shares the handler field with the three-argument callback.
+   Calling it would end the child by SIGSEGV instead of SIGABRT. */
+static int ignored_signal(void)
+{
+	struct sigaction action = {0};
+	action.sa_handler = SIG_IGN;
+	action.sa_flags = SA_SIGINFO;
+	sigemptyset(&action.sa_mask);
+	if (sigaction(SIGABRT, &action, NULL) == 0 && port_sse_fixup_install())
+		raise(SIGABRT);
+	return 1;
 }
 
 static unsigned char *pages; /* two; the second is made read only */
@@ -90,14 +110,18 @@ int main(void)
 {
 	static const struct { int error; const char *words; } hosts[] = {
 		{0, "the calls allowed"}, {EPERM, "the calls refused (a sandbox)"}, {ENOSYS, "the calls not there (a kernel without them)"}};
-	int i, failed = 0;
+	enum { HOSTS = sizeof(hosts) / sizeof(hosts[0]) };
+	int i, failed, ignored_status;
 	test_own_root();
 	pages = mmap(NULL, 2 * PAGE_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
 	mprotect(pages + PAGE_BYTES, PAGE_BYTES, PROT_READ);
 	store_start = pages + PAGE_BYTES - HALF_STORE_BYTES;
 	port_sse_fixup_install();
 	freopen("/dev/null", "w", stderr);
-	for (i = 0; i < 3; i++)
+	ignored_status = in_a_child(ignored_signal, 0);
+	failed = !WIFSIGNALED(ignored_status) || WTERMSIG(ignored_status) != SIGABRT;
+	printf("%s port_sse_fixup_install SIG_IGN with SA_SIGINFO gives SIGABRT its default action\n", failed ? "FAIL" : "PASS");
+	for (i = 0; i < HOSTS; i++)
 	{
 		int status = in_a_child(moves, hosts[i].error), j, changed = 0;
 		int good = WIFEXITED(status) && WEXITSTATUS(status) == 0;

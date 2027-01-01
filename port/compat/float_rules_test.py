@@ -1,17 +1,66 @@
 #!/usr/bin/env python3
-"""Check the rounding pass on small LLVM functions without running a game binary."""
+"""Check the rounding pass on small LLVM functions without running a game binary.
+
+A bare number in a test is an index into the function's lines. In direct, a pair gives the line that produces a value
+and the line that uses it before rounding.
+
+Basic blocks have numbers of their own, from 0 in the order of the text. labels, leads_past, loops, predecessors and
+short_cuts use these. A phi instruction chooses a value according to which block control comes from. Each pair in
+live_range(line)[2] gives the block control comes from and the block whose phi takes the value of that line."""
 
 import unittest
 
-from float_rules.compiling import free_to_inline
+from float_rules.compiling import free_to_inline, with_uses_named
 from float_rules.divisions import divisions
+from float_rules.forms import OF_A_DOUBLE
 from float_rules.function import Function
 from float_rules.on_the_unit import Beside, on_the_stack
-from float_rules.source_form import arms, equal_results, index_names, signs, widened_at_use
-from float_rules.waiting import in_memory, lasting, read_back
+from float_rules.source_form import arms, bits_as_floats, branches, equal_results, in_floats, index_names, signs, widened_at_use
+from float_rules.waiting import in_memory, lasting, reaches, read_back
 
 
 class FloatRules(unittest.TestCase):
+    def test_intrinsic_operands(self):
+        f = Function(["define float @mix(float %x) {",
+                      "  %v = call float @llvm.fmuladd.f32(float noundef %x, float -1.0, float 0.0)",
+                      "  ret float %v"])
+        self.assertEqual(f.operands(1), ["%x", "-1.0", "0.0"])
+
+    def test_replacing_whole_names(self):
+        lines = ["define float @read(ptr %p, float %x1) {", "  %bits = load i32, ptr %p, align 4",
+                 '  %"as float" = bitcast i32 %bits to float', '  %x = fadd contract float %"as float", %x1',
+                 "  %field = getelementptr float, ptr %p, i32 1", "  store float %x, ptr %field, align 4",
+                 "  ret float %x", "}"]
+        loaded = bits_as_floats(lines)
+        self.assertEqual(loaded[3], '  %x = fadd contract float %"bits.float", %x1')
+        marked = with_uses_named("\n".join(loaded)).splitlines()
+        self.assertEqual(marked[3], '  %x.field = fadd contract float %"bits.float", %x1')
+        self.assertEqual(marked[6], "  ret float %x.field")
+
+    def test_shared_load_exceptions(self):
+        # A split record field and a local copy exclude a load under different rules.
+        for value, result, in_memory, readable in (
+                ("%x", "%product", True, True),
+                ("%x.sroa.1", "%product", False, True),
+                ("%x", "%product.copy", True, False)):
+            f = Function(["define float @twice(ptr %p) {", f"  {value} = load float, ptr %p, align 4",
+                          f"  {result} = fmul contract float {value}, {value}", f"  ret float {result}"], whole=False)
+            beside = Beside(f, set())
+            self.assertEqual(beside.lies_in_memory(1, 2), in_memory)
+            self.assertEqual(beside.can_be_read(1, 2), readable)
+
+    def test_single_use_across_a_call(self):
+        lines = ["define float @wait(float %x) {", "  %a = fneg float %x", "  call void @other()", "  ret float %a"]
+        self.assertTrue(reaches(Function(lines), 1, 3))
+        lines.insert(3, "  store float %a, ptr @out, align 4")
+        self.assertFalse(reaches(Function(lines), 1, 4))
+
+    def test_reciprocal_overflows_the_result_type(self):
+        # The smallest positive float and double, in LLVM's double-width notation.
+        lines = ["  %a = fdiv contract float %x, 0x36A0000000000000",
+                 "  %b = fdiv contract double %y, 0x0000000000000001"]
+        self.assertEqual(divisions(lines.copy(), set(), set()), lines)
+
     def test_division_keeps_its_notes_on_the_final_product(self):
         lines = ["define void @divide(float %y, float %x, float %d) {",
                  "  %a = fdiv contract float %x, 2.0, !dbg !1",
@@ -148,6 +197,31 @@ class FloatRules(unittest.TestCase):
                                  defined | {"%y", "%z", "%k", "%l", "%c", "%d"}, last)
             self.assertIn(lines[5], got)
             self.assertEqual(lines[2] in got, last == "%mul, %mul1", last)
+
+    def test_each_part_of_a_condition_is_a_branch(self):
+        """From the first of two comparisons the console goes straight to the arm that it decides alone.
+        Of (x > a || x < b) that is the arm for true, and of (x > a && x < b) the one for false."""
+        for words, arm in (("or i1 %c, %d", "arm"), ("select i1 %c, i1 %d, i1 false", "rest")):
+            lines = branches(["define float @limits(float %x, float %a, float %b) {", "entry:", "  %c = fcmp ogt float %x, %a",
+                              "  %d = fcmp olt float %x, %b", "  %e = " + words, "  br i1 %e, label %arm, label %rest", "arm:",
+                              "  ret float 0.000000e+00", "rest:", "  %s = fadd float %x, %a", "  ret float %s"])
+            f = Function(lines)
+            self.assertIn((f.labels["entry"], f.labels[arm]), list(f.short_cuts()))
+            self.assertIn(f.labels["entry"], f.predecessors()[f.labels[arm]])
+            other = {"arm": "rest", "rest": "arm"}[arm]
+            self.assertNotIn(f.labels["entry"], f.predecessors()[f.labels[other]])
+
+    def test_a_double_of_the_source_stays_one(self):
+        """clang works out sqrt((a - b) * (a - b)) in doubles for the root alone, so floats are right there.
+        In `double d = a - b; sqrt(d * d)` the source itself asks for a double: its name has the mark for that, and it stays."""
+        for name, in_float in (("%d", True), ("%d" + OF_A_DOUBLE, False)):
+            lines = ["define float @length(float %a, float %b) {", "entry:", "  %x = fpext float %a to double",
+                     "  %y = fpext float %b to double", "  NAME = fsub contract double %x, %y",
+                     "  %s = fmul contract double NAME, NAME", "  %r = call double @llvm.sqrt.f64(double %s)",
+                     "  %f = fptrunc double %r to float", "  ret float %f"]
+            got = in_floats([line.replace("NAME", name) for line in lines])
+            self.assertEqual(any(" = fsub contract float " in line for line in got), in_float, name)
+            self.assertEqual(any(" = fmul contract float " in line for line in got), in_float, name)
 
     def test_phi_uses_only_the_supplying_edges(self):
         lines = ['define float @pick(float %x, i1 %c) {', 'entry:', '  %v = fneg float %x',

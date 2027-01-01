@@ -7,12 +7,12 @@ from harness.script_copy import DIFFICULTIES, DIFFICULTY_DEFAULT
 
 def game_path(f):
     """Format a file's drive and path as the game sees them.
-    The caller supplies the path with map names already replaced by letters."""
+    The caller supplies the path with map names on drive d: already replaced by letters."""
     return "%s:\\%s" % (f["drive"].rstrip(":") or "?", f["path"].replace("/", "\\"))
 
 
 def file_result(f):
-    """Summarise one file's open attempts. The opens count includes failures."""
+    """Summarize one file's open attempts. The opens count includes failures."""
     try:
         opens, failed, writes = int(f["opens"] or 0), int(f["failed"] or 0), int(f["writes"] or 0)
     except ValueError:
@@ -47,9 +47,9 @@ def report_text(settings, summary, frames):
     if settings.get("drive"):
         parts.append(driver_part(settings, summary))
     if frames:
-        parts.append(["frames kept (number, run second, size, pixels not black, colours, checksum, why):"] + [
+        parts.append(["frames kept (number, run second, size, pixels not black, colors, checksum, why):"] + [
             "  %6d  %7.1f s  %s  %d of %d  %d  %s  %s" % (
-                f["number"], f["second"], f["size"], f["lit"], f["pixels"], f["colours"], f["crc"], f["why"])
+                f["number"], f["second"], f["size"], f["lit"], f["pixels"], f["colors"], f["crc"], f["why"])
             for f in frames])
     if summary.get("files"):
         parts.append(["files the game opened (game path: result):"] + ["  %s: %s" % (game_path(f), file_result(f))
@@ -90,7 +90,9 @@ def settings_words(settings):
 
 
 def preferences_words(how):
-    """What was done with the game's preferences file on a kept z:."""
+    """Return the report's words for what the run did with the game's preferences file on a kept z:.
+    They stand in brackets after a space. The result is empty if the file was kept as it is.
+    how is settings["cache_preferences"], the words that ready_cache in run.py returns."""
     if how in (None, "kept"):
         return ""
     if how.startswith(("put back", "saved", "not there to save")):
@@ -162,16 +164,18 @@ def gamepad_lines(steps):
 
 
 def held_text(held):
-    """The frames presented while each press was held (outcome.held_frames)."""
-    around = held[0].get("around", PACE_WINDOW) if held else PACE_WINDOW
+    """Format a nonempty list of presses from outcome.held_frames using their common pace window.
+    A gap needs two frames in that window, even if one frame fell within the hold."""
+    around = held[0].get("around", PACE_WINDOW)
     lines = ["presses and the frames presented while each was held (about the game's reads that saw it: a d-pad move "
              "needs one or two, a stick push one; the pace %g s around it: the median and longest time between two "
              "frames and the shortest two frames in a row, in seconds):" % around]
     for h in held:
         gaps = [h[k] for k in ("median gap", "longest gap", "shortest two") if h[k] is not None]
-        lines.append("  line %-3d %-24s %7.1f to %7.1f s (%4.1f s): %d frames; %s  %s" % (
-            h["line"], h["press"], h["from"], h["to"], h["to"] - h["from"], h["frames"],
-            "pace " + " / ".join("%.2f" % gap for gap in gaps) if gaps else "no frames near it", h["note"]))
+        pace = "pace " + " / ".join("%.2f" % gap for gap in gaps) if gaps else "too few frames to measure the pace"
+        frames = "1 frame" if h["frames"] == 1 else "%d frames" % h["frames"]
+        lines.append("  line %-3d %-24s %7.1f to %7.1f s (%4.1f s): %s; %s  %s" % (
+            h["line"], h["press"], h["from"], h["to"], h["to"] - h["from"], frames, pace, h["note"]))
     return lines
 
 

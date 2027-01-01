@@ -16,9 +16,9 @@
 /* what is done with the pixels: copied; made black; and those a smaller picture has no room for left out */
 #define PORT_SYSTEM_COPY 0x00cc0020u
 #define PORT_SYSTEM_BLACKNESS 0x00000042u
-#define PORT_SYSTEM_COLOUR_ON_COLOUR 3
+#define PORT_SYSTEM_COLOR_ON_COLOR 3
 #define PORT_SYSTEM_DIB_RGB_COLORS 0 /* the bitmap uses RGB values instead of palette indices */
-#define PORT_SYSTEM_STILL_MS 100u /* no frame for this long: the last one is drawn again when needed */
+#define PORT_SYSTEM_STILL_MS 100u /* wait this long after the presenting thread's last draw attempt before redrawing */
 
 /* the last frame, kept for the window's own thread (port_system_draw_last). Only one
    thread draws at a time */
@@ -78,23 +78,25 @@ static double port_system_part(int part, double began, int counted)
 
 /* Fit the frame to the window and put its destination in *picture.
    Return 1 if the frame was drawn. Only draws by the presenting thread
-   count towards the drawing times. */
+   count toward the drawing times. Here PORT_WINDOW_PART_COPY covers all
+   work through the scaling, and PORT_WINDOW_PART_DRAW the bars alone. */
 static int port_system_draw(const unsigned char *pixels, unsigned width, unsigned height, unsigned pitch,
 	struct port_window_picture *picture, int counted)
 {
 	struct port_window_frame frame = {pixels, width, height, pitch};
 	const unsigned char *blended;
 	struct port_system_bitmap header;
-	struct port_system_rect inside;
+	unsigned area_width, area_height;
 	unsigned factor_x, factor_y;
 	double at = port_window_clock();
 	void *dc;
 	int drawn;
-	if (pitch % 4 || !port_system.client(port_system_window, &inside) || inside.right <= inside.left ||
-		inside.bottom <= inside.top)
-		return 0; /* the pitch must be a whole number of pixels and the window must have room to draw */
-	port_window_fit(width, height, (unsigned)(inside.right - inside.left), (unsigned)(inside.bottom - inside.top),
-		picture);
+	if (pitch % 4)
+		return 0; /* the pitch must be a whole number of pixels */
+	port_system_size(&area_width, &area_height);
+	if (!area_width || !area_height)
+		return 0;
+	port_window_fit(width, height, area_width, area_height, picture);
 
 	/* If the picture's buffer needs more memory than we can get, let Windows scale the original frame. */
 	if (port_window_smoothing(width, height, picture->width, picture->height, &factor_x, &factor_y) !=
@@ -106,7 +108,7 @@ static int port_system_draw(const unsigned char *pixels, unsigned width, unsigne
 		frame.pitch = picture->width * 4;
 	}
 	memset(&header, 0, sizeof(header));
-	header.size = offsetof(struct port_system_bitmap, colours);
+	header.size = offsetof(struct port_system_bitmap, colors);
 	/* The bitmap width includes row padding. The source rectangle stops at frame.width. */
 	header.width = (int32_t)(frame.pitch / 4);
 	header.height = -(int32_t)frame.height;
@@ -115,7 +117,7 @@ static int port_system_draw(const unsigned char *pixels, unsigned width, unsigne
 	dc = port_system.get_dc(port_system_window);
 	if (!dc)
 		return 0;
-	port_system.stretch_mode(dc, PORT_SYSTEM_COLOUR_ON_COLOUR);
+	port_system.stretch_mode(dc, PORT_SYSTEM_COLOR_ON_COLOR);
 	drawn = port_system.stretch(dc, (int)picture->x, (int)picture->y, (int)picture->width, (int)picture->height, 0, 0,
 		(int)frame.width, (int)frame.height, frame.pixels, &header, PORT_SYSTEM_DIB_RGB_COLORS, PORT_SYSTEM_COPY) != 0;
 	at = port_system_part(PORT_WINDOW_PART_COPY, at, counted);
@@ -163,7 +165,8 @@ int port_system_show(const unsigned char *pixels, unsigned width, unsigned heigh
 
 /* Redraw the saved frame on the window's own thread if the presenting
    thread has not tried to draw for PORT_SYSTEM_STILL_MS milliseconds.
-   A failed draw restarts the wait and leaves the saved frame in place. */
+   A failed draw by the presenting thread also restarts the wait and leaves
+   the saved frame in place. A redraw here does not restart it. */
 void port_system_draw_last(void)
 {
 	struct port_window_picture picture;

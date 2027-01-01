@@ -3,15 +3,14 @@
    port's setting (PORT_ONLINE_ACCOUNTS, online_host.h). There is no service behind them: a
    sign-in with one of them runs for a second and ends as an attempt to reach a
    service that does not answer, and nobody is ever signed in. Without the
-   setting there are none, and every answer here is the offline one
-   (online_offline.cpp's, which leaves these five calls out where this file has
-   them). */
+   setting there are no accounts. These five calls then give the same
+   answers as their stand-ins in online_service_offline.cpp. */
 
 #ifdef PORT_ONLINE_NATIVE
 
 #include "online_native.h"
 
-/* the online service record and trace (online_offline.cpp), so these calls
+/* the online service record and trace (online_service_offline.cpp), so these calls
    show in both as the stand-ins' do */
 extern "C" void __cdecl port_online_note_call(const void *function, const char *name, const void *frame);
 #define PORT_NATIVE_CALLED(function) \
@@ -102,14 +101,14 @@ HRESULT __stdcall XOnlineGetUsers(XONLINE_USER *users, DWORD *count)
 	return S_OK;
 }
 
-/* A sign-in (online_logon_add_user 0x6c8b0, from the slot profile's
-   sign_in_live 0x24b824), with four users, the signing-in one at its
-   controller's place. When one of the four is an account of this machine's
-   and a task slot and output pointer are available:
-   S_OK and a task, which online_logon_add_user keeps as
-   g_online_logon_task_index and the online task screen
-   (online_task_screen_open 0x1487c3) waits for. Otherwise the offline answer, a
-   failure and no task, and sign_in_live runs sign_in_failed 0x24ba33 at once. */
+/* Starts an attempt to sign in. Returns S_OK and a task when one of the four
+   users is an account of this machine's and a task slot and output pointer are
+   available. Otherwise returns the offline answer, a failure and no task.
+   online_logon_add_user 0x6c8b0 calls this, from the slot profile's
+   sign_in_live 0x24b824, with the signing-in user at its controller's place. It
+   keeps the task as g_online_logon_task_index, and the online task screen
+   (online_task_screen_open 0x1487c3) waits for it. After a failure sign_in_live
+   runs sign_in_failed 0x24ba33 at once. */
 HRESULT __stdcall XOnlineLogon(const XONLINE_USER *users, const DWORD *services, DWORD service_count, HANDLE event, PXONLINETASK_HANDLE task)
 {
 	PORT_NATIVE_CALLED(XOnlineLogon);
@@ -137,6 +136,9 @@ HRESULT __stdcall XOnlineLogon(const XONLINE_USER *users, const DWORD *services,
 }
 
 /* ---- the task, each frame ----
+   XOnlineTaskContinue ends a sign-in attempt once its time is over, and returns
+   how the attempt stands. XOnlineLogonTaskGetResults returns the same and
+   changes nothing.
    online_logon_task_update 0x6c2a0 (from online_tasks_update 0x6b4a0) makes the
    next two calls, by online_task_continue 0x6c670 and
    online_task_get_logon_status 0x6cd50. The update ignores the return value of
@@ -149,7 +151,7 @@ HRESULT __stdcall XOnlineLogon(const XONLINE_USER *users, const DWORD *services,
    the service (online_logon_update_qos_probe 0x2bb04e), and
    player_slot_on_logon_update 0x24b869 runs sign_in_failed: the profile stays
    off the service.
-   "Connected" is never given, so everything behind online_logon_connected()
+   "Connected" is never given, so everything that requires online_logon_connected() to succeed
    stays as it is offline. No other task ever starts; any other handle gets the
    offline failure. */
 

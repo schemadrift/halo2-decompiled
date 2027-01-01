@@ -1,6 +1,11 @@
 /* port/graphics/graphics_combiners_eight_list.h: a draw's program for eight
    pixels as a list of steps, for where no machine code is written. PORT_W(steps)
-   in graphics_pixel_lanes.h runs it. A part of graphics_combiners_eight.c. */
+   in graphics_pixel_lanes.h runs it. A part of graphics_combiners_eight.c.
+
+   Two records are called steps. A struct port_mix_step makes one value of
+   the program or stores one part of the color. A struct port_mix_do is an
+   instruction in the list. One instruction can cover two steps of the
+   program. */
 
 #define PORT_MIX_DO_MOST 400
 
@@ -12,23 +17,32 @@ struct port_mix_list
 	unsigned long long lent;     /* the places of the numbers put there for one step */
 };
 
-/* Appends a step for work and returns it with its other fields cleared.
-   If the list is full, sets m->failed and returns the last step in the list. */
-static struct port_mix_do *port_mix_do(struct port_mix_list *list, int work)
+/* Reserve one instruction after its operands, or fail the program if the list is full. */
+static inline __attribute__((always_inline)) struct port_mix_do *port_mix_reserve(struct port_mix_list *list)
 {
-	struct port_mix_do *step = list->at;
-	if (step == list->end)
+	if (list->at == list->end)
 	{
 		list->m->failed = 1;
-		return step - 1;
+		return NULL;
 	}
+	return list->at++;
+}
+
+/* Start an instruction with all fields except work cleared, or return NULL if the list is full. */
+static struct port_mix_do *port_mix_do(struct port_mix_list *list, int work)
+{
+	struct port_mix_do *step = port_mix_reserve(list);
+	if (!step)
+		return NULL;
 	memset(step, 0, sizeof(*step));
 	step->work = (unsigned short)work;
-	list->at++;
 	return step;
 }
 
-/* the vector a value is in; a number is put in one of its own for this step */
+/* Returns the number of the vector that holds value AT, counted from the span's
+   registers on. For a constant it first takes a free slot and appends an instruction
+   that puts the constant there. The slot is noted in lent and serves this step only.
+   For a constant, a full list sets m->failed and the function returns zero. */
 static unsigned short port_mix_vector(struct port_mix_list *list, int at)
 {
 	struct port_mix_value const *v = &list->m->v[at];
@@ -41,6 +55,8 @@ static unsigned short port_mix_vector(struct port_mix_list *list, int at)
 	place = port_mix_keep(list->m);
 	list->lent |= 1ull << place;
 	step = port_mix_do(list, PORT_DO_NUMBER);
+	if (!step)
+		return 0;
 	step->number = v->number;
 	return step->into = (unsigned short)(PORT_WIDE_REGISTERS + place);
 }
@@ -50,13 +66,13 @@ static unsigned short port_mix_vector(struct port_mix_list *list, int at)
 static int port_mix_leads_to(struct port_mix const *m, int i, int op)
 {
 	struct port_mix_step const *step = &m->steps[i], *next = step + 1;
-	int of[3], operands, k, reads = 0;
+	int operand_indices[3], operands, k, reads = 0;
 	if (step->part >= 0 || i + 1 == m->step_count || next->part >= 0 || m->v[next->value].op != op ||
 		m->v[step->value].next != i + 1)
 		return 0;
-	operands = port_mix_operands(m, next, of);
+	operands = port_mix_operands(m, next, operand_indices);
 	for (k = 0; k < operands; k++)
-		if (of[k] == step->value)
+		if (operand_indices[k] == step->value)
 		{
 			if (next->after[k] != PORT_MIX_NEVER)
 				return 0;
@@ -114,7 +130,8 @@ static inline __attribute__((always_inline)) void port_mix_select_work(struct po
 	}
 }
 
-/* Fold a following add into the multiply if both use constants or both use vectors. */
+/* Take the next step into this multiplication if it is an addition and the only reader of the product. The multiplier and
+   what is added have to be both constants or both vectors. Returns 1 if the instruction now covers the next step too. */
 static inline __attribute__((always_inline)) int port_mix_pair_add(struct port_mix_list *list,
 	int i, struct port_mix_do *made)
 {
@@ -137,7 +154,8 @@ static inline __attribute__((always_inline)) int port_mix_pair_add(struct port_m
 	return 1;
 }
 
-/* Combine an upper bound and the following lower bound when no other step needs the first result. */
+/* Take the next step into this upper bound if it is a lower bound and the only reader of the result. Returns 1 if the
+   instruction now covers the next step too. */
 static inline __attribute__((always_inline)) int port_mix_pair_bounds(struct port_mix const *m,
 	int i, struct port_mix_do *made)
 {
@@ -154,11 +172,13 @@ static inline __attribute__((always_inline)) int port_mix_pair_bounds(struct por
 static inline __attribute__((always_inline)) void port_mix_release_inputs(struct port_mix *m,
 	struct port_mix_step const *step)
 {
-	int of[3], operands = port_mix_operands(m, step, of);
-	port_mix_let_go(m, step, of, operands);
+	int operand_indices[3], operands = port_mix_operands(m, step, operand_indices);
+	port_mix_let_go(m, step, operand_indices, operands);
 }
 
-/* A single instruction or a pair may reuse its inputs' slots for the result. */
+/* Take a slot for the result of an instruction that covers COUNT steps from step I on, and return the number of the vector
+   there. The result is the last step's. First the slots of inputs that no later step reads are freed, and those of the
+   constants put in vectors for this instruction, so the result may take one of these. */
 static inline __attribute__((always_inline)) unsigned short port_mix_reuse_slots(struct port_mix_list *list, int i, int count)
 {
 	struct port_mix *m = list->m;
@@ -171,12 +191,14 @@ static inline __attribute__((always_inline)) unsigned short port_mix_reuse_slots
 	return (unsigned short)(PORT_WIDE_REGISTERS + result->home);
 }
 
-/* Append one instruction and return the number of program steps it covers. */
+/* Append the instruction for step I after any instructions that load its constants into vectors.
+   Combine it with the next step if possible. It produces the value of the last step it covers.
+   Return the number of steps covered (1 or 2). */
 static int port_mix_list_value(struct port_mix_list *list, int i)
 {
 	struct port_mix *m = list->m;
 	struct port_mix_value const *v = &m->v[m->steps[i].value];
-	struct port_mix_do made;
+	struct port_mix_do made, *step;
 	int count = 1;
 	memset(&made, 0, sizeof(made));
 	port_mix_select_work(list, v, &made);
@@ -185,11 +207,15 @@ static int port_mix_list_value(struct port_mix_list *list, int i)
 	else if (v->op == PORT_MIX_LEAST)
 		count += port_mix_pair_bounds(m, i, &made);
 	made.into = port_mix_reuse_slots(list, i, count);
-	*port_mix_do(list, made.work) = made;
+	step = port_mix_reserve(list);
+	if (step)
+		*step = made;
 	return count;
 }
 
-/* the steps in their order into STEPS; how many bytes, 0 when they do not fit */
+/* Writes the program's steps in order into STEPS as a list of instructions that ends
+   with PORT_DO_END. Returns the bytes used, or 0 when the list or the kept slots have
+   no room. */
 static unsigned port_mix_write_list(struct port_mix *m, struct port_mix_do *steps, size_t bytes)
 {
 	struct port_mix_list list = { m, steps, steps + bytes / sizeof(*steps), 0 };
@@ -204,10 +230,11 @@ static unsigned port_mix_write_list(struct port_mix *m, struct port_mix_do *step
 		{
 			unsigned short const from = port_mix_vector(&list, step->value);
 			struct port_mix_do *out = port_mix_do(&list, PORT_DO_OUT);
-			int const of[3] = { step->value };
+			if (!out)
+				return 0;
 			out->a = from;
 			out->into = (unsigned short)step->part;
-			port_mix_let_go(m, step, of, 1);
+			port_mix_release_inputs(m, step);
 			m->kept &= ~list.lent;
 			i++;
 		}

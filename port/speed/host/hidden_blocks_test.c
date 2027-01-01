@@ -3,7 +3,7 @@
    of each block of eight columns and rows), a host C test of
    port/speed/test.py's. It takes that file in whole.
 
-   Each scene is one memory, colour and depth, and a row of draws on it: meshes
+   Each scene is one memory, color and depth, and a row of draws on it: meshes
    and large triangles before and behind what is there, some seen nearly from
    their edge, with six depth functions, depth writes on and off, the stencil
    with operations that keep and that change a word where a test fails, an
@@ -32,7 +32,9 @@
 #define TEST_DRAWS 12
 #define TEST_TRIANGLES 48
 
+/* the values of port_raster_coarse_value, and how many there are */
 enum test_coarse_mode { TEST_COARSE_OFF, TEST_COARSE_ON, TEST_COARSE_CHECK, TEST_COARSE_MODES };
+/* the places of the check's three counts in port_raster_coarse_counts */
 enum { TEST_TRIMMED_BOXES, TEST_SKIPPED_PIXELS, TEST_WRONG_PIXELS };
 
 struct test_draw
@@ -40,7 +42,9 @@ struct test_draw
 	struct port_triangle triangles[TEST_TRIANGLES];
 	struct port_pixel_state pixel;
 	unsigned count;
-	int set, box[4];        /* before the draw: the depth words of a box set to WORD */
+	/* With SET, the depth words of a box (left, right, top, bottom, the last ones included) are set to WORD
+	   before the draw. WORD has the depth in its upper 24 bits and the stencil in the lower 8. */
+	int set, box[4];
 	DWORD word;
 };
 static struct test_draw test_draws[TEST_DRAWS];
@@ -53,12 +57,16 @@ static float test_far(float least, float most)
 	return powf(10.0f, least + (most - least) * test_part());
 }
 
+/* Fills D with a random draw: the box of depth words to set before it, the depth test, now and then an alpha
+   test and the stencil, then the triangles. A draw has one to three triangles about 400 pixels wide, or a mesh of
+   triangles of about 60 or 14 pixels. NEAR is the distance from the eye that all of them lie around. STEEP lets one
+   triangle in four run far into the depth, and THIN makes one in six nearly a line. */
 static void test_make_draw(struct test_draw *d)
 {
 	static DWORD const compare[] = { D3DCMP_LESSEQUAL, D3DCMP_LESSEQUAL, D3DCMP_LESSEQUAL, TEST_CMP_LESS,
 		D3DCMP_EQUAL, D3DCMP_GREATER, D3DCMP_ALWAYS, D3DCMP_GREATEREQUAL };
 	static DWORD const steps[] = { D3DSTENCILOP_KEEP, D3DSTENCILOP_KEEP, D3DSTENCILOP_KEEP,
-		D3DSTENCILOP_REPLACE, TEST_STENCIL_INCRSAT, TEST_STENCIL_INVERT };
+		D3DSTENCILOP_REPLACE, PORT_PIXEL_STENCIL_INCREMENT_SATURATE, PORT_PIXEL_STENCIL_INVERT };
 	struct port_pixel_state *p = &d->pixel;
 	unsigned size_class = test_next(4), k, i, part;
 	float size = size_class == 0 ? 400.0f : size_class == 1 ? 60.0f : 14.0f, near = test_far(2.0f, 6.5f);
@@ -69,7 +77,7 @@ static void test_make_draw(struct test_draw *d)
 	d->box[2] = (int)test_next(TEST_HEIGHT);
 	d->box[3] = d->box[2] + (int)test_next(TEST_HEIGHT - (unsigned)d->box[2]);
 	d->word = test_next(2) ? 0xffffff00u : (DWORD)test_far(1.5f, 6.5f) << 8 | test_next(256);
-	test_first_colour_alone(p);
+	test_first_color_alone(p);
 	p->counts = &test_counts;
 	p->depth = test_next(12) ? D3DZB_USEW : TEST_DEPTH_Z;
 	p->depth_function = compare[test_next(8)];

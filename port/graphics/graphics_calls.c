@@ -3,11 +3,15 @@
    aside, graphics_push.c, which stay on the game's thread). Each goes on to the device's function at
    once; or, with a second thread for the drawing (graphics_second.h), it is one of these:
 
-   - It is queued, with a copy of what it points to: the game may change its words right after a call, as
-     the console's device had taken them too.
+   - It is queued. The queue copies arguments the game may change right after
+     the call, just as the console's device takes those words at the call.
+     For data the device reads only when it draws, the queue keeps the game's
+     addresses and copies changed pieces before each draw, as described below.
+   - Swap closes the queue with a present. The game paces the picture
+     and can run its next tick before taking the device back.
    - It is a question the queue's side can answer: a state read back, a count of pixels that is there.
    - It has to find the device's work done: the game asks for memory it is about to write, creates,
-     releases, locks, or shows the picture (graphics_calls_after.c). The queue is emptied first, and the
+     releases or locks (graphics_calls_after.c). The queue is emptied first, and the
      device is then the game's thread's, as without the second thread.
 
    Start at port_call_room for an ordinary call and port_draw_call_room for a draw.
@@ -19,7 +23,8 @@
    queued draws find copies of them: before each draw the game's thread compares them with those it sent
    last, and sends the ones that changed (port_calls_look). Vertex buffers and texels are not copied: the game
    asks before it writes over what a draw may still read, and gives no block of its caches away in the
-   picture that used it. HALO2_PORT_SECOND_THREAD=check holds it to that (graphics_calls_check.c). */
+   picture that used it. HALO2_PORT_SECOND_THREAD=check looks for changes to the memory while calls
+   are queued (graphics_calls_check.c). */
 
 #define _GNU_SOURCE
 #include <fenv.h>
@@ -28,6 +33,7 @@
 #include <xmmintrin.h>
 
 #include "graphics_calls_internal.h"
+#include "graphics_cores.h"
 #include "graphics_shapes.h"
 #include "graphics_target.h"
 #include "graphics_thread_id.h"
@@ -69,6 +75,8 @@ static port_thread_id port_calls_thread;
 
 /* ---- what the device looks at when it draws ---- */
 
+/* port_pieces: where each piece starts in struct port_looked_at and how many bytes it has. The entries stand in
+   the order of enum port_piece (graphics_calls_internal.h), which gives a piece its number here. */
 #define PORT_PIECE(member) { offsetof(struct port_looked_at, member), sizeof(((struct port_looked_at *)0)->member) }
 #define PORT_PIECE_FOUR(member, first) \
 	PORT_PIECE(member[first]), PORT_PIECE(member[first + 1]), PORT_PIECE(member[first + 2]), PORT_PIECE(member[first + 3])
@@ -82,7 +90,7 @@ static struct
 };
 
 void const *port_game_piece_addresses[PORT_PIECES];
-DWORD port_looked_streams[PORT_CALL_STREAMS][PORT_CALL_STREAM_WORDS];
+DWORD port_looked_streams[PORT_CALL_STREAMS][PORT_STREAM_WORDS];
 /* the pieces as they were sent last */
 static struct port_looked_at port_looked_sent;
 /* the device's: the copies its draws read, and the textures' headers they stand for */
@@ -101,19 +109,17 @@ void const *port_calls_header_of(void const *header)
 	return at < sizeof(port_looked_copy.textures) ? port_looked_textures[at / sizeof(port_looked_copy.textures[0])] : header;
 }
 
-/* As in graphics_streams.c, smaller values cannot point to a buffer header. */
-#define PORT_STREAM_HEADER_MIN 0x10000u
-
-/* a stream's three words: the first names its buffer's header, or nothing the device can read.
-   Replace the header's address with the copy's */
-static void port_calls_stream(unsigned stream, DWORD words[PORT_CALL_STREAM_WORDS])
+/* Keeps a stream's three words as the game gave them, and replaces the address of its buffer's header in WORDS
+   with the copy's. The first word is that address. Below PORT_STREAM_HEADER_MIN it names nothing the device
+   can read: the word stays as it is, and the stream has no piece to copy. */
+static void port_calls_stream(unsigned stream, DWORD words[PORT_STREAM_WORDS])
 {
-	DWORD const address = words[PORT_CALL_STREAM_BUFFER];
+	DWORD const address = words[PORT_STREAM_BUFFER];
 	void const *header = address < PORT_STREAM_HEADER_MIN ? NULL : (void const *)PORT_LOAD(void const *, address);
 	memcpy(port_looked_streams[stream], words, sizeof(port_looked_streams[stream]));
 	port_game_piece_addresses[PORT_PIECE_STREAM + stream] = header;
 	if (header)
-		words[PORT_CALL_STREAM_BUFFER] = (DWORD)PORT_STORE(port_piece_copy(PORT_PIECE_STREAM + stream, header));
+		words[PORT_STREAM_BUFFER] = (DWORD)PORT_STORE(port_piece_copy(PORT_PIECE_STREAM + stream, header));
 }
 
 struct port_call_piece
@@ -158,7 +164,8 @@ static void port_calls_round(void)
 	call->sse = now[0];
 }
 
-/* before a draw is queued: the pieces that changed since they were sent */
+/* Queues changes to the rounding controls and the data the device reads
+   at draw time. Compares each piece with the last copy sent. */
 static void port_calls_look(void)
 {
 	unsigned piece;
@@ -222,7 +229,13 @@ static void port_calls_give(void)
 	port_graphics.stipple = port_piece_copy(PORT_PIECE_PATTERN, port_graphics.stipple);
 	for (i = 0; i < port_graphics.stream_count; i++)
 		port_calls_stream(i, port_graphics.streams[i]);
+	if (port_second_mode() == PORT_SECOND_CHECK)
+	{
+		port_calls_check_target(port_game_piece_addresses[PORT_PIECE_TARGET]);
+		port_calls_check_target(port_game_piece_addresses[PORT_PIECE_DEPTH]);
+	}
 	port_calls_away = 1;
+	/* no control words are like this, so port_calls_round sends the real ones */
 	memset(port_rounding_sent, 0xff, sizeof(port_rounding_sent));
 	port_calls_round();
 }
@@ -253,10 +266,12 @@ void port_calls_finish(void)
 	port_graphics.stipple = (DWORD *)port_game_piece_addresses[PORT_PIECE_PATTERN];
 	for (i = 0; i < port_graphics.stream_count; i++)
 		if (port_game_piece_addresses[PORT_PIECE_STREAM + i])
-			port_graphics.streams[i][PORT_CALL_STREAM_BUFFER] =
+			port_graphics.streams[i][PORT_STREAM_BUFFER] =
 				(DWORD)PORT_STORE(port_game_piece_addresses[PORT_PIECE_STREAM + i]);
 	if (port_second_mode() == PORT_SECOND_CHECK)
 		port_calls_check_done();
+	if (!port_calls_open)
+		port_swap_finish(1);
 }
 
 /* Records the game's drawing thread and decides whether it can queue calls
@@ -264,11 +279,14 @@ void port_calls_finish(void)
    because it owns the window and prepares a new level's shapes.
    Only Vulkan uses the second thread. Software drawing has its own threads.
    Recording also keeps calls on the game's thread because the recorder
-   needs to identify the game functions that write the push words. */
+   needs to identify the game functions that write the push words. A film's
+   whole picture stays there too: the poll immediately after
+   bink_render_movie_quad can return the loan before Swap. */
 static void port_calls_begin(void)
 {
 	port_calls_thread = port_this_thread();
-	port_calls_open = port_second_mode() != PORT_SECOND_OFF && port_vulkan_on() && !port_record_active() && port_second_ready();
+	port_calls_open = port_second_mode() != PORT_SECOND_OFF && port_vulkan_on() &&
+		!port_record_active() && !port_film_on_screen() && port_second_ready();
 }
 
 /* Prepares to queue a call and returns 1 if queuing is open, or 0 otherwise.
@@ -282,6 +300,31 @@ static int port_calls_queued(void)
 	if (!port_calls_away)
 		port_calls_give();
 	port_push_run();
+	/* An oversized block of push words takes the device back. */
+	return port_calls_away;
+}
+
+PORT_GFX_CALL(D3DDevice_Swap);
+static void port_run_swap(void const *at)
+{
+	port_D3DDevice_Swap(*(DWORD const *)at);
+	port_cores_picture(1);
+}
+
+int port_calls_swap(DWORD flags)
+{
+	DWORD *call;
+	if (!port_calls_open || port_film_on_screen())
+		return 0;
+	/* Include even the words the game wrote directly after its last draw.
+	   Nothing from the next picture may follow this entry before the flip. */
+	if (!port_calls_queued())
+		return 0;
+	port_calls_round();
+	call = port_second_call(port_run_swap, sizeof(*call));
+	*call = flags;
+	port_calls_open = 0;
+	port_swap_pace();
 	return 1;
 }
 
@@ -297,38 +340,53 @@ static void *port_call_room(void (*run)(void const *call), size_t bytes)
 /* Reserves room for a draw after queuing changes to the rounding controls
    and the data the device reads at draw time. Returns NULL if the game's
    thread must make the call itself. In that case it has the device back.
-   For Begin, the game calls port_second_go at End. */
+   The caller fills the room and then calls port_second_go. Begin leaves
+   that call to port_game_D3DDevice_End. In late mode the second thread
+   waits until the game needs room or waits for queued calls to finish.
+   In other modes port_second_go lets the second thread run the draw. */
 static void *port_draw_call_room(void (*run)(void const *call), size_t bytes)
 {
+	void *room = NULL;
 	if (port_calls_queued())
+	{
 		port_calls_look();
-	return port_call_room(run, bytes);
+		room = port_second_call(run, bytes);
+	}
+	if (!room)
+		port_calls_finish();
+	return room;
 }
 
 /* ---- calls queued with their words alone ----
 
-   PORT_CALL_QUEUED_n(Name, "_Name@N", type, ...): a call of n words */
+   PORT_CALL_QUEUED_n(Name, "_Name@N", type, ...): a call of n words. It makes struct port_call_<Name>, which
+   holds the words, port_run_<Name>, which makes the device's call from them, and port_game_<Name>, which queues
+   them or makes the device's call at once.
+
+   PORT_CALL_QUEUED takes the same written out: PARAMETERS in their parentheses, WORDS as the struct's members,
+   LIST as the parameters' names in parentheses, and ARGUMENTS as the device's call reads them from CALL.
+   PORT_CALL_LIST takes the parentheses off LIST so PORT_CALL_VALUE can initialize the argument record. */
 
 #define PORT_CALL_LIST(...) __VA_ARGS__
+#define PORT_CALL_VALUE(name, list) ((struct port_call_##name){ PORT_CALL_LIST list })
 #define PORT_CALL_QUEUED(name, symbol, parameters, words, list, arguments) \
 	PORT_CALL_NAMED(name, symbol); \
 	struct port_call_##name \
 	{ \
 		words \
 	}; \
-	static void port_run_##name(void const *at) \
+	static inline __attribute__((always_inline)) void port_run_##name(void const *at) \
 	{ \
 		struct port_call_##name const *call = at; \
 		port_##name arguments; \
 	} \
 	void WINAPI port_game_##name parameters \
 	{ \
-		struct port_call_##name const own = { PORT_CALL_LIST list }, *call = &own; \
-		struct port_call_##name *room = port_call_room(port_run_##name, sizeof(own)); \
+		struct port_call_##name *room = port_call_room(port_run_##name, sizeof(*room)); \
 		if (room) \
-			*room = own; \
+			*room = PORT_CALL_VALUE(name, list); \
 		else \
-			port_##name arguments; \
+			port_run_##name(&PORT_CALL_VALUE(name, list)); \
 	}
 #define PORT_CALL_QUEUED_1(name, symbol, A) PORT_CALL_QUEUED(name, symbol, (A a), A a;, (a), (call->a))
 #define PORT_CALL_QUEUED_2(name, symbol, A, B) \
@@ -591,7 +649,7 @@ struct port_call_streams
 {
 	D3DVERTEXATTRIBUTEFORMAT *table;
 	UINT count;
-	DWORD streams[][PORT_CALL_STREAM_WORDS];
+	DWORD streams[][PORT_STREAM_WORDS];
 };
 
 static void port_run_streams(void const *at)
@@ -629,6 +687,10 @@ struct port_call_texture
 	void *header;
 };
 
+/* Sets a stage's texture on the second thread. The device is given the stage's copy, which has one address for
+   every texture, and port_looked_textures keeps the game's own header for port_calls_header_of. When the game
+   has released the old texture, the change does not come here: port_game_stage leaves it to the game's thread,
+   where port_resource_unset can free the texture. */
 static void port_run_texture(void const *at)
 {
 	struct port_call_texture const *call = at;
@@ -643,7 +705,7 @@ static void port_run_palette(void const *at)
 }
 
 /* Sets up a texture or palette change for a stage. Returns 1 if the change
-   is queued or the stage already has this texture or palette. Returns 0
+   is queued or queuing is open and the stage already has this texture or palette. Returns 0
    if the caller must make the change directly on the game thread.
    This includes changes where the game has already released the old
    resource and the device must unset it (port_resource_unset). */
@@ -867,6 +929,12 @@ static void port_run_words(void const *at)
 void port_calls_words(DWORD const *words, DWORD count)
 {
 	DWORD *room;
+	if (!port_calls_open)
+	{
+		port_calls_finish();
+		port_push_words(words, count);
+		return;
+	}
 	port_calls_look();
 	room = port_second_call(port_run_words, (1 + (size_t)count) * sizeof(*words));
 	if (!room)
@@ -889,6 +957,12 @@ static void port_run_vertex_anew(void const *at)
 
 void port_calls_vertex_anew(void)
 {
+	if (!port_calls_open)
+	{
+		port_calls_finish();
+		port_push_vertex_anew();
+		return;
+	}
 	port_second_call(port_run_vertex_anew, 0);
 }
 
@@ -913,15 +987,18 @@ HRESULT WINAPI port_game_D3DDevice_EndVisibilityTest(DWORD index)
 	return S_OK;
 }
 
-/* Returns the pixel count for a visibility test. The game reads results
-   from earlier pictures. While the second thread owns the device, the
-   game can read an available count directly if it has not ended that
-   test since the handoff. Otherwise it waits for the queued calls and
-   asks the device for the result. */
+/* Gets the result of a visibility test. Returns S_OK on success or
+   E_FAIL for an invalid index. On success it writes the pixel count
+   to PIXELS and the timestamp to TIMESTAMP if those pointers are nonnull.
+   The game reads results from earlier pictures. While the second thread
+   owns the device, the game can read a completed test's count directly
+   if it has not ended that test since the handoff and neither Vulkan
+   checking nor visibility logging is active. Otherwise it waits for
+   the queued calls and asks the device for the result. */
 HRESULT WINAPI port_game_D3DDevice_GetVisibilityTestResult(DWORD index, UINT *pixels, ULONGLONG *timestamp)
 {
-	if (port_calls_away && index < PORT_VISIBILITY_TESTS && !(port_calls_tests[index / 32] >> index % 32 & 1) &&
-		port_visibility_counted(index, pixels, timestamp))
+	if (port_calls_open && port_calls_away && index < PORT_VISIBILITY_TESTS &&
+		!(port_calls_tests[index / 32] >> index % 32 & 1) && port_visibility_counted(index, pixels, timestamp))
 		return S_OK;
 	port_calls_finish();
 	return port_D3DDevice_GetVisibilityTestResult(index, pixels, timestamp);

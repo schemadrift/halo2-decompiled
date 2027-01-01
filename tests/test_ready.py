@@ -1,7 +1,8 @@
-"""Test which functions are ready to decompile and which addresses contributors claim.
+"""Test how the matching tools find unfinished functions in a fork.
 
-Run pytest tests/test_ready.py. The tests use sample inventory rows and
-Markdown tables in the format of issue #9.
+Run pytest tests/test_ready.py. The samples use the Active claims table
+from issue #9 to test which address ranges the tool skips.
+CONTRIBUTING.md explains how to claim files in a draft pull request.
 """
 from matching.ready import components, covers, line, parse_claims, ready, without_claims
 
@@ -42,21 +43,25 @@ def test_ready_counts_decompiled_callees_and_skips_decompiled_functions():
     assert {r['va'] for r in ready(rows)} == {'00000010', '00000050', '00000060'}
 
 
-def test_ready_for_havok_lists_havok_and_ignores_game_callees():
+def test_ready_for_physlib_lists_physlib_and_ignores_game_callees():
     rows = dict([
-        (0x10, row(0x10, owner='third:havok', calls=[0x20], size=8)),  # calls a todo Havok function
-        (0x20, row(0x20, owner='third:havok', size=4)),                # leaf
-        (0x30, row(0x30, owner='third:havok', calls=[0x40], size=6)),  # calls back into the game
+        (0x10, row(0x10, owner='third:physics_library', calls=[0x20], size=8)),  # calls a todo physics library function
+        (0x20, row(0x20, owner='third:physics_library', size=4)),                # leaf
+        (0x30, row(0x30, owner='third:physics_library', calls=[0x40], size=6)),  # calls back into the game
         (0x40, row(0x40)),                                             # todo game function
         (0x50, row(0x50, size=2)),                                     # listed only for the game
     ])
-    assert [r['va'] for r in ready(rows, 'third:havok')] == ['00000020', '00000030']
+    assert [r['va'] for r in ready(rows, 'third:physics_library')] == ['00000020', '00000030']
     assert [r['va'] for r in ready(rows)] == ['00000050', '00000040']
 
 
 def test_ready_treats_recursion_as_one_unit():
-    rows = {0x10: row(0x10, calls=[0x20]), 0x20: row(0x20, calls=[0x10])}
+    # Neither an unknown address nor an unfinished function of another owner blocks the group.
+    rows = {0x10: row(0x10, calls=[0x20, 0x30]), 0x20: row(0x20, calls=[0x10, 0x40]),
+            0x30: row(0x30, owner='third:physics_library')}
     assert {r['va'] for r in ready(rows)} == {'00000010', '00000020'}
+    rows[0x40] = row(0x40)
+    assert [r['va'] for r in ready(rows)] == ['00000040']
 
 
 def test_ready_leaves_out_disabled_drafts():

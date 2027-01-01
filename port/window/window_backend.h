@@ -4,7 +4,9 @@
    window_system.c by Windows's own calls, port/android/host/window.c in the
    window that Android gives the app. It fills in the calls of struct
    port_window_backend, and turns the system's events into calls of
-   port_window_on_key and those after it.
+   port_window_on_key and those after it. The Windows section also declares
+   the message queue options and rectangle comparison shared by the Windows
+   backend and its tests.
 
    Keys are numbered by the USB HID keyboard usage table (a public standard: 4 is the
    letter A, 44 the space bar, 224 the left control key), which the window library
@@ -28,8 +30,9 @@ struct port_window_picture
 	unsigned x, y, width, height;
 };
 
-/* Return 1 if the buffer has room for the requested bytes.
-   On failure keep the previous allocation and capacity. */
+/* Grows the buffer if it is smaller than the requested bytes. This can move it and
+   updates PIXELS and CAPACITY. Returns 1 if the buffer now has room, or 0 if there is
+   no memory. On failure the previous allocation and capacity stay. */
 static inline __attribute__((always_inline)) int port_window_reserve_pixels(unsigned char **pixels,
 	size_t *capacity, size_t bytes)
 {
@@ -66,8 +69,8 @@ struct port_window_backend
 	   4,096 events per call so a flood of events cannot hold up a frame.
 	   A backend with its own event thread takes no events here. */
 	void (*pump)(void);
-	/* the mouse captured (hidden, held in the window, its motion relative) or let go; 1 when
-	   the backend did it */
+	/* Requests mouse capture (hidden, held in the window, its motion relative) or release.
+	   Returns 1 if the backend accepts the request. Windows can defer capture. */
 	int (*capture)(int on);
 	/* 1 when the window has the keyboard focus now (asked once, after the window opens) */
 	int (*query_focus)(void);
@@ -79,8 +82,9 @@ struct port_window_backend
 	void (*describe)(char *text, size_t room);
 	/* the library's number for the window (0 when it has none) */
 	unsigned (*window_id)(void);
-	/* Sets the window title to the given plain ASCII text. Returns 1 on success
-	   or 0 if the backend cannot set it and reports why in a note.
+	/* Sets the window title to the given plain ASCII text. Returns 1 if the backend
+	   accepts the request or 0 on failure. Windows can post the request to the
+	   window's thread. The library reports a missing title call in a note.
 	   Android owns the title and returns 1 without changing it. */
 	int (*title)(const char *text);
 	/* Hides the window immediately when port_window_end closes it. Returns 1 on
@@ -88,11 +92,15 @@ struct port_window_backend
 	   The program may keep running for a while. It draws no more frames,
 	   but a status request can still call window_id. */
 	int (*hide)(void);
-	/* 0 when the system's queue holds no message now, so that a pump would take nothing, and
-	   1 when it may hold one. Asked at a frame whose events the game's next read can take
-	   instead (docs/scripts_and_counts.md, "Where the events' time goes"). NULL when the
+	/* 0 when the queue appears empty or the window's own thread handles messages.
+	   1 when the caller should pump. Asked at a frame if a gamepad read checked events
+	   since the previous frame (docs/scripts_and_counts.md, "Where the events' time goes"). NULL when the
 	   backend cannot tell cheaply: its pump is always made */
 	int (*waiting)(void);
+	/* 1 while the window is full screen, whether this program made it so or the desktop, as far as the backend
+	   hears of the desktop's switches (SDL 2 on X11 does not). NULL when the backend cannot tell, or when its
+	   system switches no window by itself: what was asked for last counts then */
+	int (*is_full)(void);
 };
 
 /* the window's title as it opens (window_title.c has what comes to stand beside it). With
@@ -148,10 +156,13 @@ unsigned long port_window_system_asked_again(void);
 
 /* ---- the events (window_player.c, window.c, window_counts.c) ---- */
 
-/* From the backend's pump, on the presenting thread, or from the window's own thread
-   (port_window_on_thread) at any moment. The message's own time by the system's clock comes
-   before its keys and buttons (milliseconds, 32 bits of it); a backend that knows none never
-   gives one */
+/* The backend reports the player's input and the window's changes through these calls. It
+   makes them from its pump, on the presenting thread, or from the window's own thread
+   (port_window_on_thread) at any moment.
+
+   port_window_on_message_time gives the message's own time by the system's clock
+   (milliseconds, 32 bits of it). It comes before the message's keys and buttons. A backend
+   that knows no such time never calls it. */
 void port_window_on_message_time(unsigned milliseconds);
 void port_window_on_key(unsigned key, int down);
 void port_window_on_button(unsigned button, int down); /* 1 left, 2 middle, 3 right, 4 and 5 the side buttons */
@@ -177,7 +188,12 @@ enum { PORT_WINDOW_CLOSING_ASKED = 1, PORT_WINDOW_CLOSING_LEVEL, PORT_WINDOW_CLO
 int port_window_closing(void);
 /* what the title says meanwhile; NULL with no close on its way */
 const char *port_window_closing_words(void);
-/* once a presented frame: a close that waits, and the look at the addresses left */
+/* 1 while the game, on any of its threads, waits for a disk that is away. The runtime has this call
+   (port/runtime/host_waits.h); in a program without the runtime window_room.c's own gives 0 */
+int PORT_WINDOW_CALL port_host_disk_away(void);
+/* Carries on a close that waits. With none, checks whether enough address space is left.
+   The presenting thread calls it once per frame with no lock held if the window
+   is still open after the frame's events. */
 void port_window_room_step(double now);
 /* 1 while the game's time runs, in a level or in the menus' own map, with its updates so far
    in *TICKS; 0 with no map, in a pause and without the game */
@@ -224,14 +240,15 @@ void port_window_fit(unsigned frame_width, unsigned frame_height, unsigned area_
 void port_window_draw(unsigned char *area, size_t area_pitch, const unsigned char *pixels, unsigned width,
 	unsigned height, unsigned pitch, const struct port_window_picture *picture);
 
-/* What a picture of the given size needs by its filter (HALO2_PORT_WINDOW_FILTER;
-   docs/picture.md, "Sharp or smooth pixels"):
+/* Returns how to draw a picture of the given size with the player's filter
+   (HALO2_PORT_WINDOW_FILTER; docs/picture.md, "Sharp or smooth pixels"):
 
-   - PORT_WINDOW_NEAREST: each picture pixel is the frame's pixel nearest its centre. So with
-     the filter nearest, with linear at the frame's own size, and with sharp at a whole
-     multiple of the frame both ways.
-   - PORT_WINDOW_LINEAR: each is blended from the four frame pixels round its centre, weighted
-     by distance. So with linear, and with sharp where no whole factor above 1 fits.
+   - PORT_WINDOW_NEAREST: each picture pixel is the frame's pixel nearest its center. The
+     filter nearest always gives this. The filter linear gives it at the frame's own size,
+     and sharp gives it at a whole multiple of the frame both ways.
+   - PORT_WINDOW_LINEAR: each is blended from the four frame pixels round its center, weighted
+     by distance. The filter linear gives this at any other size, and sharp gives it where no
+     whole factor above 1 fits.
    - PORT_WINDOW_SHARP: repeat each frame pixel factor_x times across and
      factor_y times down, then blend the result to the picture's size.
      Repeated copies of the same pixel blend to the same color. Each axis
@@ -253,12 +270,18 @@ const char *port_window_filter_name(void);
 /* whether the setting asks for it. The window reads the setting before it calls the backend's
    open. A backend whose drawing has no such wait says so in a note */
 int port_window_refresh_wanted(void);
-/* told once the drawing is set up: it waits (1), at the display's rate in hertz (0: not
-   known); and again when it no longer does (0, as the renderer gave up) */
+/* Reports that the renderer accepts the wait (1), with the display's rate in hertz
+   (0 if unknown), or that the renderer stops drawing (0). Temporary changes to
+   the wait on Wayland do not change this report. */
 void port_window_on_refresh_wait(int waits, int hertz);
-/* the seconds a drawn frame's hand-over took while that wait was on: the wait, and any
-   drawing the renderer does at its hand-over (a part of the showing's time) */
+/* the seconds a drawn frame's hand-over takes while the renderer accepts the wait,
+   including any wait and drawing at hand-over (a part of the showing's time).
+   This includes hand-overs while the window temporarily turns off the wait on Wayland. */
 void port_window_on_waited(double seconds);
+
+/* Whether an input device came or went since the last look, and 1 at the first look. FOLDER is where Linux keeps them
+   (/dev/input), which changes then; 0 where there is no such folder. */
+int port_window_devices_changed(const char *folder);
 
 /* ---- what a backend tells of its time (window_counts.c) ---- */
 

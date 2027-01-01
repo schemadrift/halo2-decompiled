@@ -1,21 +1,27 @@
-/* port/speed/host/unchanged_pixels_test.c: draws that leave a pixel's colour
-   as it was where a texel or a corner's colour is 0, a host C test of
+/* port/speed/host/unchanged_pixels_test.c: draws that leave a pixel's color
+   as it was where a texel or a corner's color is 0, a host C test of
    port/speed/test.py's. It takes graphics_plan_unchanged.c in whole, to turn its
-   setting.
+   setting. Start at main, which has test_both make each draw twice and compares
+   the two.
 
    Random draws, each made twice on the same memory: every span worked out,
-   then as the settings ask. A draw is a few triangles weighed through 1/w or
+   then as the settings ask. If the colors match but the counts differ, the test repeats both
+   draws, up to eight pairs in all (test_both says why). If the final colors match,
+   the test also checks depth.
+   A draw is a few triangles weighed through 1/w or
    not, of one to four stages that read textures of every kind, half of each
-   often black or with an alpha of 0, some of one colour, with borders, several
+   often black or with an alpha of 0, some of one color, with borders, several
    levels, up to four reads a pixel and a coordinate that is NaN now and
-   then; its colour program is random (inputs, mappings, dot products, the
+   then; its color program is random (inputs, mappings, dot products, the
    multiplexer, the outputs' steps, the last sum), and so are its blend, its
    channels, its depth test and its stencil. A third of the draws are passes: a
    rectangle whose textures step evenly, so whole runs of spans can be left out
    (port_wide8_even_unchanged). A color or the fog at their corners is
-   infinite or NaN in half of them. A sixth of the draws are lights: two textures,
-   mostly 0 and in several levels, whose sum is added. Color, depth and every
-   count must be the same.
+   infinite or NaN in half of them. A sixth of the draws are lights: two textures
+   of one to three levels, mostly 0, whose sum is added, one time in four
+   multiplied with the texel of a cube map. Color, depth and every count must be
+   the same. The test compares the count of second levels weighed only when
+   raster counts are on and the wide check is off.
 
    Prints the number of draws, draws that qualify for the shortcut, passes
    read by rows that qualify, pixels shaded, an estimate of pixels left
@@ -27,16 +33,23 @@
 
    Argument 2 selects another sequence of draws. Argument 3 introduces
    a fault in the shortcut. Fault 1 ignores alpha in the channel mask.
-   Fault 2 sets the destination blend factor to one. Fault 3 treats
-   a texel's zero alpha as sufficient for any program. Fault 4 accepts
-   either of two texels that must both be zero. Fault 5 asks a pass's
-   corners for their red and not for their green and blue. */
+   Fault 2 sets the destination blend factor to one. For a qualifying
+   plan, fault 3 replaces the first used stage's test with a zero alpha
+   test if it holds alpha, or removes that test otherwise. Fault 4 accepts
+   either of two texels that must both be zero. Fault 5 removes green
+   and blue from the tests of both corner colors. */
 
-/* (the drawing calls the two below, which count and put in the faults) */
+/* "Dark" in these names is the shortcut under test: a zero in a texel, in a
+   pair of texels or in a corner's color leaves a pixel's color as it was, so
+   the drawing can skip work there. The drawing calls the two functions below
+   in place of its own. They call the drawing's own, note the draws that
+   qualify and put in the faults. */
 #define port_pixel_plan_dark port_pixel_plan_dark_own
 #define port_pixel_plan_dark_by port_pixel_plan_dark_by_own
 #include "test_random_draws.h"
 #include "../../graphics/graphics_plan_unchanged.c"
+#include "../../graphics/graphics_raster_internal.h"
+#include "../../graphics/graphics_combiners.h"   /* graphics_stages.h defines PORT_PIXEL_WIDE_CHECK. */
 #undef port_pixel_plan_dark
 #undef port_pixel_plan_dark_by
 
@@ -61,7 +74,10 @@ void port_pixel_plan_dark(struct port_pixel_plan *plan, struct port_pixel_state 
 				plan->dark_parts[stage] = plan->textures[stage].held & 7;
 }
 
-/* Note that a triangle of a pass qualifies, and put in fault 5. */
+/* Return a mask of the corner color channels and texel tests that can
+   show that a pass leaves pixels unchanged. Zero means none can.
+   Record whether the original mask qualifies the triangle. Fault 5
+   removes green and blue from both corner colors in the returned mask. */
 unsigned port_pixel_plan_dark_by(struct port_pixel_plan const *plan)
 {
 	unsigned const greens_and_blues = 6u | 6u << PORT_DARK_SECOND, by = port_pixel_plan_dark_by_own(plan);
@@ -99,9 +115,10 @@ static void test_box_texture(void)
 				*(DWORD *)(s->bits + (size_t)y * s->pitch + 4 * x) &= ~zero;
 }
 
-/* Set up a program and a blend that leave a pixel as it was where stage 0's texel, a corner's color
-   or its alpha is 0, since the program multiplies them. The alpha can be the texel's blue, multiplied
-   by the fog's factor. Half of the time the other stages are off, whose textures might keep the draw
+/* Set up a program and a blend that can leave a pixel unchanged where a color or alpha is 0.
+   The program multiplies stage 0's color by the corner's or takes the corner's color alone.
+   It multiplies the texel's alpha or blue by the corner's alpha, 1 or the fog factor.
+   Half of the time the other stages are off, whose textures might keep the draw
    from going as a pass. test_random_draws.h explains the program's numbers. */
 static void test_product_program(void)
 {
@@ -117,7 +134,7 @@ static void test_product_program(void)
 		test_pixel.samplers[stage].on = 0;
 	}
 	memset(p, 0, sizeof(*p));
-	p->PSCombinerCount = 0x11001;
+	p->PSCombinerCount = TEST_SEPARATE_CONSTANTS | 1;
 	/* (the texel's color times the corner's, or the corner's alone where the blue is the alpha) */
 	p->PSRGBInputs[0] = blue ? 0x04200000 : 0x08040000;
 	p->PSAlphaInputs[0] = (blue ? 0x08000000 : 0x18000000) | second[test_next(3)] << 16;
@@ -131,8 +148,9 @@ static void test_product_program(void)
 	test_pixel.operation = D3DBLENDOP_ADD;
 }
 
-/* Change every stage's texture to one that a pass can read by rows: words, grays, a palette or blocks,
-   with one level, no border and one read a pixel. One stage in 16 stays as it is. */
+/* Set up each stage to read one level, with no border and one read a pixel.
+   The textures include words, grays, palettes, blocks and pairs. Signed pairs
+   prevent a pass from reading by rows. One stage in 16 stays as it is. */
 static void test_pass_textures(void)
 {
 	unsigned stage;
@@ -249,8 +267,16 @@ static void test_light_texture(unsigned stage)
 	for (level = 0; level < s->mip_levels; level++)
 	{
 		DWORD *texels = (DWORD *)(void *)(s->bits + s->mips[level].offset);
-		unsigned const count = s->mips[level].width * s->mips[level].height, way = test_next(4);
-		unsigned const from = way ? test_next(count) : 0, past = way == 0 ? count : way == 1 ? 0 : from + 1 + test_next(count / 4);
+		unsigned const count = s->mips[level].width * s->mips[level].height;
+		unsigned from = 0, past = count;    /* the texels with light: all of them, */
+		enum { TEST_ALL_LIT, TEST_ALL_DARK };
+		unsigned const light = test_next(4);
+		if (light != TEST_ALL_LIT)
+			from = test_next(count);
+		if (light == TEST_ALL_DARK)
+			past = 0;                       /* none, */
+		else if (light != TEST_ALL_LIT)
+			past = from + 1 + test_next(count / 4); /* or a quarter in a row at most */
 		for (k = 0; k < count; k++)
 			texels[k] = k >= from && k < past ? (test_word() | 0x01010101u) & lit : 0;
 	}
@@ -305,13 +331,8 @@ static void test_as_light(void)
 	p->PSRGBOutputs[0] = 0xc00;         /* their sum in R0 */
 	p->PSRGBInputs[1] = 0x0c0a0000;     /* and R0 by the third stage's */
 	p->PSRGBOutputs[1] = 0xc0;
-	p->PSFinalCombinerInputsABCD = 0x0c;    /* the pixel's color is R0's, */
-	p->PSFinalCombinerInputsEFG = 0x3000;   /* its alpha is 1 */
 	test_pixel.fog = 0;
-	test_pixel.alpha_test = 0;
-	test_pixel.blend = 1;
-	test_pixel.source_factor = test_pixel.destination_factor = D3DBLEND_ONE;
-	test_pixel.operation = D3DBLENDOP_ADD;
+	test_add_light(&test_pixel);
 	for (k = 0; k < test_count; k++)
 		for (i = 0; i < 3; i++)
 		{
@@ -349,7 +370,10 @@ static struct port_pixel_counts test_both(int dark, unsigned fault)
 		test_fault = fault;
 		test_darks = darks;
 		test_make();
-		if (test_colour_differs() || memcmp(&first, &test_counts, sizeof(first)) == 0)
+		/* (stretches of a row that are left out make this count only where a setting asks for it: dark_rows_test.c) */
+		if (!port_raster_counts() || port_pixel_wide_mode() == PORT_PIXEL_WIDE_CHECK)
+			test_counts.mip_weighed = first.mip_weighed;
+		if (test_color_differs() || memcmp(&first, &test_counts, sizeof(first)) == 0)
 			break;
 	}
 	return first;
@@ -393,14 +417,14 @@ int main(int argc, char **argv)
 			for (k = 0; k < TEST_WORDS; k++)
 				kept -= test_target[k] != test_before[k];
 		}
-		if ((test_colour_differs() || test_depth_differs() || memcmp(&first, &test_counts, sizeof(first))) && wrong++ < 5)
-			fprintf(stderr, "unchanged_pixels: draw %u differs: colour %d, depth %d, %lu and %lu weighed, blend %lx %lx %lx, "
-				"channels %lx\n", d, test_colour_differs(), test_depth_differs(), first.mip_weighed, test_counts.mip_weighed,
+		if ((test_color_differs() || test_depth_differs() || memcmp(&first, &test_counts, sizeof(first))) && wrong++ < 5)
+			fprintf(stderr, "unchanged_pixels: draw %u differs: color %d, depth %d, %lu and %lu weighed, blend %lx %lx %lx, "
+				"channels %lx\n", d, test_color_differs(), test_depth_differs(), first.mip_weighed, test_counts.mip_weighed,
 				(unsigned long)test_pixel.source_factor, (unsigned long)test_pixel.destination_factor,
 				(unsigned long)test_pixel.operation, (unsigned long)test_mask);
 	}
-	printf("unchanged_pixels: %u draws, %lu with a texel that may answer, %lu passes read by rows whose texels or corners may, "
-		"%llu pixels shaded, %llu of the draws with such a texel left as they were, %lu wrong\n", draws, test_darks, passes, shaded,
-		kept, wrong);
+	printf("unchanged_pixels: %u draws, %lu with a qualifying texel or corner, %lu qualifying passes read by rows, "
+		"%llu pixels shaded, %llu pixels estimated unchanged, %lu wrong\n",
+		draws, test_darks, passes, shaded, kept, wrong);
 	return wrong != 0;
 }

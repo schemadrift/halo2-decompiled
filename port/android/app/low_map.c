@@ -10,7 +10,7 @@
 /* Smaller parts of the Java runtime go without their names in the list of all ranges. */
 #define NAMED_BYTES (16ul << 20)
 
-/* Files whose names are the system's or the app's and say nothing about the player. */
+/* Tells whether a file's name is the system's or the app's, so that it says nothing about the player. */
 static int known_file(const char *path)
 {
 	static const char *const folders[] = {"/memfd:", "/dev/", "/system/", "/system_ext/", "/apex/", "/vendor/",
@@ -21,7 +21,8 @@ static int known_file(const char *path)
 	return 0;
 }
 
-/* Copies the length bytes at from as a mapping's name. Letters that the report's filter would refuse become dashes. */
+/* Gives a mapping its name from the length bytes at from, cut to fit. "dalvik-" at the front marks a part of the Java
+   runtime and is left out of the name. Letters that the report's filter would refuse become dashes. */
 static void set_name(struct low_mapping *mapping, const char *from, size_t length)
 {
 	static const char java[] = "dalvik-";
@@ -39,7 +40,9 @@ static void set_name(struct low_mapping *mapping, const char *from, size_t lengt
 }
 
 /* Names a mapping after the last column of its line: "[anon:NAME]", "[heap]", a file's path or nothing.
-   Files in memory end in " (deleted)", which says nothing here. */
+   Ignore a trailing " (deleted)". Memory files have this suffix in the mapping list.
+   It tells us nothing about the name to show in the report.
+   The length of NAME is that of the label less sizeof(anonymous): its closing zero counts for the bracket at the end. */
 static void name_mapping(struct low_mapping *mapping, char *label)
 {
 	static const char anonymous[] = "[anon:", memory_file[] = "/memfd:", deleted[] = " (deleted)";
@@ -75,6 +78,8 @@ struct low_map low_map_read(void)
 		struct low_mapping mapping = {0};
 		int label = 0;
 		line[strcspn(line, "\n")] = 0;
+		/* A line has the start and the end, the rights, three columns that are skipped, and the name, if there is one.
+		   label is where the name begins in the line. */
 		if (sscanf(line, "%lx-%lx %4s %*s %*s %*s %n", &mapping.start, &mapping.end, mapping.rights, &label) != 3 ||
 			!label || mapping.start >= FOUR_GB)
 			continue;
@@ -102,7 +107,7 @@ void low_map_free(struct low_map *map)
 	*map = (struct low_map){NULL, 0};
 }
 
-static int has_own_entry(const struct low_mapping *mapping)
+static int shows_java_name(const struct low_mapping *mapping)
 {
 	return mapping->java && mapping->end - mapping->start >= NAMED_BYTES;
 }
@@ -112,7 +117,7 @@ static int same_range(const struct low_mapping *first, const struct low_mapping 
 {
 	if (first->end != second->start)
 		return 0;
-	if (!has_own_entry(first) && !has_own_entry(second))
+	if (!shows_java_name(first) && !shows_java_name(second))
 		return 1;
 	return first->java && second->java && !strcmp(first->name, second->name);
 }
@@ -128,14 +133,19 @@ char *low_map_line(const struct low_map *map)
 	for (size_t i = 0; i < map->count; i++)
 	{
 		uintptr_t start = map->mappings[i].start;
-		const char *name = has_own_entry(&map->mappings[i]) ? map->mappings[i].name : NULL;
+		const char *name = shows_java_name(&map->mappings[i]) ? map->mappings[i].name : NULL;
 		for (; i + 1 < map->count && same_range(&map->mappings[i], &map->mappings[i + 1]); i++)
-			if (has_own_entry(&map->mappings[i + 1]))
+			if (shows_java_name(&map->mappings[i + 1]))
 				name = map->mappings[i + 1].name;
 		fprintf(out, " %lx+%lx", (unsigned long)start, (unsigned long)(map->mappings[i].end - start));
 		if (name)
 			fprintf(out, "(%s)", name);
 	}
 	fprintf(out, "%s\n", map->count ? "" : " unknown");
-	return fclose(out) ? (free(text), NULL) : text;
+	if (fclose(out))
+	{
+		free(text);
+		return NULL;
+	}
+	return text;
 }

@@ -12,6 +12,7 @@ from winplay.faults import PE_IMAGE_SIZE, PE_OPTIONAL_HEADER
 from winplay.image import IMAGE_BASE, image_header
 
 NAMES_MOST = 400000             # maximum entries examined per symbol table
+# (the type of the ELF section, its words in the report):
 # a library's full table of names, or else the one it gives other files
 NAME_TABLES = ((2, "its full table of names"), (11, "the names it gives other files"))
 
@@ -136,14 +137,13 @@ class FaultPlaces:
             return "in %s, 0x%x above where its first mapped range begins%s" % (
                 self.name(name), address - first, "" if function is None else ": %s" % function)
         if kind == "memory":
-            r = mapping
-            flags = "".join(c if r.flags & bit else "-" for c, bit in (("r", 4), ("w", 2), ("x", 1)))
+            flags = "".join(c if mapping.flags & bit else "-" for c, bit in (("r", 4), ("w", 2), ("x", 1)))
             return "in memory no file backs (a range of 0x%x bytes, %s, 0x%x into it)" % (
-                r.end - r.start, flags, address - r.start)
+                mapping.end - mapping.start, flags, address - mapping.start)
         return None
 
     def where(self, address):
-        """Describe the address or, for a gap, its distances to the neighbouring ranges."""
+        """Describe the address or, for a gap, its distances to the neighboring ranges."""
         mapped = self.mapped_where(address)
         if mapped:
             return mapped

@@ -4,8 +4,11 @@
    file_search.cpp, async_file_tasks.cpp, saved_game_file_tasks.cpp
    and saved_game_storage_blocks.cpp.
 
-   Start at main for the order of the tests. map_copies_test.cpp tests
-   what is different about the game's copies of the maps.
+   Start at main for the order of the tests. Later tests use the files
+   that earlier ones left: written_file cuts z:\test\a.bin to 100 bytes,
+   attributes looks for that size, and every_name counts the names in
+   z:\test. map_copies_test.cpp tests what is different about the game's
+   copies of the maps.
 
    test.py sets HALO2_PORT_ROOT to a folder that holds its mark and
    three files in y/times whose timestamps it sets. The test writes
@@ -33,14 +36,11 @@ extern "C" int __cdecl fclose(void *file);
 #ifdef __ELF__
 extern "C" int __cdecl access(const char *path, int mode);
 extern "C" int __cdecl chmod(const char *path, unsigned int mode);
-extern "C" int *__cdecl __errno_location(void);
-static int host_errno() { return *__errno_location(); }
 enum { HOST_ENAMETOOLONG = 36 };
 static const char host_first_line[] = "first\r\n";
 static bool host_same_path(const char *a, const char *b) { return test_same(a, b); }
 #else
 extern "C" int __cdecl _access(const char *path, int mode);
-extern "C" int *__cdecl _errno(void);
 static int access(const char *path, int mode) { return _access(path, mode); }
 #define chmod port_host_chmod
 extern "C" int __cdecl chmod(const char *path, unsigned int mode);
@@ -48,7 +48,6 @@ extern "C" __declspec(dllimport) void *__stdcall CreateFileW(const unsigned shor
 	unsigned long share, void *security, unsigned long disposition, unsigned long flags, void *pattern);
 extern "C" __declspec(dllimport) long __stdcall NtClose(void *handle);
 extern "C" int __cdecl port_host_wide_name(const char *path, unsigned short *wide, int size);
-static int host_errno() { return *_errno(); }
 enum { HOST_ENAMETOOLONG = 38 };
 static const char host_first_line[] = "first\n";
 /* a Windows file system ignores case: the path as the game spells it is
@@ -64,7 +63,9 @@ static bool host_same_path(const char *a, const char *b)
 }
 #endif
 
-/* how often the runtime listed a folder */
+/* How often the runtime listed a folder. The linker's wrap option sends the
+   runtime's calls that list a folder to the __wrap_ functions below, and
+   __real_ names the host's own call. On Linux g_list_error makes them fail. */
 static int g_listings;
 #ifdef __ELF__
 enum { HOST_FAILS = 5, HOST_DENIED = 13 }; /* EIO, EACCES */
@@ -74,7 +75,7 @@ extern "C" void *__cdecl __wrap_readdir64(void *directory)
 {
 	if (g_list_error == HOST_FAILS)
 	{
-		*__errno_location() = g_list_error;
+		host_errno() = g_list_error;
 		return NULL;
 	}
 	return __real_readdir64(directory);
@@ -90,7 +91,7 @@ extern "C" void *__cdecl HOST_LIST(__wrap_)(const char *folder)
 #ifdef __ELF__
 	if (g_list_error == HOST_DENIED)
 	{
-		*__errno_location() = g_list_error;
+		host_errno() = g_list_error;
 		return NULL;
 	}
 #endif
@@ -111,6 +112,15 @@ extern "C" int __cdecl __wrap_port_host_user_folder(char *folder, unsigned long 
 	return g_no_user_folder ? -1 : __real_port_host_user_folder(folder, size);
 }
 
+/* While g_two_bytes is set, letters have their sizes on an older Japanese Windows, where the second byte of some has the
+   backslash's number. Here a letter that begins with the byte 0x94 has two bytes, and any other has one. */
+extern "C" int __cdecl __real_port_host_letter_size(const char *letter);
+static bool g_two_bytes;
+extern "C" int __cdecl __wrap_port_host_letter_size(const char *letter)
+{
+	return g_two_bytes ? 1 + ((unsigned char)letter[0] == 0x94) : __real_port_host_letter_size(letter);
+}
+
 /* where the saves are with no setting that names a folder. Only the names
    are looked at: nothing is made there */
 static void roots()
@@ -120,6 +130,11 @@ static void roots()
 	setenv("HALO2_PORT_DRIVE_Q", "E:\\", 1);
 	TEST_CHECK("port_drive_folder", "a whole drive keeps its root separator",
 		port_drive_folder('q', folder, sizeof(folder)) == 0 && test_same(folder, "E:/"));
+	setenv("HALO2_PORT_DRIVE_Q", "E:\\\x94\x5c\\games\\", 1);
+	g_two_bytes = true;
+	TEST_CHECK("port_drive_folder", "a letter whose second byte has the backslash's number stays whole",
+		port_drive_folder('q', folder, sizeof(folder)) == 0 && test_same(folder, "E:/\x94\x5c/games"));
+	g_two_bytes = false;
 	setenv("HALO2_PORT_DRIVE_Q", "", 1);
 	test_copy(root, getenv("HALO2_PORT_ROOT"));
 	test_copy(local, value ? value : "");
@@ -145,19 +160,11 @@ static void roots()
 
 static char g_root[512];
 
-/* the host path under the test's root, overwritten by the next call */
-static const char *host(const char *relative)
-{
-	static char path[1024];
-	test_copy(path, g_root);
-	test_copy(path + test_length(path), "/");
-	test_copy(path + test_length(path), relative);
-	return path;
-}
-
-/* a drive that is all of a disk, whose name has to keep its last mark (C: alone
-   is whichever folder of it the program is in), and folders made with their
-   parents, named as the host's own programs name them */
+/* Tests a drive that is a whole disk, and folders made together with their
+   parents. The disk's name has to keep its last slash, since C: alone is
+   whichever folder of that disk the program is in. On Linux a path under /
+   comes out as //etc, which names the same folder. The new folders are named
+   as the host's own programs name them. */
 extern "C" void __cdecl port_make_folders(const char *folder);
 static void disks_and_folders()
 {
@@ -190,34 +197,36 @@ static void make_kept_file(const char *name)
 	CloseHandle(file);
 }
 
-/* a file of four bytes that may only be read, as one from a backup can be, and the game's open of it */
-static HANDLE open_marked(const char *name, const char *host_name)
+/* Makes a file of four bytes that may only be read, as one from a backup can be, and opens it for reading and writing.
+   Returns what the game's open gives: a handle or INVALID_HANDLE_VALUE. */
+static HANDLE open_as_read_only(const char *name, const char *host_name)
 {
 	make_kept_file(name);
 	chmod(host_name, 0400);
 	return test_open(name, GENERIC_READ | GENERIC_WRITE, OPEN_ALWAYS, FILE_FLAG_NO_BUFFERING);
 }
 
-static void marked_files()
+static void read_only_files()
 {
-	HANDLE file = open_marked("z:\\marked.bin", host("z/marked.bin"));
+	HANDLE file = open_as_read_only("z:\\marked.bin", test_host_path(g_root, "z/marked.bin"));
 	TEST_CHECK("CreateFileA", "a file of the game's own that may not be written to: the mark is taken off, and it has what it had",
 		file != INVALID_HANDLE_VALUE && GetFileSize(file, NULL) == 4);
 	CloseHandle(file);
 	DeleteFileA("z:\\marked.bin");
-	file = open_marked("d:\\marked.bin", host("d/marked.bin"));
+	file = open_as_read_only("d:\\marked.bin", test_host_path(g_root, "d/marked.bin"));
 	TEST_CHECK("CreateFileA", "one of the player's stays as it is", file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED);
-	chmod(host("d/marked.bin"), 0600);
+	chmod(test_host_path(g_root, "d/marked.bin"), 0600);
 	DeleteFileA("d:\\marked.bin");
 }
 
 #ifndef __ELF__
-/* a program that copies the folder reads a new file, and lets nobody write to it meanwhile */
+/* Makes an empty file and opens it as another program would that copies the folder: for reading, with nobody else allowed
+   to write to it. Returns the handle, which the caller closes with NtClose. */
 static void *held_by_another(const char *name, const char *host_name)
 {
 	unsigned short wide[1100];
 	CloseHandle(test_open(name, GENERIC_WRITE, CREATE_ALWAYS));
-	port_host_wide_name(host(host_name), wide, 1100);
+	port_host_wide_name(test_host_path(g_root, host_name), wide, 1100);
 	return CreateFileW(wide, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
 }
 
@@ -276,7 +285,7 @@ static void made_folders()
 	TEST_CHECK("CreateDirectoryA", "makes a folder", CreateDirectoryA("z:\\test", NULL) != 0);
 	TEST_CHECK("CreateDirectoryA", "fails on one that exists", CreateDirectoryA("z:\\test", NULL) == 0);
 	TEST_CHECK("CreateDirectoryA", "the drive alone exists (async_open_task_run makes \"d:\" first)", CreateDirectoryA("z:", NULL) == 0);
-	TEST_CHECK("CreateDirectoryA", "lands in <root>/z (the path mapping)", access(host("z/test"), 0) == 0);
+	TEST_CHECK("CreateDirectoryA", "lands in <root>/z (the path mapping)", access(test_host_path(g_root, "z/test"), 0) == 0);
 }
 
 /* write, size, move, truncate (file_copy_open, file_ref_truncate) */
@@ -298,7 +307,7 @@ static void written_file()
 	TEST_CHECK("FlushFileBuffers", "returns", true);
 	TEST_CHECK("CloseHandle", "closes a file", CloseHandle(file) != 0);
 	TEST_CHECK("WriteFile", "fails on a closed handle", WriteFile(file, g_bytes, 10, &count, NULL) == 0 && count == 0);
-	TEST_CHECK("CreateFileA", "lands in <root>/z/test (the path mapping)", access(host("z/test/a.bin"), 0) == 0);
+	TEST_CHECK("CreateFileA", "lands in <root>/z/test (the path mapping)", access(test_host_path(g_root, "z/test/a.bin"), 0) == 0);
 }
 
 /* read (file_ref_read) */
@@ -358,7 +367,7 @@ static void failed_listing()
 {
 	char path[1024];
 	CreateDirectoryA("z:\\listing", NULL);
-	fclose(fopen(host("z/listing/Mixed"), "wb"));
+	fclose(fopen(test_host_path(g_root, "z/listing/Mixed"), "wb"));
 	g_list_error = HOST_DENIED;
 	TEST_CHECK("port_host_path", "a folder that refuses a listing gives its own error",
 		port_host_path("z:\\listing\\mixed", path, sizeof(path)) < 0 && host_errno() == g_list_error);
@@ -393,7 +402,7 @@ static void missing_names()
 		GetFileAttributesA("z:\\test\\cache000.map") == FILE_ATTRIBUTE_NORMAL && GetFileAttributesA("z:\\test\\CACHE000.MAP") == FILE_ATTRIBUTE_NORMAL);
 	TEST_CHECK("DeleteFileA", "deletes a name in another case", DeleteFileA("z:\\TEST\\cache000.MAP") &&
 		GetFileAttributesA("z:\\test\\Cache000.map") == 0xFFFFFFFF);
-	fclose(fopen(host("z/test/Beside.map"), "wb")); /* as another program would */
+	fclose(fopen(test_host_path(g_root, "z/test/Beside.map"), "wb")); /* as another program would */
 	Sleep(1100);
 	TEST_CHECK("GetFileAttributesA", "what another program puts there is found in any case a second later",
 		GetFileAttributesA("z:\\test\\BESIDE.map") == FILE_ATTRIBUTE_NORMAL);
@@ -418,7 +427,12 @@ static void open_errors()
 	TEST_CHECK("CreateFileA", "a folder does not open as a file (access denied)",
 		test_open("z:\\test", GENERIC_READ, OPEN_EXISTING) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED);
 	file = test_open("z:\\test\\new.bin", GENERIC_READ, OPEN_ALWAYS);
-	TEST_CHECK("CreateFileA", "OPEN_ALWAYS makes a missing file (saved_game_file_tasks.cpp)", file != INVALID_HANDLE_VALUE && GetFileSize(file, NULL) == 0);
+	TEST_CHECK("CreateFileA", "OPEN_ALWAYS makes a missing file (saved_game_file_tasks.cpp)",
+		file != INVALID_HANDLE_VALUE && GetLastError() == 0 && GetFileSize(file, NULL) == 0);
+	CloseHandle(file);
+	file = test_open("z:\\test\\new.bin", GENERIC_READ, OPEN_ALWAYS);
+	TEST_CHECK("CreateFileA", "OPEN_ALWAYS reports an existing file even when empty",
+		file != INVALID_HANDLE_VALUE && GetLastError() == 183);
 	CloseHandle(file);
 }
 
@@ -442,8 +456,6 @@ static void long_positions()
 /* the time when the test began, before it wrote a file */
 static FILETIME g_begun;
 
-static unsigned __int64 as_number(FILETIME const &time) { return (unsigned __int64)time.dwHighDateTime << 32 | time.dwLowDateTime; }
-
 /* attributes (file_ref_exists, file_ref_modified_time, file_ref_size) */
 static void attributes()
 {
@@ -460,7 +472,8 @@ static void attributes()
 	TEST_CHECK("GetFileAttributesExA", "gives the size", data.nFileSizeLow == 100 && data.dwFileAttributes == FILE_ATTRIBUTE_NORMAL);
 	/* (a file system's own clock may be a second beside the calendar's) */
 	TEST_CHECK("GetFileAttributesExA", "gives the last write time (since the test began)",
-		as_number(data.ftLastWriteTime) <= as_number(now) + 10000000 && as_number(data.ftLastWriteTime) + 10000000 >= as_number(g_begun));
+		file_time_units(data.ftLastWriteTime) <= file_time_units(now) + 10000000 &&
+		file_time_units(data.ftLastWriteTime) + 10000000 >= file_time_units(g_begun));
 	TEST_CHECK("GetFileAttributesExA", "fails on a missing file",
 		GetFileAttributesExA("z:\\test\\missing", GetFileExInfoStandard, &data) == 0 && GetLastError() == ERROR_FILE_NOT_FOUND);
 }
@@ -482,7 +495,7 @@ static void exact_times()
 		test_fill(&kept, 0, sizeof(kept));
 		exact = GetFileAttributesExA(names[i], GetFileExInfoStandard, &kept) != 0 && exact;
 		read[i] = kept.ftLastWriteTime;
-		exact = exact && as_number(read[i]) == times[i];
+		exact = exact && file_time_units(read[i]) == times[i];
 		WIN32_FIND_DATA found;
 		HANDLE find = FindFirstFileA(names[i], &found);
 		searched = searched && find != INVALID_HANDLE_VALUE && CompareFileTime(&found.ftLastWriteTime, &read[i]) == 0;
@@ -608,23 +621,23 @@ static void free_space()
 static void drives_and_paths()
 {
 	char other[600];
-	test_copy(other, host("elsewhere"));
+	test_copy(other, test_host_path(g_root, "elsewhere"));
 	setenv("HALO2_PORT_DRIVE_Q", other, 1);
 	CreateDirectoryA("d:\\", NULL);
 	HANDLE file = test_open("q:\\x.bin", GENERIC_WRITE, CREATE_ALWAYS);
 	CloseHandle(file);
-	TEST_CHECK("CreateFileA", "HALO2_PORT_DRIVE_Q puts drive q: in its own folder", access(host("elsewhere/x.bin"), 0) == 0);
+	TEST_CHECK("CreateFileA", "HALO2_PORT_DRIVE_Q puts drive q: in its own folder", access(test_host_path(g_root, "elsewhere/x.bin"), 0) == 0);
 	file = test_open("nodrive.bin", GENERIC_WRITE, CREATE_ALWAYS);
 	CloseHandle(file);
-	TEST_CHECK("CreateFileA", "a path without a drive is on d:", access(host("d/nodrive.bin"), 0) == 0);
+	TEST_CHECK("CreateFileA", "a path without a drive is on d:", access(test_host_path(g_root, "d/nodrive.bin"), 0) == 0);
 	file = test_open("d:\\..\\..\\up.bin", GENERIC_WRITE, CREATE_ALWAYS);
 	CloseHandle(file);
-	TEST_CHECK("CreateFileA", "\"..\" stops at the drive's folder", access(host("d/up.bin"), 0) == 0);
+	TEST_CHECK("CreateFileA", "\"..\" stops at the drive's folder", access(test_host_path(g_root, "d/up.bin"), 0) == 0);
 }
 
 /* the mapping as a C call (host_paths.h), for the compiler layer's
    fopen: game_loop.cpp reads "d:\launch.txt" with mode "r",
-   havok_stdio_reader.cpp reads with "rb", havok_stdio_writer.cpp writes "wb" */
+   physlib_stdio_reader.cpp reads with "rb", physlib_stdio_writer.cpp writes "wb" */
 static void host_names()
 {
 	DWORD count;
@@ -636,7 +649,7 @@ static void host_names()
 	WriteFile(file, text, test_length(text), &count, NULL);
 	CloseHandle(file);
 	TEST_CHECK("port_host_path", "maps a console path", port_host_path("d:\\launch.txt", mapped, sizeof(mapped)) == 0);
-	TEST_CHECK("port_host_path", "to the file CreateFileA made", test_same(mapped, host("d/launch.txt")));
+	TEST_CHECK("port_host_path", "to the file CreateFileA made", test_same(mapped, test_host_path(g_root, "d/launch.txt")));
 	stream = fopen(mapped, "r");
 	line[0] = 0;
 	TEST_CHECK("port_host_path", "the host's fopen opens it and reads the game's text",
@@ -644,9 +657,9 @@ static void host_names()
 	if (stream)
 		fclose(stream);
 	TEST_CHECK("port_host_path", "matches the components without regard to case",
-		port_host_path("D:\\LAUNCH.TXT", mapped, sizeof(mapped)) == 0 && host_same_path(mapped, host("d/launch.txt")));
+		port_host_path("D:\\LAUNCH.TXT", mapped, sizeof(mapped)) == 0 && host_same_path(mapped, test_host_path(g_root, "d/launch.txt")));
 	TEST_CHECK("port_host_path", "a name without a drive is on d: (the stream reader's names)",
-		port_host_path("launch.txt", mapped, sizeof(mapped)) == 0 && test_same(mapped, host("d/launch.txt")));
+		port_host_path("launch.txt", mapped, sizeof(mapped)) == 0 && test_same(mapped, test_host_path(g_root, "d/launch.txt")));
 	TEST_CHECK("port_host_path", "a missing file stays missing (fopen then fails)",
 		port_host_path("d:\\absent.txt", mapped, sizeof(mapped)) == 0 && access(mapped, 0) != 0 && fopen(mapped, "rb") == NULL);
 	TEST_CHECK("port_host_path", "fails when the host path does not fit (errno ENAMETOOLONG)",
@@ -661,7 +674,9 @@ static void host_names()
 	CloseHandle(file);
 }
 
-/* every handle, or every file the host gives, held while an open is tried: it fails, empties no file and makes none */
+/* Checks that an open that finds no room fails, empties no file and makes none. With host_files the test first opens
+   z:\full.bin until the host gives no more files. Without it the test takes handles until the runtime's table is full.
+   The caller has made z:\full.bin with four bytes in it. */
 static void check_open_at_limit(bool host_files)
 {
 	enum { attempts = 9000 };
@@ -724,7 +739,7 @@ int main()
 	written_file();
 	read_file();
 	two_handles();
-	marked_files();
+	read_only_files();
 #ifndef __ELF__
 	held_files();
 #else

@@ -1,5 +1,7 @@
 /* port/window/window_test_size.h checks window sizing and full-screen
    switching in the SDL backend. It is part of window_test.cpp.
+   test.py sets HALO2_PORT_WINDOW_SCALE=2, so a window of natural size is
+   twice as high as the frame. Only mode_scale_auto runs with auto.
 
    Start at mode_resize for changes to the frame or window size.
    mode_scale_auto checks the scale that fits the display.
@@ -120,11 +122,15 @@ static void check_automatic_resize()
 		window_is(width, height) && compare_fitted(320, 240, 320 * 4) == 0);
 }
 
-/* Use the library's size call to simulate a player resizing the window.
-   The window follows changes in frame size while it has the previous
-   frame's natural size. test.py runs these checks with the default fit,
+/* Check the window's size and the picture's place in it as the frame and
+   the window change size. The window follows changes in frame size while
+   it has the previous frame's natural size. The library's size call
+   simulates a player resizing the window.
+
+   test.py runs these checks with the default fit,
    HALO2_PORT_WINDOW_FIT=whole, HALO2_PORT_WIDESCREEN=1 and
-   HALO2_PORT_WINDOW_FIT=stretch separately. compare_fitted knows each. */
+   HALO2_PORT_WINDOW_FIT=stretch separately. compare_fitted takes the
+   picture's place from expected_fit, which reads these settings. */
 static void mode_resize()
 {
 	start_input();
@@ -134,21 +140,6 @@ static void mode_resize()
 	check_player_sizes();
 	check_resize_redraws();
 	check_automatic_resize();
-}
-
-/* Queue a complete key press between reads. */
-static void push_key_tap(int position)
-{
-	push_key(position, true);
-	push_key(position, false);
-}
-
-/* Read the size and refresh rate of the test driver's only display. */
-static library_mode desktop_mode()
-{
-	library_mode mode = {};
-	g_desktop_mode(0, &mode);
-	return mode;
 }
 
 /* Check F11, a change of frame size in full screen and the return to a window. */
@@ -168,7 +159,7 @@ static void check_fullscreen_f11()
 		status.picture_x, status.picture_y);
 	TEST_CHECK("fullscreen", "F11: full screen, the window the display's size",
 		status.fullscreen == 1 && status.switches == 1 && window_is((unsigned int)mode.width, (unsigned int)mode.height));
-	TEST_CHECK("fullscreen", "the picture keeps its shape there, centred, with black bars",
+	TEST_CHECK("fullscreen", "the picture keeps its shape there, centered, with black bars",
 		compare_fitted(320, 200, 320 * 4) == 0);
 	push_key(KEY_F11, false);
 	TEST_CHECK("fullscreen", "nor does its release", read_pad(g_pad) && nothing_held());
@@ -190,7 +181,7 @@ static unsigned long switch_count()
 	return status.switches;
 }
 
-/* Check both Alt+Enter combinations and Enter alone, which maps to A. */
+/* Check two Alt+Enter combinations and Enter alone, which maps to A. */
 static void check_alt_enter()
 {
 	const unsigned long before = switch_count();
@@ -284,7 +275,8 @@ static unsigned long decimal_argument(const char *text)
 /* With HALO2_PORT_WINDOW_SCALE=auto, allow 16 pixels in width and 64
    in height for the window frame, as window_library_place.c does. Expect the
    largest whole scale up to 16 that fits the remaining space, or 1 if
-   none fits or the usable size is unknown. Later frames keep that scale. */
+   none fits or the usable size is unknown. The next frame, half the size,
+   keeps that scale. */
 static void mode_scale_auto(const char *width_text, const char *height_text)
 {
 	enum { FRAME_WIDTH_ALLOWANCE = 16, FRAME_HEIGHT_ALLOWANCE = 64, MAX_AUTO_SCALE = 16 };

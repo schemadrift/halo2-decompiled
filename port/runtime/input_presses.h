@@ -16,7 +16,7 @@ struct port_input_button
 	BYTE down; /* as the last look had it */
 	BYTE given; /* as the game's last read had it */
 	BYTE waiting; /* presses the game has not had yet, two at most */
-	BYTE highest; /* an analog button's highest value in those presses */
+	BYTE highest; /* highest down pressure since port_input_taken last left no presses waiting, including that sample */
 	BYTE threshold; /* an analog button is down above this */
 	BYTE held_over; /* down since the player was away: up for the game until it is let go */
 };
@@ -24,8 +24,8 @@ struct port_input_button
 struct port_input_presses
 {
 	struct port_input_button button[PORT_INPUT_BUTTONS];
-	uint64_t look; /* the console's last look (port_input_console_looks) */
-	uint64_t read; /* the game's last read; both in nanoseconds, 0: none yet */
+	uint64_t last_look_ns; /* the console's last look (port_input_console_looks) */
+	uint64_t last_read_ns; /* the game's last read; both in nanoseconds, 0: none yet */
 };
 
 /* the console's game reads its gamepads once a picture, and a picture lasts
@@ -33,24 +33,26 @@ struct port_input_presses
    at the 50 of the 50 Hz standard (port_video_fifty) */
 #define PORT_INPUT_PICTURE_60 33366667ull
 #define PORT_INPUT_PICTURE_50 40000000ull
-static uint64_t port_input_picture = PORT_INPUT_PICTURE_60;
-/* a game that read nothing for longer than this was not in a long frame but
-   away (a level's loading), as the console's game is then */
-#define PORT_INPUT_AWAY 1000000000ull
+static uint64_t port_input_picture_ns = PORT_INPUT_PICTURE_60;
+/* The longest gap between two reads that still counts as a long frame, in
+   nanoseconds. After a longer one the game itself was away (a level's
+   loading), as the console's game is then. This is not the player being away
+   from the gamepad (held_over, port_input_leave_out). */
+#define PORT_INPUT_LONG_GAP_NS 1000000000ull
 
-/* Some PC triggers rest a little above zero. At each map's start the game
-   resets its thresholds to zero, so even a resting trigger can count as a
-   pull and skip a film. input_read_gamepads raises the threshold only after
-   a pull exceeds 32. The port sets its own cutoff at about an eighth of
-   the full range and treats readings up to this value out of 255 as zero. */
-#define PORT_INPUT_TRIGGER_REST 30
+/* The console drops light pressure before the game compares it with
+   the moving threshold. A reading of 32 still reaches the game as 32. */
+#define PORT_INPUT_MIN_PRESSURE 32
 
 #define PORT_INPUT_RELEASE_MARGIN 0x20
 #define PORT_INPUT_PRESS_MARGIN 0x40
 
-/* Tells whether an analog button is down at its new pressure. The threshold
-   follows the pressure with the game's release and press margins, so a
-   player can release a trigger partway and pull it again. */
+/* Returns 1 if an analog button is down at its new pressure, otherwise 0, and
+   moves its threshold. While the button is down, the threshold can rise to
+   PORT_INPUT_RELEASE_MARGIN below the pressure. While it is up, the threshold
+   can fall to PORT_INPUT_PRESS_MARGIN above the pressure. So a player can
+   release a trigger partway and pull it again. The margins are the game's
+   own (input_read_gamepads). */
 static int port_input_analog_down(struct port_input_button *button, BYTE value)
 {
 	const int down = value > button->threshold;
@@ -91,9 +93,9 @@ static void port_input_look(struct port_input_presses *presses, const struct por
 static void port_input_console_looks(struct port_input_presses *presses,
 	const struct port_input_gamepad *pad, uint64_t now)
 {
-	if (!presses->read || now < presses->look + port_input_picture)
+	if (!presses->last_read_ns || now < presses->last_look_ns + port_input_picture_ns)
 		return;
-	presses->look += (now - presses->look) / port_input_picture * port_input_picture;
+	presses->last_look_ns += (now - presses->last_look_ns) / port_input_picture_ns * port_input_picture_ns;
 	port_input_look(presses, pad); /* (nothing changed: one look is as good as several) */
 }
 
@@ -108,10 +110,8 @@ static void port_input_change(struct port_input_presses *presses, int is_real_ga
 	if (is_real_gamepad)
 		port_input_console_looks(presses, pad, when);
 	pad->wButtons = buttons;
-	memcpy(pad->bAnalogButtons, analog, sizeof(pad->bAnalogButtons));
-	for (i = PORT_ANALOG_LEFT_TRIGGER; i <= PORT_ANALOG_RIGHT_TRIGGER; i++)
-		if (analog[i] <= PORT_INPUT_TRIGGER_REST)
-			pad->bAnalogButtons[i] = 0;
+	for (i = 0; i < PORT_ANALOG_COUNT; i++)
+		pad->bAnalogButtons[i] = analog[i] < PORT_INPUT_MIN_PRESSURE ? 0 : analog[i];
 	pad->sThumbLX = left_x;
 	pad->sThumbLY = left_y;
 	pad->sThumbRX = right_x;
@@ -130,8 +130,8 @@ static void port_input_release_button(struct port_input_gamepad *pad, int index)
 }
 
 /* Returns the source's state for this read, including queued presses.
-   Each queued press gives the game one read with the button down. If the last read was down,
-   the game gets a read up first so it can tell the presses apart. A queued press of a released
+   Each queued press gives this source one read with the button down. If its last read was down,
+   this source reports up first so the game can tell the presses apart. A queued press of a released
    analog button uses the highest pressure recorded for that button.
 
    After more than a second without a read, the function drops queued presses from real gamepads.
@@ -141,11 +141,11 @@ static struct port_input_gamepad port_input_taken(struct port_input_presses *pre
 {
 	struct port_input_gamepad taken = *pad;
 	const uint64_t now = port_monotonic_ns();
-	const int away = presses->read && now - presses->read > PORT_INPUT_AWAY;
+	const int long_gap = presses->last_read_ns && now - presses->last_read_ns > PORT_INPUT_LONG_GAP_NS;
 	int i;
-	if (is_real_gamepad && !away)
+	if (is_real_gamepad && !long_gap)
 		port_input_console_looks(presses, pad, now);
-	if (away)
+	if (long_gap)
 	{
 		const BYTE keep = is_real_gamepad ? 0 : 1;
 		for (i = 0; i < PORT_INPUT_BUTTONS; i++)
@@ -175,14 +175,15 @@ static struct port_input_gamepad port_input_taken(struct port_input_presses *pre
 		if (i < PORT_ANALOG_COUNT && !button->waiting)
 			button->highest = button->down ? pad->bAnalogButtons[i] : 0;
 	}
-	presses->read = now;
-	presses->look = now;
+	presses->last_read_ns = now;
+	presses->last_look_ns = now;
 	return taken;
 }
 
-/* a gamepad's state as the game is to have it: all let go while the player
-   is away from it, and after that without the buttons still held from then.
-   Such a button was given as up, so its next press comes at once */
+/* Takes out of a gamepad's state what the game is not to have. While the
+   player is away from the gamepad, that is every button and stick. After that
+   it is each button still held from then, until it is let go. Such a button
+   was given as up, so its next press comes at once. */
 static void port_input_leave_out(struct port_input_presses *presses, struct port_input_gamepad *taken, int away)
 {
 	int i;

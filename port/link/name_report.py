@@ -10,14 +10,19 @@ REPORT is the player's report.txt or log.txt. PROGRAM must match the build that 
 
 "The build" in report.txt gives the source commit. The player's built-from.txt gives the command to rebuild it.
 
-For each crash the output gives the crash line, the function and its callers, innermost first.
+For each crash the output gives the crash line, the function when known and its callers, innermost first.
 Linux reports the callers directly. On Windows the stack can contain return addresses from calls that
 have already ended. The script finds the chain of calls that fits best and marks uncertain callers
-of the crashed thread with "perhaps". Where the report has the game's frame pointers, the callers
-along them are certain. The other Windows threads follow, those in the same place on one line.
+of the crashed thread with "perhaps". The script treats the reported frames as certain. The first
+may be a possible call into a library found on the stack.
+The other Windows threads follow, those in the same place on one line.
 
-A game that showed no new picture for 10 seconds has its threads in the log too. They come behind the crashes in
-the same form, the main thread first.
+When the game shows no new picture for 10 seconds, the log can include its threads too. The game reports
+up to 20 such stops per run. The script shows only stops with thread records. It lists them after the crashes
+in the same format, with the main thread first when present.
+
+To read the code, start at report_lines. windows_crashes, linux_crashes and standstills read the report.
+Program names the addresses, and crash_lines makes the lines for one crash.
 
 Exit status is 0 for a crash or such a standstill, 1 for neither and 2 for unreadable input or an unsuitable program.
 """
@@ -38,19 +43,19 @@ from linker.objects import text_symbols  # noqa: E402
 from linker.windows_objects import WINDOWS_BASE, WindowsCode, windows_map  # noqa: E402
 from linker.windows_places import WINDOWS_CRASH_RE, WINDOWS_FRAMES_RE, WINDOWS_PLACE_RE, fuller_stack  # noqa: E402
 
-# port/runtime/sse_fixup.c writes the crash and callers on one line.
+# port/runtime/fault_report_linux.h writes the crash and callers on one line.
 # port/linker/missing_code.s writes a signal line and a separate line for each frame.
 LINUX_LINE_RE = re.compile(
     r"^(?P<crash>port runtime: (?:the game crashed: |stack overflow on thread ).*?"
     r"(?:(?:, called from|: at|, at) 0x(?P<at>[0-9a-f]{8})(?: in .*?, called from 0x(?P<library_caller>[0-9a-f]{8}))?.*?)?)"
     r"; callers(?P<callers>(?: 0x[0-9a-f]{8})*).*$"
     r"|^port link: (?:signal|frame) 0x.*$", re.M)
-# what the report's maker writes behind a thread's words, or in the place of them all (port/runtime/windows/report.c)
+# port/runtime/windows/report.c adds this note after the thread's stack words or in place of all of them.
 LEFT_OUT_RE = re.compile(r"(?:; stack words:)? \(\d+ that are no place in the program are left out\)$", re.M)
-# the crash in words, behind the threads (port/runtime/windows/start_crash.h): it names the library that a place lies in
+# After the threads, the crash description says where the address lies when known (port/runtime/windows/start_crash.h).
 WINDOWS_WORDS_RE = re.compile(r"^port windows: the program crashed: .*?, exception 0x[0-9a-f]{8} at 0x([0-9a-f]{8})", re.M)
 # a game that shows no new picture any more, and one that does again (port/link/standstill.c); between them a line a thread
-# (port/runtime/sse_fixup.c, port/runtime/windows/start_watch.h)
+# (port/runtime/fault_report_linux.h, port/runtime/windows/start_watch.h)
 STANDSTILL_RE = re.compile(r"^port link: (no new picture for \d+ s)\b.*$|^port link: (a new picture again, after \d+ s)$", re.M)
 STANDSTILL_THREAD_RE = re.compile(
     r"^port (?P<system>runtime|windows): at the standstill (?P<thread>thread \w+)(?P<main> \(the main thread\))? was at "
@@ -66,12 +71,18 @@ class Unusable(Exception):
 
 # A thread's description (said), instruction address (at, possibly None),
 # caller addresses on Linux or candidate stack words on Windows (stack),
-# the Windows image base (base, None on Linux), and the callers that Windows
-# found along the frame pointers of the thread that crashed (frames).
+# the Windows image base (base, None on Linux), and the callers that the
+# Windows program found itself (frames): those of the thread that crashed
+# or of any thread at a standstill. A possible call into a library can
+# come before the callers found along the frame pointers.
 Place = collections.namedtuple("Place", "said at stack base frames", defaults=[()])
 # One crash, or a standstill with the main thread's place. known: the return addresses that the player's program itself
 # found; others: the other threads' Places.
 Crash = collections.namedtuple("Crash", "place known others")
+# Linux can report the same crash twice. Keep the runtime's callers and the signal handler's frames
+# separate until we know which list is longer. A missing address gives at=None. The library caller,
+# when known, is a one-element list to put before either chain.
+LinuxCrash = collections.namedtuple("LinuxCrash", "said at callers frames library_caller")
 
 
 def numbers(text):
@@ -103,25 +114,31 @@ def windows_crashes(text):
 def linux_crashes(text):
     """Read crashes from either the runtime or the link's signal handler.
     Merge a signal line with the preceding crash at the same address.
-    Keep the longer of the two caller lists, behind the runtime's word on who called the library that a crash is in."""
+    Keep the longer caller list. For a crash in a library, put the caller reported by the runtime first if known."""
     crashes = []
     for line in LINUX_LINE_RE.finditer(text):
         fault, frame = FAULT_RE.match(line.group()), FRAME_RE.match(line.group())
         if line.group("crash"):
-            crashes.append([line.group("crash"), numbers(line.group("at"))[:1], numbers(line.group("callers")), [],
-                            numbers(line.group("library_caller"))])
-        elif fault and not (crashes and crashes[-1][1] == numbers(fault.group(2))):
-            crashes.append([line.group(), numbers(fault.group(2)), [], [], []])
+            at = int(line.group("at"), 16) if line.group("at") else None
+            crashes.append(LinuxCrash(line.group("crash"), at, numbers(line.group("callers")), [],
+                                      numbers(line.group("library_caller"))))
+        elif fault:
+            at = int(fault.group(2), 16)
+            if not crashes or crashes[-1].at != at:
+                crashes.append(LinuxCrash(line.group(), at, [], [], []))
         elif frame and crashes:
-            crashes[-1][3] += numbers(frame.group(1))
-    chains = [library_caller + max(callers, frames, key=len) for _, _, callers, frames, library_caller in crashes]
-    return [Crash(Place(said, at[0] if at else None, chain, None), chain, [])
-            for (said, at, *_), chain in zip(crashes, chains)]
+            crashes[-1].frames.append(int(frame.group(1), 16))
+    result = []
+    for crash in crashes:
+        chain = crash.library_caller + max(crash.callers, crash.frames, key=len)
+        result.append(Crash(Place(crash.said, crash.at, chain, None), chain, []))
+    return result
 
 
 def standstills(text, system):
     """A Crash for each time that the game's pictures stopped, with the threads that SYSTEM's program wrote, up to the next
-    such line: the main thread's place, and the others'."""
+    such line: the main thread's place, and the others'. In a thread's line, system is the word after "port",
+    either "windows" or "runtime" (Linux)."""
     found, heads = [], list(STANDSTILL_RE.finditer(text))
     for head, following in zip(heads, heads[1:] + [None]):
         if not head.group(1):

@@ -4,16 +4,17 @@
 Plays the game through port/play/run.py, by one of its gamepad scripts, with a sampling profiler loaded from outside
 (host/sampler.c), and writes a table under build/speed/NAME/: the frames a second at each screen, and the share of the
 processor time in each stage and function, by thread. Or it plays a program kept from an earlier run (--image), or
-writes other tables from a run already made (--analyse, --compare).
+writes other tables from a run already made (--analyze, --compare).
 
     python3 port/speed/run.py --script title --seconds 90 --name title-vk
     python3 port/speed/run.py --script campaign --seconds 300 --graphics software --name camp-sw
     python3 port/speed/run.py --image build/speed/camp-sw/image-run.elf --script campaign --name again
-    python3 port/speed/run.py --analyse NAME                # the table again from a kept run
+    python3 port/speed/run.py --analyze NAME                # the table again from a kept run
     python3 port/speed/run.py --script title --dry-run      # the command alone
 
 The data folder (HALO2_PORT_DRIVE_D or --data) is only read, and the run's writable drives are deleted at its end.
-Nothing here names a map file. The parts are in measure/, by subject. Python 3, standard library only; clang, nm and
+Nothing here names a map file. Start at main: new_run plays the game and writes its table, analyze and compare write
+tables from runs already made. The parts are in measure/, by subject. Python 3, standard library only; clang, nm and
 addr2line from the host.
 """
 import argparse
@@ -31,22 +32,33 @@ from measure.run_tables import write_tables  # noqa: E402
 from measure.symbols import copy_program  # noqa: E402
 
 FRAME_FILE = "frame.bmp"
-# the harness's files that a run's folder gets a copy of, and those that have what the program printed: all of it, where it
-# is long, or its end
+# PLAY_FILES are the harness's files that are copied into the run's folder. LOG_END has the last part of what the program
+# printed. WHOLE_LOG has all of its standard error, and is there only when that was too long for LOG_END.
 PLAY_FILES = ("progress.tsv", "report.json", "report.txt")
 WHOLE_LOG, LOG_END = "run-stderr.txt", "run.log"
 POLL_SECONDS = 0.5              # between two looks at the device's notes
-SCENE_TOP, LINES_TOP = 30, 40   # the least functions in these tables
+SCENE_TOP, LINES_TOP = 30, 40   # the smallest --top that the scene and the line tables use
 # a press as the runtime says it: the second, the script's line, the button
 PRESS = re.compile(r"^port runtime: gamepad script: ([\d.]+) s \(line (\d+)(?:,[^)]*)?\): (?:pad \d: )?(\S+) (?:down|tap)\b")
 
 
 # ---- a run through the play harness
 
+def harness_name(args):
+    """The run's name for port/play/run.py, which keeps a run in build/play/NAME."""
+    return "speed-" + args.name
+
+
+def harness_tag(args):
+    """The tag of the run's build, which link.py keeps in build/port/TAG."""
+    return args.tag or harness_name(args)
+
+
 def play_command(args, preload, samples):
-    """port/play/run.py's command. The quiet card is the Vulkan path, its library among the settings (--env)."""
+    """The words of the command that has port/play/run.py build the port and play it. For the quiet card it asks for the
+    Vulkan path. The card's library is among the settings (--env), where new_run puts it, but not in a --dry-run."""
     env = ["%s=%s" % setting for setting in launch.sampler(preload, samples, args.interval_us).items()]
-    command = [sys.executable, folders.PLAY, "--name", "speed-" + args.name, "--tag", args.tag or "speed-" + args.name,
+    command = [sys.executable, folders.PLAY, "--name", harness_name(args), "--tag", harness_tag(args),
                "--seconds", "%g" % args.seconds, "--graphics", "software" if args.graphics == "software" else "vulkan",
                "--port-opt", args.port_opt, "--no-trace"]
     if args.no_data:
@@ -65,8 +77,8 @@ def play_command(args, preload, samples):
 
 def play(args, folder, samples):
     """Builds the port and plays it; the harness's exit status."""
-    built = os.path.join(folders.ROOT, "build", "port", args.tag or "speed-" + args.name)
-    played = os.path.join(folders.ROOT, "build", "play", "speed-" + args.name)
+    built = os.path.join(folders.ROOT, "build", "port", harness_tag(args))
+    played = os.path.join(folders.ROOT, "build", "play", harness_name(args))
     begun = time.time()
     with open(os.path.join(folder, "play.out"), "w") as log:
         status = subprocess.run(play_command(args, builds.build_sampler(folder), samples), cwd=folders.ROOT, stdout=log,
@@ -80,7 +92,7 @@ def play(args, folder, samples):
     whole = os.path.join(built, WHOLE_LOG)
     is_new = os.path.exists(whole) and os.path.getmtime(whole) >= begun
     drawing_log.keep_lines(whole if is_new else os.path.join(played, LOG_END), folder)
-    # a copy of the program, so that --analyse still names its code after the tag is built again
+    # a copy of the program, so that --analyze still names its code after the tag is built again
     if folders.kept_program(built):
         copy_program(folders.kept_program(built), os.path.join(folder, folders.PROGRAM))
     return status
@@ -111,7 +123,8 @@ def play_kept(args, folder, samples):
     """Runs a kept program by itself, without a build, with the settings port/link.py gives a run. Its frames are
     counted from the device's notes, which it writes at most once a second beside the frame's picture. Two programs run
     side by side this way see the same load. Leaves the files the harness would; the program's exit status."""
-    program, notes = os.path.join(folder, folders.PROGRAM), os.path.join(folder, FRAME_FILE)
+    program, picture = os.path.join(folder, folders.PROGRAM), os.path.join(folder, FRAME_FILE)
+    notes = picture + ".txt"
     copy_program(args.image, program)
     folders.drop_drives(folder)
     for name in folders.DRIVES:
@@ -119,7 +132,7 @@ def play_kept(args, folder, samples):
     script = launch.script_path(args.script)
     env = launch.environment(os.path.join(folder, "root"), script, None if args.no_data else args.data,
                              os.environ.get("HALO2_PORT_XBE"), args.graphics)
-    env.update(launch.sampler(builds.build_sampler(folder), samples, args.interval_us), HALO2_PORT_FRAME_FILE=notes,
+    env.update(launch.sampler(builds.build_sampler(folder), samples, args.interval_us), HALO2_PORT_FRAME_FILE=picture,
                HALO2_SPEED_EXE=folders.PROGRAM, **launch.settings(args.env))
     rows = [(0.0, 0, 0, 0)]
     with open(os.path.join(folder, run_files.LOG), "w") as log:
@@ -128,8 +141,8 @@ def play_kept(args, folder, samples):
         try:
             while process.poll() is None and time.time() - begun < args.seconds:
                 time.sleep(POLL_SECONDS)
-                if os.path.exists(notes + ".txt"):
-                    with open(notes + ".txt", errors="replace") as f:
+                if os.path.exists(notes):
+                    with open(notes, errors="replace") as f:
                         counts = note_counts(f.read())
                     if counts and counts[0] != rows[-1][1]:
                         rows.append((time.time() - begun,) + counts)
@@ -146,7 +159,10 @@ def play_kept(args, folder, samples):
 
 
 def new_run(args):
-    """--name: a run, and its table."""
+    """Plays one run into build/speed/NAME, through the play harness or with --image a kept program, and writes its table.
+    The files that an earlier run of that name left in the folder are deleted first, so --image must not name one of
+    them. With --dry-run it prints the harness's command and does nothing else. Returns 0, and exits with a message when
+    the run left no samples."""
     if not re.match(r"^[\w.-]+$", args.name):
         raise SystemExit("speed: a run's name is letters, digits, '.', '_' and '-'")
     folder = os.path.join(folders.OUT, args.name)
@@ -193,26 +209,27 @@ def scene_of(name, draws):
 
 
 def compare(args, span):
-    """--compare: the text."""
+    """Returns the text of --compare: the kept runs side by side, window by window. SPAN, when given, adds a table of that
+    part of each run. With --scene the text compares that scene of each run instead, and SPAN is not used."""
     if args.scene is None:
         return side_by_side.compare_runs(args.compare, folders.OUT, span)
     named = [(name, scene_of(name, args.scene)) for name in args.compare]
     return "\n".join(side_by_side.compare_scenes(named, max(args.top, SCENE_TOP)))
 
 
-def analyse(args, span):
-    """--analyse: the text of the table asked for, which is also written into the run's folder."""
-    folder = os.path.join(folders.OUT, args.analyse)
+def analyze(args, span):
+    """--analyze: the text of the table asked for, which is also written into the run's folder."""
+    folder = os.path.join(folders.OUT, args.analyze)
     if args.scene is not None:
         name = "scene-%g.md" % args.scene
-        lines = scenes.scene_lines(args.analyse, scene_of(args.analyse, args.scene), max(args.top, SCENE_TOP))
+        lines = scenes.scene_lines(args.analyze, scene_of(args.analyze, args.scene), max(args.top, SCENE_TOP))
     elif args.slowest:
         name = "slowest.md"
-        lines = scenes.slowest_lines(args.analyse, scenes.slowest(kept_run(args.analyse), args.slowest, args.every))
+        lines = scenes.slowest_lines(args.analyze, scenes.slowest(kept_run(args.analyze), args.slowest, args.every))
     elif args.lines is not None:
         if not folders.kept_program(folder):
             raise SystemExit("speed: --lines needs the run's %s" % folders.PROGRAM)
-        return source_lines.write_lines(kept_run(args.analyse), span, args.lines, max(args.top, LINES_TOP), args.thread)
+        return source_lines.write_lines(kept_run(args.analyze), span, args.lines, max(args.top, LINES_TOP), args.thread)
     else:
         return write_tables(folder, folders.kept_program(folder), args.top, span, args.every) + "\n"
     folders.write(os.path.join(folder, name), "\n".join(lines))
@@ -242,29 +259,29 @@ def arguments(argv):
     build.add_argument("--tag", help="link.py's tag (default: speed-NAME); runs at once need tags of their own")
     build.add_argument("--port-opt", default="3")
     build.add_argument("--game-opt", choices=("0", "1", "2", "3", "s"), default="2",
-                       help="the game's own files at this level (2, a player's build; 0: not optimised, half as long again)")
+                       help="the game's own files at this level (2, a player's build; 0: not optimized, half as long again)")
     build.add_argument("--define", action="append", default=[])
     build.add_argument("--link-arg", action="append", default=[], help="another link.py option (repeatable)")
     build.add_argument("--play-option", action="append", default=[], metavar="WORD", help="a word for port/play/run.py as "
                        "it is (repeatable: --play-option=--drive walks the levels with its scripted player)")
     kept = ap.add_argument_group("tables")
-    kept.add_argument("--analyse", metavar="NAME", help="write the table again from build/speed/NAME")
+    kept.add_argument("--analyze", metavar="NAME", help="write the table again from build/speed/NAME")
     kept.add_argument("--compare", metavar="NAME", nargs="+", help="kept runs side by side, window by window")
     kept.add_argument("--top", type=int, default=25, help="functions in the table")
     kept.add_argument("--every", type=float, help="seconds a row of the frames a second by time (30; 0: no such table)")
-    kept.add_argument("--span", metavar="START-END", help="with --analyse: the processor time tables of that part "
+    kept.add_argument("--span", metavar="START-END", help="with --analyze: the processor time tables of that part "
                       "of the run alone (seconds), into table-START-END.md; with --compare: each run's "
                       "frames, frames a second and processor-seconds a frame over that part")
-    kept.add_argument("--lines", metavar="FUNCTION", nargs="*", help="with --analyse: the samples by source line "
+    kept.add_argument("--lines", metavar="FUNCTION", nargs="*", help="with --analyze: the samples by source line "
                       "(of these functions alone, when named; with --span, of that part of the run), into "
                       "lines.md or lines-START-END.md")
-    kept.add_argument("--thread", help="with --analyse and --lines: one thread's samples alone (main, or a thread id), "
+    kept.add_argument("--thread", help="with --analyze and --lines: one thread's samples alone (main, or a thread id), "
                       "with the thread's samples by owner")
-    kept.add_argument("--scene", metavar="DRAWS", type=float, help="with --analyse: the frames of the "
+    kept.add_argument("--scene", metavar="DRAWS", type=float, help="with --analyze: the frames of the "
                       "scene with about DRAWS draw calls a frame, wherever in the run they are: the main thread's "
                       "milliseconds a frame by owner and by function, into scene-DRAWS.md; with --compare: the runs' "
                       "scenes side by side")
-    kept.add_argument("--slowest", metavar="N", type=int, help="with --analyse: the N windows of --every seconds (10 when it "
+    kept.add_argument("--slowest", metavar="N", type=int, help="with --analyze: the N windows of --every seconds (10 when it "
                       "is not given) whose frames took the most processor time, and the functions it went to")
     args = ap.parse_args(argv)
     if args.every is None:
@@ -277,8 +294,8 @@ def arguments(argv):
 def main(argv=None):
     args = arguments(argv)
     span = parse_span(args.span) if args.span else None
-    if args.compare or args.analyse:
-        print((compare if args.compare else analyse)(args, span), end="")
+    if args.compare or args.analyze:
+        print((compare if args.compare else analyze)(args, span), end="")
         return 0
     return new_run(args)
 

@@ -8,8 +8,8 @@ import traceback
 
 WORDS = ("--script", "--log", "--held", "--opt")
 PARTS = ("driver", "planner")               # the packages that drive.py is made of
-# Runtime messages for a script line that it has made: elapsed seconds and the line's number (port/runtime/gamepad_script.c).
-# The one for a line that still waits has the same beginning.
+# Runtime messages for a script line, with elapsed seconds and its number (port/runtime/gamepad_script.c).
+# Include lines passed over. Exclude lines that still wait.
 MADE_RE = re.compile(r"gamepad script: ([0-9.]+) s \(line (\d+)[^)]*\): (?!still waits)")
 # and for a line that it cannot read
 LEFT_OUT_RE = re.compile(r"gamepad script: .*, (line \d+: .*); left out$")
@@ -104,9 +104,10 @@ class Beside:
         new = mod.Driver(self.send, self.script, self.log.write, old.held if old else self.held,
                          mod.parse_opts(self.own["--opt"]))
         if old:
-            new.s, new.sent, self.wanted = old.s, old.sent, tuple(mod.WATCHES)
-            # Carry each follower's state over, keeping the new driver's callbacks and watch specifications.
-            for was, now in zip(old.followers, new.beside_me() if old.followers else ()):
+            new.s, self.wanted = old.s, tuple(mod.WATCHES)
+            # The followers are the other players of a shared campaign, made by make_followers (shared_campaign.py).
+            # Carry each one's state over, keeping the new driver's callbacks and watch specifications.
+            for was, now in zip(old.followers, new.make_followers() if old.followers else ()):
                 now.__dict__.update((k, v) for k, v in vars(was).items() if k in vars(now) and
                                     k not in ("send_lines", "log", "specs"))
         self.log.write("beside: drive.py %s\n" % ("loaded again" if old else "loaded"))

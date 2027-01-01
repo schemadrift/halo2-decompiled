@@ -13,9 +13,11 @@
 
 enum { patience_ms = 10000 }; /* how long the test waits for a routine that is not called */
 
-/* The routine was called so often, is at work now, and was at work once while the game played. */
+/* CALLS counts the calls of the routine. INSIDE is set while it is at work. TOGETHER is set if it was ever
+   at work while the game played. PLAYING is 0 while the game waits for the driver. */
 static int calls, inside, together, playing = 1;
-/* It takes its time, the game has come back meanwhile, and it makes the work call too. */
+/* SLOW makes the routine take 60 ms. CAME_BACK is set once sound_game_back has returned meanwhile.
+   WORK_CALL_INSIDE makes the routine make the work call too. */
 static int slow, came_back, work_call_inside;
 
 void sound_game_update_waiting(void)
@@ -61,6 +63,22 @@ static void back(void)
     __atomic_store_n(&playing, 1, __ATOMIC_SEQ_CST);
 }
 
+#ifdef __linux__
+/* Change waits after the clock has counted 60 ms, just before it claims the wait.
+   Both parts of this test run on the game's thread so the order is exact. */
+static int change_wait;
+int __real_pthread_mutex_lock(pthread_mutex_t *lock);
+int __wrap_pthread_mutex_lock(pthread_mutex_t *lock)
+{
+    if (change_wait) {
+        change_wait = 0;
+        back();
+        wait_for_driver();
+    }
+    return __real_pthread_mutex_lock(lock);
+}
+#endif
+
 /* Advance the clock from its own thread. */
 static void *advance_clock(void *tick_count)
 {
@@ -97,10 +115,20 @@ int main(void)
     check("many short waits are no long one", !short_ones);
     ticks(1);
     wait_for_driver();
+    /* The first tick only notices the wait. The next six count its 60 ms, so the seventh calls the routine. */
     int early = ticks(6), then = ticks(1), after = ticks(10);
     back();
     check("a long one is kept company from its 60th millisecond on", !early && then == 1 && after == 10);
     check("and no more once the game is back", ticks(20) == 0);
+#ifdef __linux__
+    wait_for_driver();
+    ticks(6);
+    change_wait = 1;
+    early = ticks(6); /* The change itself, then 50 ms in the new wait. */
+    then = ticks(1);
+    check("a wait that starts during the tick gets its own 60 ms", !change_wait && !early && then == 1);
+    back();
+#endif
     wait_for_driver();
     sound_game_waits();
     ticks(10);

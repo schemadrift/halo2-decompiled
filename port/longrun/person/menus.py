@@ -6,8 +6,9 @@ from person.hands import GaveUp
 
 class Menus:
     def rest(self, seconds, place):
+        """Do nothing for SECONDS, then measure at PLACE."""
         yield from self.wait(seconds)
-        self.stop(place)
+        self.measure_at(place)
 
     def title(self):
         """Wait for the title screen to accept input. It can ignore a press at tick 158 and accepts one by 215."""
@@ -62,7 +63,7 @@ class Menus:
             self.tap("dpad-down" if step > 0 else "dpad-up")
             yield from self.wait(2)
             if page == screens.LOOK_SPEED:
-                self.stop("look speed page")
+                self.measure_at("look speed page")
             yield from self.take()
             yield from self.wait(1.5)
 
@@ -94,6 +95,7 @@ class Menus:
                 raise GaveUp("the game never saw gamepad %d come" % pad)
             yield from self.wait(2)
         yield from self.press("a-button", screens.PROFILES, pad)
+        # On the sign-in screen the first row of the list makes a new profile. The lobby offers none.
         if pad not in self.known and back == screens.SIGN_IN:
             yield from self.row(0, pad)
         # BACK is visible behind the profile list. Wait for the list to close or the keyboard to open.
@@ -146,11 +148,16 @@ class Menus:
         yield from self.until(lambda: self.shows(screens.LOBBY), 15)
         yield from self.wait(2)
 
-    def pick(self, row, page, step):
-        """The lobby's settings: the map (ROW 0) or the game type (ROW 1) moved STEP rows on."""
+    def open_lobby_list(self, row, page):
+        """Open a list of the lobby's settings, the maps (ROW 0) or the game types (ROW 1), and leave it open."""
         yield from self.sideways("dpad-right")
         yield from self.press("a-button", screens.SQUAD)
         yield from self.choose(row, page)
+
+    def pick(self, row, page, step):
+        """Choose another map (ROW 0) or game type (ROW 1) in its list, STEP rows below the one chosen now, or above it for a
+        negative STEP, and go back to the lobby. With 0 the same one is chosen again."""
+        yield from self.open_lobby_list(row, page)
         old = self.focus()
         for _ in range(abs(step)):
             where = self.focus()

@@ -12,10 +12,12 @@ version.txt. FOLDER is best a player's folder (port/link/player_folder.py, which
 has this one's files in it already): the check then looks at the game's program
 beside it too. The player starts check-pc.exe with a double
 click, or drags the folder that holds the game's maps folder onto it, and
-sends pc-check.txt, which it leaves beside itself.
+sends pc-check.txt, which it writes beside itself if possible. Otherwise
+it tries the temporary folder.
 
-pc_check_test.py is its test. It needs clang, the LLVM tools and Wine's
-32-bit DLLs. Output: build/port/pc-check/.
+pc_check_test.py is its test. The build needs clang, the LLVM tools and
+32-bit Windows DLLs (Wine's by default). Running the test also needs Wine
+and a ready Wine prefix. Output: build/port/pc-check/.
 """
 
 import argparse
@@ -28,14 +30,19 @@ import sys
 
 sys.dont_write_bytecode = True
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT / "port/runtime"), str(ROOT / "port")]
+sys.path[:0] = [str(ROOT / "port/runtime"), str(ROOT / "port"), str(ROOT / "port/link")]
 import build_version
+import version_resource
 from linker.common import load_file
 
 OUT = ROOT / "build" / "port" / "pc-check"
 PROGRAM, REPORT, LIST = "check-pc.exe", "pc-check.txt", "by-hand.txt"
+PURPOSE = "Checks whether this PC has what the native port of Halo 2 needs"
 # the program, what all its parts need, and the parts
-SOURCES = ["port/runtime/windows/pc_check%s.c" % part for part in ("", "_base", "_pc", "_game", "_devices", "_network")]
+SOURCES = ["port/runtime/windows/pc_check%s.c" % part for part in ("", "_base", "_pc", "_game", "_devices", "_network")] + \
+    ["port/runtime/windows/saves_folder.c"]
+# Only the device enumeration is used here. Let the linker discard the settings window's pipe and process code.
+CARDS = "port/runtime/windows/settings_cards.c"
 REPORT_SOURCE = "port/runtime/windows/report.c"
 # the network's host part, the port's own (its shared part needs the voice's
 # files too, and pc_check_network.c has the few calls this check needs of it)
@@ -87,10 +94,12 @@ def by_hand_text():
 class Builder:
     """the programs for one Windows C library"""
 
-    def __init__(self, library, folder, windows_dlls=None):
-        self.runtime = load("port_runtime_test", "port/runtime/test.py")
-        self.probe = self.runtime.load_probe()
-        self.library, self.out, self.log = library, folder, []
+    extra_libraries = ()
+
+    def __init__(self, library, folder, windows_dlls=None, jobs=8, build_name=None):
+        self.runtime_tests = load("port_runtime_test", "port/runtime/test.py")
+        self.probe = self.runtime_tests.load_probe()
+        self.library, self.out, self.log, self.jobs, self.build_name = library, folder, [], jobs, build_name
         self.tools = self.probe.windows_tools()
         self.dll_dir = self.probe.windows_dll_dir(self.probe.settings(windows_dlls=windows_dlls))
         if not self.tools or not self.dll_dir:
@@ -99,55 +108,55 @@ class Builder:
         folder.mkdir(parents=True, exist_ok=True)
 
     def quiet(self, command, warnings=True):
-        p = self.runtime.run([str(c) for c in command], self.log)
+        p = self.runtime_tests.run([str(c) for c in command], self.log)
         if p.returncode or (warnings and p.stderr.strip()):
             raise RuntimeError("%s\n%s" % (" ".join(map(str, command)), (p.stdout + p.stderr).strip()[-4000:]))
         return p
 
     def compile(self, source, extra=(), name=None):
         obj = self.out / ((name or pathlib.Path(source).stem) + ".obj")
-        self.quiet(self.runtime.WINDOWS_CC + list(extra) + ["-c", source, "-o", obj])
+        self.quiet(self.runtime_tests.WINDOWS_CC + list(extra) + ["-c", source, "-o", obj])
         return obj
 
     def import_libraries(self, objects):
-        """an import library for the C library and each system library, with
-        the argument bytes the objects' standard calls have"""
-        # Unlike windows_tests.call_sizes, accept imports beginning with a digit or underscore too.
-        bytes_of = {}
-        for obj in objects:
-            for symbol in self.runtime.coff_symbols(str(obj), False):
-                m = re.match(r"^__imp__(\w+)@(\d+)$", symbol)
-                if m:
-                    bytes_of[m.group(1)] = int(m.group(2))
+        """Build and return import libraries for the C library, system DLLs and extra_libraries.
+        Raise RuntimeError if any import library cannot be built.
+        On 32-bit Windows a stdcall symbol ends in @ and the number of bytes
+        the called function removes from the stack for its arguments."""
+        bytes_of = self.runtime_tests.call_sizes(objects, False, "__imp__", require_letter=False)
         libraries = []
-        for name in (self.library,) + tuple(self.runtime.WINDOWS_SYSTEM):
-            lib, _ = self.runtime.import_library(self.tools, self.dll_dir, name, {} if name == self.library else bytes_of,
-                                                 self.out, self.log)
+        for name in (self.library, *self.runtime_tests.WINDOWS_SYSTEM, *self.extra_libraries):
+            sizes = {} if name == self.library else bytes_of
+            lib, _ = self.runtime_tests.import_library(self.tools, self.dll_dir, name, sizes, self.out, self.log)
             if not lib:
                 raise RuntimeError("no import library for %s.dll" % name)
             libraries.append(lib)
         return libraries
 
-    def program(self):
-        """check-pc.exe: the check, the whole runtime (so the game's memory is
-        reserved before main as in the game), the network's host part and the
-        start-up"""
-        own = SOURCES + [REPORT_SOURCE, NETWORK]
-        files = [(n, FLAGS) for n in own] + [(n, MUSIC_FLAGS) for n in MUSIC]
-        files += [("port/runtime/" + n, ()) for n in self.runtime.WINDOWS_RUNTIME]
-        files += [("port/runtime/" + n, ()) for n in (self.runtime.WINDOWS_START,
-                                                      self.runtime.WINDOWS_START_LIBRARY[self.library])]
-        with concurrent.futures.ThreadPoolExecutor(8) as pool:
-            objects = list(pool.map(lambda f: self.compile(*f), files))
+    def add_runtime_compatibility(self, objects):
+        """For ucrtbase, build and append the object that supplies the host layer's _vsnprintf."""
         if self.library == "ucrtbase":
-            # a call of the host layer's print this DLL lacks (windows_tests.py)
             obj = self.out / "compat_msvc_runtime.obj"
             self.quiet(self.probe.windows_runtime_command(self.probe.settings(), obj), warnings=False)
             objects.append(obj)
-        self.host_layer = [self.out / name.replace(".c", ".obj") for name in self.runtime.WINDOWS_HOST_LAYER]
+
+    def program(self):
+        """check-pc.exe: the check, the whole runtime (so it tries to reserve
+        the game's memory before main as in the game), the network's host part
+        and the start-up"""
+        own = SOURCES + [REPORT_SOURCE, NETWORK]
+        files = [(n, FLAGS) for n in own] + [(n, MUSIC_FLAGS) for n in MUSIC]
+        files.append((CARDS, ["-ffunction-sections", "-fdata-sections"]))
+        start = (self.runtime_tests.WINDOWS_START, self.runtime_tests.WINDOWS_START_LIBRARY[self.library])
+        files += [("port/runtime/" + n, ()) for n in (*self.runtime_tests.WINDOWS_RUNTIME, start[1])]
+        files.append(("port/runtime/" + start[0], version_resource.start_words(self.out, self.build_name, PROGRAM, PURPOSE)))
+        with concurrent.futures.ThreadPoolExecutor(self.jobs) as pool:
+            objects = list(pool.map(lambda f: self.compile(*f), files))
+        self.add_runtime_compatibility(objects)
+        self.host_layer = [self.out / name.replace(".c", ".obj") for name in self.runtime_tests.WINDOWS_HOST_LAYER]
         self.libraries = self.import_libraries(objects)
         self.objects = objects
-        beside = [pathlib.Path(source).stem for source in (*own, *MUSIC)]
+        beside = [pathlib.Path(source).stem for source in (*own, *MUSIC, CARDS)]
         self.runtime_objects = [obj for obj in objects if obj.stem not in beside]
         return self.link(PROGRAM, objects)
 
@@ -174,7 +183,7 @@ rem Makes report.txt, the one file to send when you ask for help.
 if not exist "%~dp0check-pc.exe" goto alone
 "%~dp0check-pc.exe" --report
 rem (with --report the program ends with 0 if it writes the file, 2 if it cannot)
-if not "%errorlevel%"=="0" if not "%errorlevel%"=="1" goto none
+if not "%errorlevel%"=="0" goto none
 echo.
 pause
 exit /b 0
@@ -197,13 +206,13 @@ def put_report_files(folder):
     build_version.write(folder, "\r\n")
 
 
-def make_folder(folder, windows_dlls=None):
+def make_folder(folder, windows_dlls=None, jobs=8, build_name=None):
     """check-pc.exe, by-hand.txt, make-report.cmd and version.txt into the
     player's folder"""
     if folder.exists() and not folder.is_dir():
         print("pc_check.py: %s is not a folder" % folder, file=sys.stderr)
         return 2
-    image = Builder("msvcrt", OUT / "msvcrt", windows_dlls).program()
+    image = Builder("msvcrt", OUT / "msvcrt", windows_dlls, jobs, build_name).program()
     folder.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(image, folder / PROGRAM)
     (folder / LIST).write_bytes(by_hand_text().replace("\n", "\r\n").encode("ascii"))
@@ -222,9 +231,11 @@ def main():
     ap.add_argument("folder", help="the folder check-pc.exe and by-hand.txt are put into")
     ap.add_argument("--windows-dlls", help="the folder of 32-bit Windows DLLs whose export lists make the import "
                                            "libraries (default: Wine's)")
+    ap.add_argument("--jobs", type=int, default=8, help="compiles at once (default: 8)")
+    ap.add_argument("--build-name", help="this build's name, for the program's details in Windows")
     args = ap.parse_args()
     try:
-        return make_folder(pathlib.Path(os.path.abspath(args.folder)), args.windows_dlls)
+        return make_folder(pathlib.Path(os.path.abspath(args.folder)), args.windows_dlls, args.jobs, args.build_name)
     except RuntimeError as e:
         print("pc_check.py: %s" % e, file=sys.stderr)
         return 1

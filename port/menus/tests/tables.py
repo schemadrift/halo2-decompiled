@@ -2,6 +2,10 @@
 Start with runner_table_from_a_stand_in_run for a complete example.
 The smaller checks supply reports, screen readings and pictures to test how the runner matches presses
 to game reads, judges the results and measures the time to a visible change.
+
+The made-up readings have the runner's form. A row of watch or seen is (second, {window: screen ID},
+{window: dialog ID, variant category or setting}). A row of focus is [second, window, screen ID, row, rows].
+runner/screens.py has the windows' labels, such as 5.4 for channel 5's shared window.
 """
 import json
 import os
@@ -18,12 +22,13 @@ from runner.pictures_drawn import FrameReader, frame_at, frame_counts, frame_rat
 from runner.presses import answer_lines, black_presses, own_pictures, own_times, press_rows
 from runner.run_report import (
     RUNTIME_LEVEL_COUNT, RUNTIME_LEVEL_RESTORED, dashboard_ask, level_mark_words, mark_made, reads_of_presses,
-    runtime_levels)
+    runtime_levels, stop_words)
 from runner.saves_folders import saves_at
 from runner.screens import state_at
 from runner.scripts import read_steps
-from runner.table_text import table_text
+from runner.table_text import press_lines, table_text
 from runner.tables import summary_text, timed_rows, write_table
+from runner.windows_program import read_winplay_report, stop_text
 from tests.common import PLAY, check, dry_run, read_file, read_json, read_table, run_py, scratch_root, written
 from tests.stand_ins import FRAME_WRITER, GAME_C, SCRIPT, STAND_IN, TAP_PLAY, TAP_SCRIPT, build_game
 
@@ -38,7 +43,7 @@ def a_press_with_no_picture_of_its_own_is_counted():
                 "screen before": "", "screen after": "", "read": None if read is None else {
                     "second": read, "frame": 1, "on": 6, "most": 1, "moves": 1},
                 "frame": None if picture is None else {"number": 1, "second": picture, "lit": 1, "pixels": 1,
-                                                       "colours": 1, "crc": "0"}}
+                                                       "colors": 1, "crc": "0"}}
     rows = [row(10, 10.4, 12.0), row(20, 20.4, 20.2), row(30, None, 31.0), row(40, None, 39.0), row(50, 50.1, None)]
     with_own_frame, with_any_frame = 2, 4
     counts = own_pictures(rows)
@@ -52,8 +57,41 @@ def a_press_with_no_picture_of_its_own_is_counted():
 
 
 @check
+def the_focus_line_distinguishes_no_row_from_no_reading():
+    """Show the row in focus and the script's expectation whenever either is known."""
+    press = {"line": 1, "run second": 0, "step": "a-button tap", "note": "", "expected": "any", "as expected": "-",
+             "screen before": "", "screen after": "", "frame": None}
+    for focus, wanted, verdict, words in (
+            (None, None, "-", []),
+            ([0, None], None, "-", ["focus: no row"]),
+            (None, [1, 2], "no row read", ["focus: no row read, expected row 1 of 2: no row read"]),
+            ([1, 2], [2, None], "no", ["focus: row 1 of 2, expected row 2 of ?: no"])):
+        row = {**press, "row": focus, "expected row": wanted, "row as expected": verdict}
+        lines = press_lines(row, {}, False)
+        assert [line.strip() for line in lines if "focus:" in line] == words, lines
+
+
+@check
+def both_reports_show_at_most_six_callers():
+    """Keep the order of callers and each report's wording when details are missing."""
+    callers = [{"text": name} for name in "abcdefg"]
+    chain = " (chain: a <- b <- c <- d <- e <- f)"
+    assert stop_words({"summary": {"stop": {"signal": 11, "what": "fault", "chain": callers}}}) == (
+        "signal 11 at ?: fault" + chain)
+    assert stop_text({"kind": "crash", "access": "reading", "stack": callers}) == "a crash at ? (reading)" + chain
+    assert stop_text({"kind": "crash", "stack": None}) == "a crash at ?"
+    assert stop_text({"kind": "crash", "stack": [{}]}) == "a crash at ? (chain: )"
+    assert stop_words({"summary": {"stop": {"signal": 11, "what": "fault", "chain": [{}]}}}) == "signal 11 at ?: fault"
+    assert stop_words({"summary": {"stop": {"missing": "f"}}}) == "a missing function, f (), called from ?"
+    assert stop_text({"kind": "missing", "missing": "f", "called from": None}) == (
+        "a missing function, f (None), called from ?")
+
+
+@check
 def readings_at_a_cutoff_include_the_last_row_at_that_second():
-    """Equal timestamps keep their order. Only the last save count includes the end of the run."""
+    """A reading at a second is the last row at or before it, also where several rows have that second.
+    The readings after a press stop just before the next press or the end of the run.
+    Only the last press's count of saves includes the end of the run."""
     counts = [(1, 3), (2, 4), (2, 0), (3, 5)]
     assert saves_at(None, 1) is None and state_at([], 1) is None
     for second, count in ((0, None), (1.5, 3), (2, 0), (4, 5)):
@@ -82,22 +120,22 @@ def the_summary_counts_paths_independently_of_the_number_of_faults():
 @check
 def the_speed_of_a_run_is_in_the_table():
     """The frames a second from 100 s of a run on, past the title and the profile screens, by the harness's looks at the
-    count of frames: the same whether it looks ten times a second or once; the longest time without a new frame; and
-    nothing for a run that ends soon after."""
+    count of frames: the same whether it looks ten times a second or once. The test also checks the longest gap
+    between observed increases in the count and gets nothing for a run that ends soon after."""
     with tempfile.TemporaryDirectory(dir=scratch_root()) as d:
         progress = os.path.join(d, "progress.tsv")
         with open(progress, "w") as f:
             f.write("seconds\tframes presented\tclears\n")
             count = 0
-            for i in range(0, 3000):
-                second = i / 10.0
-                if second >= 90 and i % 12 == 0:
+            for tenth in range(3000):
+                second = tenth / 10.0
+                if second >= 90 and tenth % 12 == 0:
                     count += 1
                 f.write("%.2f\t%d\t0\n" % (second, count))
         rows = frames_presented(progress)
         assert frame_at(rows, 95.0) == 5, frame_at(rows, 95.0)
-        looks = [(second / 10.0, second * 3 if second < 1500 else 4500 + max(0, second - 1550) * 3)
-                 for second in range(1000, 2001)]           # (30 frames a second, and none for five seconds)
+        looks = [(tenth / 10.0, tenth * 3 if tenth < 1500 else 4500 + max(0, tenth - 1550) * 3)
+                 for tenth in range(1000, 2001)]           # (30 frames a second, and none for five seconds)
         often, seldom = frame_rate([(0.0, 0)] + looks, 100.0), frame_rate(looks[::10], 100.0)
         assert often == {"frames": 2850, "seconds": 100.0, "longest": 5.1}, often
         assert dict(seldom, longest=0) == dict(often, longest=0) and seldom["longest"] == 6.0, seldom
@@ -106,6 +144,10 @@ def the_speed_of_a_run_is_in_the_table():
         assert frame_rate(jumps, 2) == {"frames": 6, "seconds": 14, "longest": 14}, frame_rate(jumps, 2)
         data, text = write_table("x", d, os.path.join(d, "menus"), [], {}, {})
         assert "speed from 100 s on: 0.8 frames a second (166 in 200 s), and 1.2 s at the longest" in text, text
+        # The jump just before the advertised start must be left out. The sample at the start counts.
+        written(progress, "seconds\tframes presented\n99.99\t0\n100\t400\n110\t410\n")
+        data, text = write_table("x", d, os.path.join(d, "menus"), [], {}, {})
+        assert "speed from 100 s on: 1.0 frames a second (10 in 10 s)" in text, text
         written(progress, "seconds\tframes presented\n" + "".join("%d\t%d\n" % (100 + i, i) for i in range(9)))
         data, text = write_table("x", d, os.path.join(d, "menus"), [], {}, {})
         assert data["frame rate"] is None and "speed from" not in text, data["frame rate"]
@@ -178,7 +220,7 @@ def a_program_without_its_films_is_told_of():
     player; one that shows them has no such line."""
     source = read_file(os.path.join(ROOT, "port", "library", "movie.c"))
     skipped, = re.findall(r'film_report_once\("(the game\'s films are skipped)", why\);', source)
-    assert r'"film: %s: %s\n", name, why' in source
+    assert r'"film: %s: %s\n", name, why' in read_file(os.path.join(ROOT, "port", "library", "film_report.h"))
     with tempfile.TemporaryDirectory(dir=scratch_root()) as d:
         for log in ("run.log", "stderr.txt"):
             run_dir, out = os.path.join(d, log, "menus-x"), os.path.join(d, "menus")
@@ -265,6 +307,8 @@ def level_mark_by_the_runtime():
     assert "the runtime's level starts (run second: level, how it counted it): 2.4: level 1 (the time globals " \
            "seen set up), 527.2: level 2 (its tick count gone back: the last level's end not seen)" in text, text
     assert "steps in the game: on the runtime's own level mark (line 4), made at 527.2 s" in text, text
+    first = {**mark, "level": 1, "run second": 2.4}
+    assert "the runtime counted that level when it saw the time globals set up" in level_mark_words(levels, first, 2)
     # the game restores the state saved at a level's start as the opening ends: neither of the other two kinds
     assert RUNTIME_LEVEL_RESTORED in level_source
     levels = runtime_levels({"summary": {"gamepad": [
@@ -277,12 +321,28 @@ def level_mark_by_the_runtime():
 
 
 @check
+def windows_level_starts_use_the_nearest_steps_clock():
+    """The harness estimates the offset locally because the two clocks can drift."""
+    early = {"what": "2.00 s: level 1 began (first)"}
+    late = {"what": "905.00 s: level 2 began (next)"}
+    with tempfile.TemporaryDirectory(dir=scratch_root()) as d:
+        def levels(steps):
+            written(os.path.join(d, "report.json"), json.dumps({"summary": {"gamepad": steps}}))
+            return runtime_levels(read_winplay_report(d))
+
+        got = levels([early, {"line": 1, "script second": 10, "run second": 10.25},
+                      {"line": 2, "script second": 900, "run second": 901.5}, late])
+        assert got == [[2.25, 1, "seen"], [906.5, 2, "seen"]], got
+        assert levels([early]) == []
+
+
+@check
 def each_picture_is_read_at_most_once():
-    """The runner reads each picture at most once, only while its note names it (a picture newer than the note is the
+    """The runner records each picture at most once, only while its note names it (a picture newer than the note is the
     next frame's), and counts its pixels that are not black, whatever the fourth byte of one is."""
     assert frame_counts(b"not a picture") is None
     with tempfile.TemporaryDirectory(dir=scratch_root()) as d:
-        # step by step: a picture is read once its note names it, not before, and not again
+        # step by step: a picture is recorded once its note names it, not before, and not again
         steps, frame = {"__name__": "steps"}, os.path.join(d, "step.bmp")
         exec(FRAME_WRITER, steps)
         began = time.time()
@@ -355,7 +415,8 @@ def two_presses_of_a_button_close_together_keep_their_own_reads():
 @check
 def a_press_has_the_runtimes_own_time():
     """Check that correcting press times lets the runner judge a tap against the row in focus before the tap.
-    Here the harness logs presses 0.1 to 0.4 seconds late. Only the runtime's release tells the runner
+    Here the harness logs presses 0.1 to 0.35 seconds after their script times. Only the runtime's
+    release tells the runner
     that the game reads the last tap. By the time the harness logs it, the row has changed.
 
     The runner uses at least three steps it makes itself to put the runtime's times on its own clock.
@@ -379,6 +440,7 @@ def a_press_has_the_runtimes_own_time():
              [16.08, "5.4", 6, 3, 5]]
     # (the runtime's seconds are 0.2 behind the runner's here, and it has a step up to 0.05 after it is made)
     made = {1: 10.17, 2: 12.15, 3: 14.2, 4: 16.18}
+    # The game reads the first three taps 0.6 s late, and the row moves as late.
     for r in reads:
         r["second"], r["before"], r["up"] = (r[k] + 0.6 for k in ("second", "before", "up"))
     # (the fourth's move comes before the harness notes its tap)
@@ -434,8 +496,8 @@ def a_press_naming_no_screen_must_still_be_read():
 
 @check
 def a_stopped_runs_presses_have_the_runners_times():
-    """A run that was stopped leaves no report. Its table goes by the seconds at which the runner made the steps, and a
-    move of the runner's own that brought the focus to a step's row is not taken for the step."""
+    """The table uses the runner's recorded step times when the guard stops the run and the report is unavailable.
+    A move of the runner's own that brought the focus to a step's row is not taken for the step."""
     steps = read_steps(PLAY, os.path.join(SCRIPTS, "settings.txt"))[0][:5]
     lines = [s["line"] for s in steps if s["action"] in ("press", "tap")]
     seconds = dict(zip(lines, (18.0, 25.0, 32.0, 40.5, 42.0)))
@@ -443,7 +505,7 @@ def a_stopped_runs_presses_have_the_runners_times():
     buttons = ["start-button", "a-button", "start-button", "dpad-up", "dpad-up", "dpad-up", "a-button"]
     reads = [{"second": t + 0.06, "button": b, "gamepad": 0, "most": 1, "top": None, "before": t + 0.05, "up": t + 0.1}
              for t, b in zip((18.0, 25.0, 32.0, 39.7, 40.1, 40.5, 42.0), buttons)]
-    focus = [[0.0, "", 9, 1, 1], [18.1, "", 10, 1, 2], [25.1, "", 167, 41, 47], [32.1, "", 6, 3, 5],
+    focus = [[0.0, "", 9, 1, 1], [18.1, "", 0xa, 1, 2], [25.1, "", 0xa7, 41, 47], [32.1, "", 6, 3, 5],
              [39.77, "", 6, 2, 5], [40.17, "", 6, 1, 5], [40.57, "", 6, 5, 5]]
     watch = [[f[0], {"5.4": f[2]}, {}] for f in focus]
     rows = press_rows({}, watch, {}, steps, reads, focus=focus, made=seconds, moves=moves)

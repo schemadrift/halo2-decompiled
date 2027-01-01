@@ -49,14 +49,16 @@ int64_t __cdecl _mkgmtime64(struct tm *parts);
 
 /* ---- time ---- */
 
-/* A thread clock uses the low two bits of its aligned record address.
+/* The clock ID for one thread's processor time is the address of its
+   port_thread_record with PORT_THREAD_CLOCK_TAG in the low two bits. Those
+   bits of the address are zero because the record is aligned.
    The tag differs from all three fixed clock IDs in host_windows.h. */
 #define PORT_CLOCK_TAG_MASK 3
 #define PORT_THREAD_CLOCK_TAG 2
 #define PORT_MAX_SLEEP_MS 0x7FFFFFFFul
 
-static int port_thread_clock_time(void *thread, struct timespec *now);
-static int port_thread_clock_of(clockid_t clock, struct timespec *now);
+static int port_thread_time_by_handle(void *thread, struct timespec *now);
+static int port_thread_time_by_clock(clockid_t clock, struct timespec *now);
 
 /* the wall clock's call, looked up by name and saved: the exact one, or on a
    Windows before 8, which has none, the usual one (its name is one the
@@ -85,9 +87,9 @@ static port_wall_clock_call port_wall_clock(void)
 int port_host_clock_gettime(clockid_t clock, struct timespec *now)
 {
 	if (clock == CLOCK_THREAD_CPUTIME_ID)
-		return port_thread_clock_time(GetCurrentThread(), now);
+		return port_thread_time_by_handle(GetCurrentThread(), now);
 	if ((clock & PORT_CLOCK_TAG_MASK) == PORT_THREAD_CLOCK_TAG)
-		return port_thread_clock_of(clock, now);
+		return port_thread_time_by_clock(clock, now);
 	if (clock == CLOCK_MONOTONIC)
 	{
 		int64_t counter = 0, frequency = 1;
@@ -187,8 +189,9 @@ long port_host_local_offset(int64_t seconds)
 /* The calling thread's id, asked for at every lock and unlock of a mutex, so
    it has to be quick. GetCurrentThreadId reads it in the program's own memory.
    The runtime defines that name for the game (host_windows.h), so it may not
-   be imported and is looked up once in kernel32.dll; threads that ask at the
-   same time find the same address. Without it GetThreadId answers, which asks
+   be imported. The first lookup saves its address from kernel32.dll.
+   Threads that ask at the same time may repeat the lookup or use the
+   fallback for that call. Without the address GetThreadId answers, which asks
    the system each time: under Wine that takes 30 to 50 microseconds, and the
    game would run at a third of its pace */
 typedef unsigned long (__stdcall *port_thread_id_call)(void);
@@ -242,6 +245,13 @@ int pthread_mutex_destroy(pthread_mutex_t *mutex)
 	return 0;
 }
 
+/* Takes the mutex for the calling thread, which may have it already.
+   Returns 0, or ETIMEDOUT if the deadline has passed when it checks
+   while another thread owns the mutex. With a NULL deadline it waits
+   without a limit.
+   The slim lock guards only the owner and the count. It is not held for as
+   long as the mutex is. A thread that has to wait sleeps on released, which
+   lets go of the slim lock meanwhile. */
 static int port_mutex_take(pthread_mutex_t *mutex, int clock, const struct timespec *deadline)
 {
 	unsigned long self = port_host_thread_id();
@@ -441,15 +451,16 @@ int pthread_attr_setdetachstate(pthread_attr_t *attributes, int state)
 }
 
 /* A thread's record. One lock and one condition serve all of them, since
-   threads start and end rarely. A detached thread frees its own record as it
-   ends; else pthread_join does, or pthread_detach where the thread has ended.
+   threads start and end rarely. A detached thread frees its own record
+   when its routine returns. Otherwise pthread_join frees it, or
+   pthread_detach does if the routine's result is already recorded.
 
    The record of a thread that may be joined has the thread's handle.
    pthread_join waits on that too, once the routine's result is in: only then
    has the thread left this file's code, and a library (a DLL) built with the
    host layer can be unloaded once its threads are joined. A thread detached
-   while it runs keeps its handle until it ends, so that its processor-time
-   clock can be read until then. */
+   while its routine runs keeps its handle until the routine returns, so
+   that its processor-time clock can be read until then. */
 struct port_thread_record
 {
 	void *(*routine)(void *);
@@ -478,15 +489,19 @@ static void port_thread_forget(struct port_thread_record *record)
 	free(record);
 }
 
-/* the start-up's room at the bottom of a thread's stack for a stack
-   overflow's report (windows/start_crash.h, "room for a stack overflow's report"),
-   requested before the routine runs on stacks large enough; a weak name, null in a library built
-   with the host layer and no start-up, whose threads keep none */
+/* Asks Windows to keep room at the bottom of the calling thread's stack, so
+   that a stack overflow can still be reported. port_thread_run calls it
+   before the thread's routine. It leaves stacks that are too small as they
+   are. It is part of the start-up (windows/start_crash.h, "room for a stack
+   overflow's report").
+   The name is weak. It is null in a library built with the host layer and no
+   start-up, whose threads keep no such room. */
 void __cdecl port_windows_stack_room(void) __attribute__((weak));
 
 /* Reports whether the program has the Windows start-up that asks for room
    to report a stack overflow. It does so on stacks large enough before main
-   and each thread's routine, so no alternate signal stack is set up here. */
+   and before the routine of each thread that pthread_create starts, so no
+   alternate signal stack is set up here. */
 int PORT_HOST_CALL port_host_fault_stack(void)
 {
 	return port_windows_stack_room != NULL;
@@ -519,7 +534,7 @@ static void port_thread_run(struct port_thread_record *record)
 
 #define PORT_THREAD_STACK_KEPT 0x10000 /* STACK_SIZE_PARAM_IS_A_RESERVATION */
 
-/* where every thread begins: _beginthreadex's routine */
+/* where each thread that pthread_create starts begins: _beginthreadex's routine */
 static unsigned int __stdcall port_thread_entry(void *start)
 {
 	port_thread_run((struct port_thread_record *)start);
@@ -636,7 +651,9 @@ int pthread_getcpuclockid(pthread_t thread, clockid_t *clock)
 	return 0;
 }
 
-static int port_thread_clock_of(clockid_t clock, struct timespec *now)
+/* Read the thread's processor time through its tagged clock ID.
+   Return -1 with errno set to EINVAL if no live record matches the ID. */
+static int port_thread_time_by_clock(clockid_t clock, struct timespec *now)
 {
 	const struct port_thread_record *wanted =
 		(const struct port_thread_record *)((uintptr_t)(unsigned int)clock & ~(uintptr_t)PORT_CLOCK_TAG_MASK);
@@ -647,7 +664,7 @@ static int port_thread_clock_of(clockid_t clock, struct timespec *now)
 	AcquireSRWLockExclusive(&port_threads_lock);
 	for (record = port_threads_first; record && record != wanted; record = record->next)
 		;
-	result = port_thread_clock_time(record ? record->handle : NULL, now);
+	result = port_thread_time_by_handle(record ? record->handle : NULL, now);
 	ReleaseSRWLockExclusive(&port_threads_lock);
 	return result;
 }
@@ -656,7 +673,7 @@ static int port_thread_clock_of(clockid_t clock, struct timespec *now)
    system's units of 100 ns, counted at its scheduler's ticks); -1 with
    errno EINVAL when the thread's handle is gone or its times cannot be
    read */
-static int port_thread_clock_time(void *thread, struct timespec *now)
+static int port_thread_time_by_handle(void *thread, struct timespec *now)
 {
 	uint64_t creation, end, kernel, user, units;
 	if (!thread || !GetThreadTimes(thread, &creation, &end, &kernel, &user))

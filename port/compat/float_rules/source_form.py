@@ -1,15 +1,15 @@
 """This part of the compiler pass in __init__.py restores distinctions that the console's compiler keeps when
 clang combines returns, folds branches or changes the arithmetic that feeds a square root, a sine or a similar call.
 
-Start with rewrite in unrounded.py for the order of the changes. It calls named here first so that the pass can
+Start with rewrite in unrounded.py for the order of the changes. It calls named() first so that the pass can
 move instructions without having to renumber them."""
 
 import re
 import struct
 
 from float_rules.forms import (
-    BITS_READ, BITS_TAKEN, CHOICE, EDGE, EDGES, IN_DOUBLE, LABEL, LEADS, MATHS, NARROW, NEGATE, ONE_ARM, PHI, PLAIN, RESULT,
-    STEP_OF_TWO, TOKEN, WIDENED, number, plain)
+    BITS_READ, BITS_TAKEN, CHOICE, EDGE, EDGES, IN_DOUBLE, LABEL, LEADS, MATHS, NARROW, NEGATE, OF_A_DOUBLE,
+    ONE_ARM, PHI, PLAIN, RESULT, STEP_OF_TWO, TOKEN, WIDENED, number, plain)
 from float_rules.function import Function, dominators
 
 
@@ -24,9 +24,15 @@ def named(lines):
     return [re.sub(r"^(\d+):", r"n\1:", line) for line in lines]
 
 
+def replace_names(text, replacements):
+    """Replace whole LLVM names in one pass, leaving names outside the mapping unchanged."""
+    return TOKEN.sub(lambda m: replacements.get(m[0], m[0]), text)
+
+
 def bits_as_floats(lines):
-    """The function with each float that is read from memory as a whole number read as a float. clang does so for ARM where a vector
-    call takes the same number's bits, and turns it into a float behind that; the rules ask which floats lie in memory."""
+    """Replace an integer load followed by a conversion of its bits to float with a float load.
+    On ARM, clang loads the bits as an integer when a vector call needs them that way.
+    Keep the integer form for those uses. The rounding rules need to see which floats come from memory."""
     taken = {}                                           # {the whole number: the floats that its bits are taken for}
     for m in filter(None, map(BITS_TAKEN.match, lines)):
         taken.setdefault(m.group(2), []).append(m.group(1))
@@ -41,12 +47,13 @@ def bits_as_floats(lines):
             out.append(line)
     if not instead:
         return lines
-    return [TOKEN.sub(lambda m: instead.get(m.group(0), m.group(0)), line) for line in out
+    return [replace_names(line, instead) for line in out
             if not (BITS_TAKEN.match(line) and BITS_TAKEN.match(line).group(1) in instead)]
 
 
 def returns(lines):
-    """Restore separate float returns where clang combines them. The console computes each return expression on the float unit.
+    """Restore separate float returns where clang combines them.
+    The console computes each unrounded return expression on the float unit.
     Clang names the combined result retval. Other names stand for variables in the source.
     If a select chooses between two return values, give each its own return. If a phi collects values from several
     blocks, replace each unconditional branch to it with a return. Keep the phi for any paths that still need it."""
@@ -147,8 +154,9 @@ def signs(lines):
     """The function with each product by a sign as the source has it. Of `sign = c ? 1.0f : -1.0f; ... x * sign` clang makes a choice
     between x and -x, where the product stands. Here it is x * sign again, and the sign is chosen where c is worked out."""
     negated = {m.group(1): m.group(4) for m in map(NEGATE.match, lines) if m}
+    # A sign choice can follow any definition except a phi. All phis must stay together at the start of the block.
     made = {m.group(1) for m in map(RESULT.match, lines) if m and " = phi " not in m.string}
-    chosen, out = {}, []                                 # {the condition: the choices that belong behind its line}
+    chosen, out = {}, []                                 # condition -> choices to insert after its definition
     for line in lines:
         choice = CHOICE.match(line)
         name, _, condition, first, second, _ = choice.groups() if choice else [None] * 6
@@ -166,21 +174,21 @@ def signs(lines):
     for line in out:
         names = TOKEN.findall(line)
         read.update(names[1:] if NEGATE.match(line) else names)
-    behind = []
+    with_choices = []
     for line in out:
         negation = NEGATE.match(line)
         if negation and negation.group(1) not in read:
             continue
-        behind.append(line)
+        with_choices.append(line)
         m = RESULT.match(line)
-        behind += chosen.get(m.group(1), {}).values() if m else ()
-    return behind
+        with_choices += chosen.get(m.group(1), {}).values() if m else ()
+    return with_choices
 
 
 def branches(lines):
-    """The function with a new basic block where the source has a branch that clang has folded: behind a run of choices
-    (select) between floats on the same condition, and behind a comparison of floats used for more than a branch alone (one part
-    of a condition, or a truth that is kept). The console's processor makes no choice and no truth of floats without a branch."""
+    """Restore block boundaries where clang folded branches. Start a block after a run of float selects
+    with the same condition. Also split after a scalar float comparison if several instructions use its
+    result or if its only user is something other than a conditional branch (br i1)."""
     uses = index_names(lines)
     out, label, moved = [], None, {}
     for i, line in enumerate(lines):
@@ -205,13 +213,15 @@ def branches(lines):
 
 
 def without_notes(line):
-    """What a line works out, as text: without its name and without what stands behind it for the optimiser."""
+    """Return the expression without its result name or trailing optimizer annotations."""
     return re.sub(r"(?:, ![-\w.]+(?: !\d+)?| #\d+)+$", "", line.split(" = ", 1)[1])
 
 
 def in_floats(lines):
     """The function with the arithmetic that serves a root in floats again: compat/math.h asks clang for doubles there, and
     so hides that the same sum or quotient stands elsewhere in the function too. How exact it is, held() decides."""
+    # source: by the name of a double, the float that it is the double form of
+    # new: by line, the step in floats and the widening of its result, which can take the line's place
     source, new = {}, {}
     uses = index_names(lines)
 
@@ -231,7 +241,7 @@ def in_floats(lines):
             source[m.group(1)] = m.group(2)
             continue
         m = IN_DOUBLE.match(line)
-        if not m or "contract" not in m.group(3):
+        if not m or "contract" not in m.group(3) or OF_A_DOUBLE in m.group(1):      # (a double of the source stays one)
             continue
         parts = [short(x) for x in (m.group(4), m.group(5)) if x]
         if None in parts or not any(x.startswith("%") for x in parts):
@@ -240,7 +250,7 @@ def in_floats(lines):
         source[m.group(1)] = name
         new[i] = ["  %s = %s %sfloat %s%s" % (name, m.group(2), m.group(3), ", ".join(parts), m.group(6)),
                   "  %s = fpext float %s to double" % (m.group(1), name)]
-    # only what ends in a root and its like is worked out so; a double of the source stays one
+    # only what ends in a root and its like, over steps that are worked out so themselves, is worked out in floats
     made, good = {RESULT.match(lines[i]).group(1): i for i in new}, set(new)
     while True:
         bad = {i for name, i in made.items() if i in good and not (
@@ -257,7 +267,8 @@ def in_floats(lines):
 
 def equal_results(lines, repeated, asked):
     """Reuse the result of a math call or calculation when every path to it passes through
-    the same calculation first. Reuse squares and sums of squares only within one basic block.
+    the same calculation first. Leave functions without math calls unchanged.
+    Reuse float squares and sums of float squares only within one basic block.
     Clang keeps separate calls because each can report an error of its own.
 
     When two conversions to float become one, add the surviving name to repeated if each
@@ -278,8 +289,8 @@ def equal_results(lines, repeated, asked):
         m = RESULT.match(line)
         if not m or not (MATHS.match(line) or PLAIN.match(line)):
             continue
-        what = TOKEN.sub(lambda t: instead.get(t.group(0), t.group(0)), without_notes(line))
-        # (behind a branch a square, and a sum of squares, is worked out again)
+        what = replace_names(without_notes(line), instead)
+        # Recompute a float square or a sum of float squares after a branch.
         far = i not in squares
         first = next((k for k in seen.get(what, ())
                       if f.block[k] == f.block[i] or far and f.block[k] in over[f.block[i]]), None)
@@ -295,12 +306,13 @@ def equal_results(lines, repeated, asked):
                         asked.add(conversion.group(3))
             if NARROW.match(line) and all(len(f.reads(k)) == 1 or instead[m.group(1)] in repeated for k in (first, i)):
                 repeated.add(instead[m.group(1)])
-    return [TOKEN.sub(lambda t: instead.get(t.group(0), t.group(0)), line) for i, line in enumerate(lines) if i not in gone]
+    return [replace_names(line, instead) for i, line in enumerate(lines) if i not in gone]
 
 
 def widened_at_use(lines):
-    """The function with the double form of a float worked out where it is wanted, unless a phi reads it: clang makes it
-    once for all uses, and the question where the number itself is read has to be asked for each."""
+    """The function with the double form of a float worked out ahead of each line that reads it, unless a phi reads it.
+    clang makes the form once for all uses. The float unit can still have the unrounded number at one use and not at
+    another, so each line gets a form of its own."""
     forms = {}
     for i, line in enumerate(lines):
         m = WIDENED.match(line)
@@ -319,6 +331,6 @@ def widened_at_use(lines):
         for name in sorted(set(TOKEN.findall(line)) & widen_at_use):
             here = '%%"%s.at%d"' % (plain(name), i)
             out.append("  %s = fpext float %s to double" % (here, forms[name][1]))
-            line = TOKEN.sub(lambda t: here if t.group(0) == name else t.group(0), line)
+            line = replace_names(line, {name: here})
         out.append(line)
     return out

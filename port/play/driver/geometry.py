@@ -19,6 +19,11 @@ def flat(a, b):
     return math.hypot(a[0] - b[0], a[1] - b[1])
 
 
+def between(a, b, share):
+    """The place at this share of the line from place a to place b: a at 0, b at 1."""
+    return tuple(p + share * (q - p) for p, q in zip(a[:3], b[:3]))
+
+
 def heading(a, b):
     """The way from place a to place b, in radians round."""
     return math.atan2(b[1] - a[1], b[0] - a[0])
@@ -86,7 +91,7 @@ def unit_inside(p, b):
     return inside(p, b) and inside((p[0], p[1], p[2] + UNIT_MIDDLE), b)
 
 
-def centre(b):
+def center(b):
     vf, vl, vu, vp, ve = b
     return tuple(vp[i] + vf[i] * ve[0] / 2 + vl[i] * ve[1] / 2 + vu[i] * ve[2] / 2 for i in range(3))
 

@@ -16,9 +16,10 @@ extern "C" {
    default is (the game's files are built with another). */
 #define SOUND_VOICE_CALL __attribute__((cdecl))
 
-/* Talkers are numbered as port/online numbers its ears: the game's
-   talkers 0 to 15, then voice mail on the speakers 16 to 19 (16 plus the
-   port). Samples are the engine's: 8,000 a second, one channel. */
+/* Talkers 0 to 15 are the game's. Talkers 16 to 19 are voice mail on the
+   speakers, one for each controller port (16 plus the port). port/online
+   uses the same numbers. Samples are the engine's: 8,000 a second, one
+   channel. */
 enum { sound_voice_talkers = 20, sound_voice_mail = 16, sound_voice_rate = 8000 };
 
 /* The game's mix bin list (DSMIXBINS in the platform layer's sound
@@ -27,7 +28,8 @@ enum { sound_voice_talkers = 20, sound_voice_mail = 16, sound_voice_rate = 8000 
 struct port_dsmixbins;
 struct sound_mix;
 
-/* Sets the talker's speaker bins for the engine's port 4.
+/* Sets the talker's speaker bins. The engine's ports 0 to 3 are the
+   headsets and port 4 is the speakers. This is its mapping for port 4.
    Copies up to 8 pairs, as for a game voice. NULL restores the initial
    setting of bins 0 and 1, front left and right, at full volume.
    When replacing one nonempty list with another, the mixer keeps
@@ -36,8 +38,9 @@ struct sound_mix;
    it uses the supplied list directly. */
 void SOUND_VOICE_CALL sound_voice_route(unsigned talker, const struct port_dsmixbins *bins);
 
-/* Port 4's playback priority, passed as a flag: 1 (priority 0) plays the talker,
-   0 (priority -1) drops what it holds and ignores what comes. The game's
+/* Turns the talker on or off. With ON set the talker plays. With 0 it drops
+   what it holds and ignores what comes. ON stands for the game's playback
+   priority on port 4: 1 for priority 0, and 0 for priority -1. The game's
    talkers start off; the voice mail talkers start on, since the game turns
    voice mail to the speakers by a flag of its own and never by priority. */
 void SOUND_VOICE_CALL sound_voice_enable(unsigned talker, int on);
@@ -47,8 +50,9 @@ void SOUND_VOICE_CALL sound_voice_enable(unsigned talker, int on);
    its lead (initially 120 ms) or the first sample has waited that long.
    A mid-word break fades over 10 ms and adds to the next talk's lead.
    Speech arriving within half a second resumes with a 60 ms lead.
-   Every six seconds a live talker checks for excess sound to trim from
-   later pauses. With more than 600 ms queued it can skip a block even
+   About every six seconds of uninterrupted playback, a live talker
+   checks for excess sound to trim from later pauses. With more than
+   600 ms queued it can skip a block even
    during speech (voice_source.c). Voice mail skips both cuts.
    New samples play after the sound the device has rendered so far. */
 void SOUND_VOICE_CALL sound_voice_feed(unsigned talker, const int16_t *samples, unsigned count);
@@ -56,18 +60,22 @@ void SOUND_VOICE_CALL sound_voice_feed(unsigned talker, const int16_t *samples, 
 /* The samples the talker holds and has not played. */
 unsigned SOUND_VOICE_CALL sound_voice_held(unsigned talker);
 
-/* Returns the milliseconds of sound left to play, including the wait
+/* Estimates the milliseconds of sound left to play, including the wait
    before playback starts. For half a second after a mid-word break,
    it returns 0 until playback resumes, even if new samples arrive.
+   After that, it estimates the wait using the normal lead even if
+   samples that arrived during that half second get the shorter lead.
    Otherwise an empty queue gives -1. A disabled or invalid talker
    also gives -1. An engine that holds later pieces for a missing one
    gives up on the missing piece when this value gets low. */
 int SOUND_VOICE_CALL sound_voice_left(unsigned talker);
 
-/* The mixer's call, under the device's lock, once for every block it
-   renders, after the game's voices and streams and before the input
-   buffers' mix: adds every playing talker to the block (mix NULL: the
-   silent output, which only moves the talkers on). */
+/* Adds every playing talker to a block of FRAMES frames. The mixer calls
+   it under the device's lock, once for every block it renders, after the
+   game's voices and streams and before the input buffers' mix. MIX is NULL
+   for the silent output: the talkers only move on, and FRAMES may be any
+   number. With a MIX, FRAMES is at most sound_block_frames (state.h). A
+   longer block is ignored. */
 void SOUND_VOICE_CALL sound_voice_mix(struct sound_mix *mix, unsigned frames);
 
 #ifdef __cplusplus

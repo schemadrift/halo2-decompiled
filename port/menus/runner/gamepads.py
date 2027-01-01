@@ -3,7 +3,7 @@ from runner.memory import read_block
 
 # Each of four gamepads has a byte per button counting consecutive reads down, up to 255.
 # input_read_gamepads clears the count on release. Analog counts use the previous read's pressure.
-# tests/readings.py checks the offsets against include/input_gamepads.h.
+# tests/readings.py checks the offsets against include/players/input_gamepads.h.
 INPUT = "g_input_globals"
 INPUT_STATES, INPUT_STATE_SIZE, INPUT_PADS = 0x24, 0x48, 4
 # in a state: the counts of the analog and of the digital buttons
@@ -35,7 +35,7 @@ def read_counts(mem, base):
 def dpad_moves(most):
     """Estimate focus moves from the highest observed count of reads down.
     For slow frames (250 ms or more), count the first read and every read
-    from the third on (controller_button_is_repeating, controller_send_direction_event)."""
+    from the third on (controller_button_pressed_or_held, controller_send_direction_event)."""
     if not most:
         return 0
     return 1 if most <= 2 else most - 1

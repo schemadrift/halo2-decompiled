@@ -34,15 +34,11 @@ AXES = (
     ('convention', re.compile(r'^/G[rdsz]$'), ('/Gd', '/Gz')),
 )
 
-# Try /Ob1 with both size and speed optimisation. variants() discards
+# Try /Ob1 with both size and speed optimization. variants() discards
 # any flag set already tried on a single axis.
 COMBINATIONS = (
     ('/O1', '/Ob1'),
     ('/O2', '/Ob1'),
-    ('/Ob0',),
-    ('/Ob1',),
-    ('/Oy',),
-    ('/GX-',),
 )
 
 
@@ -57,8 +53,8 @@ def parse_flags(text):
 
 
 def with_flags(text, flags):
-    """text with its "// @flags ..." line set to flags (the line is inserted
-    at the top when the file has none)."""
+    """text with its first "// @flags ..." line within FLAGS_LINES set to flags.
+    Insert the line at the top if that search finds none."""
     lines = text.splitlines(keepends=True)
     for i, line in enumerate(lines[:FLAGS_LINES]):
         body = line.rstrip('\r\n')
@@ -165,7 +161,7 @@ def main():
     baseline = tuple(current)
 
     def key(row):
-        """Rank by the worst target score, favouring the baseline on ties.
+        """Rank by the worst target score, favoring the baseline on ties.
         Failures get a score of one million to put them last."""
         flags, found = row
         if isinstance(found, str):

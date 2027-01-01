@@ -8,6 +8,7 @@
 #include "../gamepad_windows.h"
 #include "../host_wave.h"
 #include "../../graphics/vulkan_api.h"
+#include "settings_cards.h"
 
 /* Items in port/docs/windows_by_hand.md, also printed in the headings in pc_check.c. */
 enum { ITEM_GAMEPAD = 9, ITEM_TWO_DISPLAYS = 17, ITEM_REMOTE_DESKTOP = 21, ITEM_OTHER_KEYBOARDS = 22 };
@@ -17,11 +18,13 @@ enum { ITEM_GAMEPAD = 9, ITEM_TWO_DISPLAYS = 17, ITEM_REMOTE_DESKTOP = 21, ITEM_
 /* the status Windows gives a program that Ctrl+C ended */
 #define ENDED_BY_CTRL_C 0xc000013aul
 
-/* A program of the port at Ctrl+C. break-self is a part of its own, in a
-   console without a window: it sends itself the event, and must then end
-   through exit, which at_the_end shows. */
+/* Shows part_break that the program ended through exit. */
 static void at_the_end(void) { _write(1, "the end\n", 8); }
 
+/* Stands for a program of the port at Ctrl+C. It is a part of its own, in a
+   console without a window. It sends itself the event and must then end
+   through exit, which at_the_end shows. If the event does not end it, it ends
+   itself with STATUS_LET_GO. */
 void part_break_self(void)
 {
 	void *kernel = dlopen("kernel32.dll", RTLD_NOW);
@@ -56,7 +59,7 @@ void part_break(void)
 
 /* ---- the graphics card ---- */
 
-/* the one kind of device that vulkan_api.h has no name for: the port does not ask for it */
+/* a virtual graphics card, a kind of device that vulkan_api.h has no name for */
 #define VIRTUAL_CARD 3
 #define MOST_CARDS 8
 
@@ -72,57 +75,34 @@ static const char *card_kind(unsigned long type)
 	}
 }
 
+static void report_card(unsigned type, const char *name, void *context)
+{
+	int *cards = context;
+	char plain[80];
+	if (type >= VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU && type <= VIRTUAL_CARD)
+		++*cards;
+	result(TO_KNOW, "Vulkan offers %s: %s.", card_kind(type), outside_words(plain, sizeof(plain), name));
+}
+
 void part_graphics(void)
 {
-	const char *set = port_setting("PORT_PC_CHECK_GRAPHICS");
-	void *library = dlopen(set && *set ? set : "vulkan-1.dll", RTLD_NOW);
-	VkResult (PORT_VKAPI *create)(const VkInstanceCreateInfo *, const void *, VkInstance *);
-	VkResult (PORT_VKAPI *list)(VkInstance, uint32_t *, VkPhysicalDevice *);
-	void (PORT_VKAPI *properties_of)(VkPhysicalDevice, port_vk_physical_device_properties *);
-	static port_vk_physical_device_properties properties;
-	VkPhysicalDevice devices[MOST_CARDS];
-	VkApplicationInfo application;
-	VkInstanceCreateInfo info;
-	VkInstance instance = NULL;
-	uint32_t count = MOST_CARDS, i;
 	int cards = 0;
-	char plain[80];
-	if (!library)
+	switch (port_cards_list(port_setting("PORT_PC_CHECK_GRAPHICS"), MOST_CARDS, report_card, &cards))
 	{
+	case PORT_CARDS_NO_LOADER:
 		result(FAILED, "This PC has no Vulkan loader for 32-bit programs, so no graphics card can draw the game: the processor "
 			"will, many times slower. "
 			"Install the card's current driver, from the card's maker: it brings it.");
 		return;
-	}
-	*(void **)&create = dlsym(library, "vkCreateInstance");
-	*(void **)&list = dlsym(library, "vkEnumeratePhysicalDevices");
-	*(void **)&properties_of = dlsym(library, "vkGetPhysicalDeviceProperties");
-	if (!create || !list || !properties_of)
-	{
+	case PORT_CARDS_MISSING_CALL:
 		result(FAILED, "The Vulkan loader lacks a call the game needs. Install the card's current driver, from the card's maker.");
 		return;
-	}
-	memset(&application, 0, sizeof(application));
-	application.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
-	application.pApplicationName = "halo2-port";
-	application.apiVersion = VK_API_VERSION_1_0;
-	memset(&info, 0, sizeof(info));
-	info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
-	info.pApplicationInfo = &application;
-	if (create(&info, NULL, &instance) != VK_SUCCESS || list(instance, &count, devices) < 0 || !count)
-	{
+	case PORT_CARDS_NO_DRIVER:
 		result(FAILED, "Vulkan is here, but no driver a 32-bit program can use, so the processor will draw the game, many times "
 			"slower. Install the card's current driver, from the card's maker.");
 		return;
-	}
-	for (i = 0; i < count && i < MOST_CARDS; i++)
-	{
-		memset(&properties, 0, sizeof(properties));
-		properties_of(devices[i], &properties);
-		properties.deviceName[sizeof(properties.deviceName) - 1] = 0;
-		cards += properties.deviceType >= VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU && properties.deviceType <= VIRTUAL_CARD;
-		result(TO_KNOW, "Vulkan offers %s: %s.", card_kind((unsigned long)properties.deviceType),
-			outside_words(plain, sizeof(plain), properties.deviceName));
+	case PORT_CARDS_LISTED:
+		break;
 	}
 	if (cards)
 		result(PASSED, "A graphics card can draw the game.");
@@ -144,7 +124,8 @@ void part_graphics(void)
 #define WAVE_DEVICE_TAKEN 4
 #define WAVE_NO_DRIVER 6
 
-/* Opens the default device as the game does, plays half a second of silence and takes the time of both. */
+/* Opens the default device in stereo, plays half a second of silence and takes the time of both.
+   The game can try six channels first and pauses the device before it queues sound. */
 void part_sound(void)
 {
 	static char silence[SOUND_BLOCKS][SOUND_BLOCK_BYTES];
@@ -221,7 +202,7 @@ void part_sound(void)
 	calls->out_close(device);
 }
 
-/* windows/pc_check_music.c */
+/* NULL when Windows's decoder for the music is here and starts, else what is missing (windows/pc_check_music.c) */
 const char *port_pc_check_music(void);
 
 void part_music(void)
@@ -272,7 +253,9 @@ void part_microphone(void)
 
 /* ---- the gamepads ---- */
 
-/* the way out for a gamepad with buttons of its own numbers (gamepad_windows_maps.c, "Maps") */
+/* The end of the advice for a gamepad that neither the library nor the game knows: the player can give the game a line
+   that says which button is which (gamepad_windows_maps.c, "Maps"). PORT_MAP_DIGITS_OF gives the values for the
+   digits in it. */
 #define MAP_LINE "a line for it in settings.txt, HALO2_PORT_GAMEPAD_MAP: the one for Windows in SDL's list of game controllers with " \
 	PORT_MAP_DIGITS " in its first word."
 
@@ -330,7 +313,8 @@ static int pairs_of_halves(int left, int right, int grips)
 	return pairs;
 }
 
-/* Reports the gamepads the game reads directly from their device reports.
+/* Reports unmapped gamepads whose device reports the game knows how to read.
+   The count includes models that a launcher tells the game to ignore.
    known gives the count of each kind. If beside is true, an Xbox pad is
    also present. Warn that Windows may list the same pad twice. Otherwise
    report the count of each kind. */
@@ -351,8 +335,9 @@ static void tell_report_pads(const int known[PORT_HOST_PAD_KINDS], int beside)
 	}
 }
 
-/* the pads that the library does not know: those that the game reads by their own
-   reports, those it has a list of buttons for, and the others. FOUND: how many it knows */
+/* Reports the pads that the gamepad library does not know: those the game has a list of buttons for, those it reads by
+   their own reports, and the others. LIBRARY is the test's stand-in, or NULL to ask only the system. FOUND is how many
+   pads the gamepad library knows. A pad's model is its maker's number << 16 | its model's. */
 static void look_at_other_pads(void *library, unsigned long found)
 {
 	struct port_host_pad pads[PORT_HOST_PADS];
@@ -414,6 +399,9 @@ static void look_at_other_pads(void *library, unsigned long found)
 	}
 }
 
+PORT_IMPORT void *__stdcall LoadLibraryExA(const char *name, void *file, unsigned long flags);
+
+/* Looks for the gamepad library where the game does (port_winpad_load in ../gamepad_windows.c), and for gamepads in it. */
 void part_gamepads(void)
 {
 	static const char *const names[] = {"xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"};
@@ -425,7 +413,7 @@ void part_gamepads(void)
 		library = dlopen(set, RTLD_NOW);
 	else
 		for (i = 0; !library && i < sizeof(names) / sizeof(names[0]); i++)
-			library = dlopen(names[i], RTLD_NOW);
+			library = LoadLibraryExA(names[i], NULL, PORT_LOAD_FROM_SYSTEM_FOLDER);
 	if (library)
 		*(void **)&state_of = dlsym(library, "XInputGetState");
 	if (!state_of)
@@ -446,8 +434,9 @@ enum { CHINESE = 0x04, JAPANESE = 0x11, KOREAN = 0x12 };
 #define WITH_CTRL_AND_ALT 0x600
 #define MOST_LAYOUTS 32
 
-/* whether a keyboard layout has signs behind the right alt key, and
-   whether it is one whose text goes through a window of its own */
+/* Checks whether a layout uses Ctrl and Alt for any of the signs below
+   and whether its language is Chinese, Japanese or Korean. These languages
+   may use a separate window for entering text. */
 void part_keyboards(void)
 {
 	static const port_wide signs[] = L"@{[]}\\~|#\x20ac";
@@ -467,13 +456,13 @@ void part_keyboards(void)
 	for (i = 0; i < count && i < MOST_LAYOUTS; i++)
 	{
 		unsigned int language = (unsigned int)(uintptr_t)layouts[i] & LANGUAGE_BITS;
-		int behind = 0;
+		int uses_altgr = 0;
 		for (k = 0; signs[k]; k++)
 		{
 			short key = key_of(signs[k], layouts[i]);
-			behind |= key != -1 && (key & WITH_CTRL_AND_ALT) == WITH_CTRL_AND_ALT;
+			uses_altgr |= key != -1 && (key & WITH_CTRL_AND_ALT) == WITH_CTRL_AND_ALT;
 		}
-		layouts_with_signs += behind;
+		layouts_with_signs += uses_altgr;
 		layouts_with_input_window += language == CHINESE || language == JAPANESE || language == KOREAN;
 	}
 	if (stands_in("german"))
@@ -483,7 +472,7 @@ void part_keyboards(void)
 	if (count <= 0 && !layouts_with_signs && !layouts_with_input_window)
 		return;
 	if (layouts_with_signs)
-		result(TO_KNOW, "A keyboard layout of this PC has signs behind the right alt key: please try item 22 of the list for you.");
+		result(TO_KNOW, "One keyboard layout uses Right Alt to type some characters. Please try item 22 on the checklist.");
 	if (layouts_with_input_window)
 		result(TO_KNOW, "A keyboard layout of this PC writes in a window of its own (Chinese, Japanese or Korean): please try item 22 "
 			"of the list for you.");
@@ -516,6 +505,7 @@ static unsigned int displays; /* how many there are */
 
 /* Counts each display Windows lists. Records the scale of the first MOST_SCALES displays
    and reports the size and scale of the first SHOWN_DISPLAYS.
+   Uses 100% when Windows does not supply the scale.
    Returns 1 so Windows continues to the next display. */
 static int __stdcall one_display(void *display, void *unused, long *edges, intptr_t word)
 {

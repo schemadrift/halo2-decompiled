@@ -1,9 +1,9 @@
 // Two messages that anybody on the network can send to a member of a game: a request to join, and a proposal for a new
 // host. The game may act on the first only for the machine that it comes from, and on the second only when a member sent it.
 
-#include "../../../src/network_session_state_queries.cpp"
-#include "../../../src/network_session_leave_query.cpp"
-#include "../../../src/network_session_host_and_peers.cpp"
+#include "../../../src/network/network_session_state_queries.cpp"
+#include "../../../src/network/network_session_leave_query.cpp"
+#include "../../../src/network/network_session_host_and_peers.cpp"
 #include "limits.h"
 
 enum { HOST_PLACE, OWN_PLACE, OTHER_PLACE, MEMBERS };
@@ -39,7 +39,8 @@ public:
 	virtual bool session_client_player_may_join(const XUID *) { return true; }
 };
 
-/* Give each machine a distinct identity by repeating one byte. */
+/* Returns the identity of a machine, which is one byte repeated. Each machine has a byte of its own: the member at place i
+   of the session has i + 1, and a stranger has the first byte after the members'. */
 static s_session_member_identity machine_of(byte identity_byte)
 {
 	s_session_member_identity identity;
@@ -68,12 +69,13 @@ static c_network_game_session *session_of_three(long state, long own)
 }
 
 /* Returns true if the host passes exactly one join request to its listener.
-   The request names the machine made from identity_byte. The address identifies sender. */
+   The request names the machine made from identity_byte. The address it comes from belongs to sender if sender_known is
+   true, and to no known machine otherwise. */
 static bool host_takes_request_for(byte identity_byte)
 {
 	static c_counting_listener listener;
 	c_network_game_session *session = session_of_three(_network_session_state_hosting, HOST_PLACE);
-	s_network_message_join_request message;
+	s_network_message_joining_request message;
 	s_network_address_and_port address;
 
 	memset(&message, 0, sizeof(message));
@@ -85,7 +87,8 @@ static bool host_takes_request_for(byte identity_byte)
 	return listener.requests == 1;
 }
 
-/* Whether a member whose host is silent begins an election when the sender proposes one, and why it refuses the proposal. */
+/* Returns true if a member whose host is silent begins an election on the sender's proposal.
+   Stores the reason for refusal in *refusal, or NONE if the member gives no reason. */
 static bool member_begins_election(long *refusal)
 {
 	c_network_game_session *session = session_of_three(_network_session_state_established, OWN_PLACE);
@@ -107,21 +110,21 @@ static bool member_begins_election(long *refusal)
 
 static void port_test(void)
 {
-	byte const other_member_number = OTHER_PLACE + 1;
-	byte const stranger = MEMBERS + 1;
+	byte const other_member_identity_byte = OTHER_PLACE + 1;
+	byte const stranger_identity_byte = MEMBERS + 1;
 	long refusal;
 
 	sender_known = true;
-	sender = machine_of(other_member_number);
-	limit_check(host_takes_request_for(other_member_number), "a machine's request for itself is taken");
+	sender = machine_of(other_member_identity_byte);
+	limit_check(host_takes_request_for(other_member_identity_byte), "a machine's request for itself is taken");
 	limit_check(member_begins_election(&refusal) && refusal == NONE, "a member's proposal begins an election");
-	sender = machine_of(stranger);
-	limit_check(host_takes_request_for(stranger), "a new machine's request for itself is taken");
-	limit_check(!host_takes_request_for(other_member_number),
+	sender = machine_of(stranger_identity_byte);
+	limit_check(host_takes_request_for(stranger_identity_byte), "a new machine's request for itself is taken");
+	limit_check(!host_takes_request_for(other_member_identity_byte),
 		"a request that does not come from the machine it names is refused");
 	limit_check(!member_begins_election(&refusal), "the proposal of a machine that is no member begins none");
 	limit_check(refusal == _election_refusal_unknown_sender, "and that machine is told that it is unknown");
 	sender_known = false;
-	limit_check(!host_takes_request_for(other_member_number),
+	limit_check(!host_takes_request_for(other_member_identity_byte),
 		"a request from an address that names no machine is refused");
 }

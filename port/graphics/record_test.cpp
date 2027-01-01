@@ -18,6 +18,7 @@ enum
 {
 	PUSH_COLOR = 0x1964, PUSH_VERTEX_INPUT = 0x1a00, VERTEX_SLOT_BYTES = 4 * sizeof(float),
 	VERTEX_WORDS = 1 + 4,  /* method header and four floats */
+	/* push_buffer_reserve adds 0x208 bytes to the caller's words before applying the segment size minimums */
 	EXTRA_REQUEST_BYTES = (PORT_PUSH_SLACK_WORDS + 2) * sizeof(DWORD)
 };
 
@@ -53,13 +54,13 @@ __declspec(noinline) static void emit_primitive_close(void)
 	device->push = PORT_STORE(push + 2);
 }
 
-/* immediate_draw_line_strip's shape: one word at 0x1964, a packed colour */
-__declspec(noinline) static void write_colour(DWORD colour)
+/* immediate_draw_line_strip's shape: one word at 0x1964, a packed color */
+__declspec(noinline) static void write_color(DWORD packed_color)
 {
 	struct port_device_words *device = push_device();
 	DWORD volatile *push = begin_direct_write(device);
 	push[0] = D3DPUSH_ENCODE(PUSH_COLOR, 1);
-	push[1] = colour;
+	push[1] = packed_color;
 	device->push = PORT_STORE((DWORD *)(push + 2));
 }
 
@@ -67,16 +68,8 @@ __declspec(noinline) static void write_colour(DWORD colour)
    the second enables counting at 0x17cc. */
 __declspec(noinline) static void write_visibility(void)
 {
-	struct port_device_words *device = push_device();
-	/* This writer requests a full segment on refill so the recorder sees MakeRequestedSpace. */
-	DWORD volatile *push = PORT_LOAD(DWORD *, device->push);
-	if (push >= PORT_LOAD(DWORD *, device->push_limit))
-	{
-		DWORD full_size = D3D::CDevice::m_PushSegmentSize;
-		push = D3D::MakeRequestedSpace(full_size >> 1, full_size);
-	}
-	write_visibility_commands(push);
-	device->push = PORT_STORE((DWORD *)(push + 3));
+	/* Keep the full-segment request inside this writer so its return address identifies the writer. */
+	[[clang::always_inline]] begin_pixel_count(push_device());
 }
 
 /* Imitate push_buffer_draw_vertices. words counts the inline vertex data. The other five words are the
@@ -94,8 +87,8 @@ __declspec(noinline) static void write_primitive(DWORD primitive, DWORD words)
 	D3DDevice_EndPush(push);
 }
 
-/* push_buffer_reserve's check, then effect_sprite_draw_quad's first word group: a
-   vertex input's four floats */
+/* Write four floats to the vertex input numbered slot, as effect_sprite_draw_quad's first word group does.
+   The space is found by push_buffer_reserve's check, which allows writes past the limit. */
 __declspec(noinline) static void write_vertex_data(long slot)
 {
 	struct port_device_words const *device = push_device();
@@ -130,7 +123,8 @@ __declspec(noinline) static void write_odd(void)
 /* Each row counts headers with the same writer, starting method, subchannel and same_method flag.
    When same_method is set, every data word goes to the starting method. Otherwise the method address
    advances with each word. most is the largest number of occurrences in one frame.
-   For one-word methods, bit n of small_values records a value n below 32. */
+   For one-word methods, bit n of small_values records a value n below 32, and large_values is 1 if a value
+   was 32 or more. */
 struct row
 {
 	unsigned long writer, method, subchannel, count_min, count_max, frames, most, small_values;
@@ -138,12 +132,13 @@ struct row
 	unsigned long long times, data_words;
 };
 
-static struct row rows[64];
+enum { RECORD_ROW_LIMIT = 64 };
+static struct row rows[RECORD_ROW_LIMIT];
 static int row_count;
 /* Totals from the "# frames" line, before the column headings. */
 static unsigned long frames, requests, unread;
 
-/* Read the totals and up to 64 rows. Return false only if the file cannot be opened.
+/* Read the totals and up to RECORD_ROW_LIMIT rows. Return false only if the file cannot be opened.
    The checks in main establish which entries must be present. */
 static bool read_table(void)
 {
@@ -152,7 +147,7 @@ static bool read_table(void)
 	row_count = 0;
 	if (!file)
 		return false;
-	while (fgets(line, sizeof line, file) && row_count < 64)
+	while (fgets(line, sizeof line, file) && row_count < RECORD_ROW_LIMIT)
 	{
 		unsigned long long request_count, blocks, words, unread_words;
 		if (sscanf(line, "# frames %lu, space requests %llu, blocks %llu, words read %llu, words not read %llu",
@@ -204,10 +199,10 @@ int main()
 	TEST_CHECK("record", "on: push_buffer_reserve's check fails as well (pointer + 6 >= limit + 0x80 words)",
 		device && !vertex_data_fits(device));
 
-	/* frame 1: the end of a primitive twice, and a colour */
+	/* frame 1: the end of a primitive twice, and a color */
 	emit_primitive_close();
 	emit_primitive_close();
-	write_colour(0xff00ff00);
+	write_color(0xff00ff00);
 	D3DDevice_Swap(0);
 	/* frame 2: the visibility test and a primitive of 12 words */
 	write_visibility();
@@ -232,7 +227,7 @@ int main()
 		"twice a frame",
 		r && r->count_min == 1 && r->count_max == 1 && r->times == 3 && r->frames == 2 && r->most == 2 &&
 		r->small_values == 1 && !r->large_values);
-	r = find((void *)&write_colour, PUSH_COLOR, 0);
+	r = find((void *)&write_color, PUSH_COLOR, 0);
 	TEST_CHECK("record", "immediate_draw_line_strip's shape: 0x1964, one word, a large value",
 		r && r->times == 1 && r->count_max == 1 && r->large_values);
 	r = find((void *)&write_visibility, PORT_PUSH_REPORT_CLEAR, 0);

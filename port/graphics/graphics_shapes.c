@@ -9,6 +9,7 @@
    HALO2_PORT_SHAPES names the file. Set it to 0 to disable the list. The default is shapes.bin
    in the port's own folder if that folder exists. The keys include the game's pixel program words. */
 
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,11 +30,11 @@
    run keeps its earlier entries. The last valid entry for a record determines its run and position.
 
    Rebuild damaged or oversized lists from the good records. Start afresh if the version or record
-   size differs. Leave unrelated files alone (port_shapes_begun recognises incomplete lists). */
+   size differs. Leave unrelated files alone (port_shapes_begun recognizes incomplete lists). */
 struct port_shapes_head
 {
 	char name[20];
-	uint32_t version, bytes;
+	uint32_t version, bytes;             /* bytes: the size of one record */
 };
 
 struct port_shapes_entry
@@ -101,7 +102,8 @@ static int port_shapes_put(FILE *file, uint32_t run, void const *record)
 	entry.hash = port_shapes_hash(run, record, port_shapes_size);
 	memcpy(bytes, &entry, sizeof(entry));
 	memcpy(bytes + sizeof(entry), record, port_shapes_size);
-	/* (given to the host at once, in one piece: the buffer is empty) */
+	/* Write the whole entry in one fwrite call and flush it before the next entry.
+	   This reduces the chance that concurrent appends split an entry. */
 	return fwrite(bytes, 1, size, file) == size && fflush(file) == 0;
 }
 
@@ -163,15 +165,17 @@ struct port_shapes_list
 };
 
 /* Reads the shape list in entries of step bytes each, keeping complete entries from a short read.
-   A missing file counts as an empty list ready for appends. */
-static void port_shapes_read(struct port_shapes_list *list, size_t step)
+   A missing file counts as an empty list ready for appends. Return 0 for
+   any other open failure because the file may belong to something else. */
+static int port_shapes_read(struct port_shapes_list *list, size_t step)
 {
 	struct port_shapes_head head;
 	long end;
-	FILE *file = fopen(port_shapes_path, "rb");
+	FILE *file;
 	memset(list, 0, sizeof(*list));
+	file = fopen(port_shapes_path, "rb");
 	if (!file)
-		return;
+		return errno == ENOENT;
 	if (fread(&head, 1, sizeof(head), file) != sizeof(head) ||
 		memcmp(head.name, PORT_SHAPES_NAME, sizeof(PORT_SHAPES_NAME)))
 	{
@@ -193,6 +197,7 @@ static void port_shapes_read(struct port_shapes_list *list, size_t step)
 		list->needs_rewrite = good != length || good % step != 0;
 	}
 	fclose(file);
+	return 1;
 }
 
 /* Keeps the last valid entry for each record, newest run first and in file order within each run.
@@ -267,7 +272,9 @@ static void port_shapes_write_again(struct port_shapes_place const *places)
 }
 
 /* Reads the shape list and opens it for appends. Keeps up to room distinct records of size bytes each
-   for port_shapes_at, favoring the most recent runs. Returns the number kept, zero for a new file. */
+   for port_shapes_at, favoring the most recent runs. Returns the number kept, zero for a new file.
+   It also returns zero if the list is off or the file belongs to something else.
+   port_shapes_add then adds nothing. */
 int port_shapes_open(size_t size, int room)
 {
 	size_t const step = sizeof(struct port_shapes_entry) + size;
@@ -279,7 +286,8 @@ int port_shapes_open(size_t size, int room)
 		return 0;
 	port_shapes_size = size;
 	port_shapes_run = 1;
-	port_shapes_read(&list, step);
+	if (!port_shapes_read(&list, step))
+		return 0;
 	if (list.foreign)
 	{
 		port_graphics_note(

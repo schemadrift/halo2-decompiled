@@ -128,7 +128,7 @@ static void describe(struct report *out, VkPhysicalDevice gpu)
 	for (int input = 0; input <= 1; input++)
 	{
 		VkFlags extra = input ? VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT : 0;
-		format(out, gpu, "BGRA8", VK_FORMAT_B8G8R8A8_UNORM, PORT_COLOUR_USAGE | extra);
+		format(out, gpu, "BGRA8", VK_FORMAT_B8G8R8A8_UNORM, PORT_COLOR_USAGE | extra);
 		format(out, gpu, "D24S8", VK_FORMAT_D24_UNORM_S8_UINT, PORT_DEPTH_USAGE | extra);
 		format(out, gpu, "D32FS8", VK_FORMAT_D32_SFLOAT_S8_UINT, PORT_DEPTH_USAGE | extra);
 	}
@@ -140,6 +140,12 @@ static void describe(struct report *out, VkPhysicalDevice gpu)
 	extensions(out, gpu, properties.apiVersion);
 }
 
+/* Write the page size and Vulkan capabilities into text as lines for the report.
+   List up to 16 devices, 16 queue families per device and 512 extensions
+   per extension list. If Vulkan cannot start or no device is available,
+   write a line saying so.
+   The text ends with a zero byte. If it needs more than size bytes,
+   the report stops where the room ends. */
 void driver_report(char *text, size_t size)
 {
 	struct report out = {text, size};

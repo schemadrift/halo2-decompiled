@@ -1,12 +1,19 @@
 /* port/graphics/graphics_raster_internal.h: shared data and helpers for
-   the software rasteriser:
+   the software rasterizer:
 
      graphics_raster_list.c    prepares the triangles once for all bands
      graphics_raster.c         takes a band through them, and through their
                                rows several columns at a time
      graphics_raster_plain.c   a triangle's rows one pixel after another
      graphics_raster_hidden.c  finds blocks that the depth test can reject
-                               in advance */
+                               in advance
+     graphics_raster_lanes.h   the loops over a triangle's rows, four or eight
+                               columns at a time; graphics_raster.c includes it
+                               once for each form
+
+   Start with struct port_raster_walk: what a band keeps while it goes through
+   a draw's triangles. The struct port_raster_wide in it has the triangle that
+   the walk is at. */
 
 #ifndef PORT_GRAPHICS_RASTER_INTERNAL_H
 #define PORT_GRAPHICS_RASTER_INTERNAL_H
@@ -22,7 +29,7 @@ enum { PORT_CORNERS_NO_STEP, PORT_CORNERS_NO_AREA, PORT_CORNERS_NO_PIXEL, PORT_C
 
 struct port_raster_corners
 {
-	long top, bottom;    /* the box's rows, read by every band */
+	long top, bottom;    /* the box's rows, read by bands that draw the triangle */
 	int kind;            /* PORT_CORNERS_... */
 	long x[3], y[3];     /* the corners' steps */
 	long long area;      /* port_edge of the three corners */
@@ -37,9 +44,9 @@ struct port_raster_corners
    more closely. When the test finds no covered pixels, the triangle gets
    a bit only if texture counts are enabled and a sampler is on. The band
    of the box's first row then counts it. Without a coverage test, a band
-   can visit a triangle that covers no pixels. Setup counts triangles
-   weighted by 1/w separately, so even band 0 can skip triangles by
-   their masks. */
+   can visit a triangle that covers no pixels. No band counts the triangles
+   weighed through 1/w: port_raster_box does that during setup. So every
+   band can skip triangles by their masks. */
 static inline __attribute__((always_inline)) unsigned long long *port_raster_list_masks(
 	struct port_raster_corners const *list, unsigned count)
 {
@@ -67,6 +74,18 @@ static inline __attribute__((always_inline)) int port_raster_covered_fits(struct
    2 checks the results against the plain calculations. */
 int port_corners_mode(void);
 
+/* Returns the wide walk's read mask, or 0 if the draw cannot use it.
+   For the list, also return 0 in wide check mode so the list covers the plain walk. */
+static inline unsigned port_raster_wide_reads(struct port_pixel_plan const *plan,
+	struct port_pixel_state const *pixel, int for_list)
+{
+	if (!plan || !pixel || port_close_map || pixel->stencil_late || port_corners_mode() != 1)
+		return 0;
+	if (for_list && port_pixel_wide_mode() == PORT_PIXEL_WIDE_CHECK)
+		return 0;
+	return port_pixel_plan_wide(plan);
+}
+
 /* The band check compares triangle setup, band membership, depth and
    stencil tests, and part planes. It also counts rows trimmed, columns
    removed, and columns inside the trimmed rows that fail the edge tests.
@@ -78,13 +97,13 @@ enum { PORT_BAND_TRIANGLES, PORT_BAND_TRIANGLES_DIFFERENT, PORT_BAND_ROW_TESTS, 
 	PORT_BAND_COVERED, PORT_BAND_COVERED_DIFFERENT, PORT_BAND_COUNTS };
 void port_band_counted(int kind, unsigned long long n, int different_kind);
 
-/* the first centre at or after a place in steps, and the last at or before */
-static inline long port_raster_centre_after(long at)
+/* the first center at or after a place in steps, and the last at or before */
+static inline long port_raster_center_after(long at)
 {
 	return at <= 0 ? -((-at) / PORT_RASTER_STEP) : (at + PORT_RASTER_STEP - 1) / PORT_RASTER_STEP;
 }
 
-static inline long port_raster_centre_before(long at)
+static inline long port_raster_center_before(long at)
 {
 	return at >= 0 ? at / PORT_RASTER_STEP : -((-at + PORT_RASTER_STEP - 1) / PORT_RASTER_STEP);
 }
@@ -97,10 +116,10 @@ static inline int port_raster_box_of(long const x[3], long const y[3], DWORD x0,
 {
 	long l = x[0] < x[1] ? x[0] : x[1], r = x[0] > x[1] ? x[0] : x[1];
 	long t = y[0] < y[1] ? y[0] : y[1], b = y[0] > y[1] ? y[0] : y[1];
-	l = port_raster_centre_after(l < x[2] ? l : x[2]);
-	r = port_raster_centre_before(r > x[2] ? r : x[2]);
-	t = port_raster_centre_after(t < y[2] ? t : y[2]);
-	b = port_raster_centre_before(b > y[2] ? b : y[2]);
+	l = port_raster_center_after(l < x[2] ? l : x[2]);
+	r = port_raster_center_before(r > x[2] ? r : x[2]);
+	t = port_raster_center_after(t < y[2] ? t : y[2]);
+	b = port_raster_center_before(b > y[2] ? b : y[2]);
 	*left = l < (long)x0 ? (long)x0 : l;
 	*top = t < (long)y0 ? (long)y0 : t;
 	*right = r > (long)x1 - 1 ? (long)x1 - 1 : r;
@@ -154,15 +173,25 @@ struct port_raster_carry
 	long left, right, top, bottom;
 };
 
-/* Among the groups of four parts that a pixel's inputs have (port_raster_wide.groups), a bit a group: the coordinates of the
-   four texture stages. Bit 0 is the second color. */
+/* This mask selects the texture coordinate groups. Each entry in
+   port_raster_wide.groups is a group number and gives a bit position.
+   Bit 0 represents the second color. Bits 1 through 4 represent the
+   coordinates of texture stages 0 through 3. */
 #define PORT_COORDINATE_GROUPS 0x1eu
 
 /* whether a pass's triangle leaves groups of pixels as they are: none, some, by its texels
    (port_wide8_even_unchanged), or all, by its corners' colors */
 enum port_raster_dark { PORT_DARK_NONE, PORT_DARK_SOME, PORT_DARK_ALL };
 
-/* a triangle's numbers for its rows, as port_raster_band set them up */
+/* Whether every pixel of the triangle has one color before its blend (port_raster_still_of), and how much of that is worked
+   out: nothing yet; STILL_OUT, which is the color; or the blend too, a number and a share of the pixel's own byte for each
+   part (STILL_ADDS and STILL_KEEPS). */
+enum port_raster_still { PORT_STILL_NO, PORT_STILL_WANTED, PORT_STILL_COLOR_READY, PORT_STILL_BLEND_READY };
+
+/* The numbers from which the rows of the walk's triangle are drawn. In graphics_raster.c,
+   port_raster_walk_begin sets what holds for the whole band. port_raster_walk_corners and
+   port_raster_walk_distances set the triangle's corners, box and depth plane. In the wide walk
+   port_raster_set_up adds what its pixels need. */
 struct port_raster_wide
 {
 	struct port_target const *target;
@@ -173,7 +202,9 @@ struct port_raster_wide
 	struct port_triangle *triangle;   /* the walk's copy, initially just the corner positions */
 	int inputs_loaded;                /* 1 once port_raster_corner_inputs fills in the colors, texture coordinates and fog */
 	struct port_lod_planes *planes;   /* its levels worked out at each pixel, or none */
-	unsigned band, bands, reads, test_bits;
+	unsigned band, bands, reads, test_bits;   /* READS: the inputs the spans read (port_pixel_plan_wide), 0 in the
+	                             plain walk. TEST_BITS: the depth's compare function in bits 0 to 2, the
+	                             stencil's in bits 3 to 5 (port_raster_compare_bits) */
 	int stencil_tests;        /* whether the stencil can leave a pixel out, or change where the depth does. Most of
 	                             the game's draws with a stencil only mark the pixels they write: 0 for those */
 	DWORD mask;
@@ -185,10 +216,11 @@ struct port_raster_wide
 	int group_count, weighed_count;   /* the groups of parts that are read, and those of them that the lanes weigh */
 	int const *groups;
 	float fx, fy, depth0, dddx, dddy;
-	/* what only a pixel's inputs, levels and colour need is worked out at
-	   the triangle's first pixel past the depth and stencil tests (LATE
-	   until then: port_raster_set_up): many triangles a band goes through
-	   draw no pixel in it. Weighed through 1/w: one over each corner's w
+	/* port_raster_set_up normally prepares the pixel inputs, levels and color
+	   at the triangle's first pixel past the depth and stencil tests.
+	   LATE stays set until then. HALO2_PORT_RASTER_LATE=0 moves this work
+	   before the rows. Many triangles a band goes through draw no pixel in it.
+	   Weighed through 1/w: one over each corner's w
 	   and over the area; else the planes: each part's change across and
 	   down */
 	int late;
@@ -198,8 +230,9 @@ struct port_raster_wide
 	float color_dx[4], color_dy[4], part_dx[PORT_PIXEL_PARTS], part_dy[PORT_PIXEL_PARTS];
 	struct port_lod_planes levels;
 	unsigned spreads;           /* the stages that may take several reads (a bit each) */
-	unsigned alike;             /* the stages whose texture is one colour (a bit each) */
-	int points;
+	unsigned alike;             /* the stages whose texture is one color (a bit each) */
+	int points;                 /* whether to keep the planes that cube maps and dot-product reads need
+	                               (port_pixel_plan_points) */
 	struct port_raster_carry *carry;
 	DWORD const *holes;   /* the stipple pattern's rows, or none */
 	int color_alone;     /* a pixel past its tests has nothing written but its color, to its own place */
@@ -210,16 +243,27 @@ struct port_raster_wide
 	int even;
 	long even_least, even_most;
 	enum port_raster_dark even_dark;           /* whether groups of it may stay as they are */
-	/* every pixel of the triangle has one colour before its blend
-	   (port_raster_still_of): 1, not worked out yet; 2, STILL_OUT is it; 3,
-	   and the blend is a number and a share of the pixel's own byte
-	   (STILL_ADDS and STILL_KEEPS, a part each) */
-	int still;
+	/* The next four are for groups that EVEN does not cover. There the texels of one group can show that the row keeps its
+	   colors for some groups more, which are then not shaded (PORT_W(dark_end)). */
+	int dark_texels;               /* whether the draw's texels can show this */
+	float dark_reach;              /* how far out the triangle's texture coordinates lie (port_raster_dark_reach):
+	                                  PORT_DARK_UNASKED until a group asks, -1 where its corners rule the question out */
+	unsigned dark_wait;            /* how many more calls to PORT_W(dark_end) skip the search for unchanged colors */
+	unsigned dark_pause;           /* the length of that wait: longer after each group that asked in vain, 0 after one
+	                                  that found something */
+	enum port_raster_still still;
 	float still_out[4], still_adds[4], still_keeps[4];
 };
 
-/* the colors, coordinates and fog of the corners of the triangle the walk is at. They are written out only for a triangle
-   that comes to need them: of many no pixel passes its tests */
+#define PORT_DARK_UNASKED -2.0f
+/* the whole groups of a row that PORT_W(out_dark) asks about at once, the one just shaded among them */
+#define PORT_DARK_GROUPS_LEAST 3
+#define PORT_DARK_GROUPS_MOST 32
+/* the most groups that do not ask, after several in a row have asked in vain */
+#define PORT_DARK_PAUSE_MOST 31
+
+/* Writes out the colors, coordinates and fog of the corners of the triangle the walk is at, the first time that this band needs
+   them. The walk itself has only the corners' places: of many triangles no pixel passes the band's tests. */
 static inline __attribute__((always_inline)) void port_raster_corner_inputs(struct port_raster_wide *w)
 {
 	if (!w->inputs_loaded)
@@ -254,14 +298,16 @@ struct port_raster_walk
 	DWORD *span_depth_word[PORT_RASTER_SPAN], span_depth[PORT_RASTER_SPAN];
 };
 
-/* the rows of the walk's triangle, a column after another; the pixels written. The
-   triangle's counts are made by the band of its FIRST row */
+/* Draws the band's rows of the walk's triangle, one column after another, and returns the
+   number of pixels written. FIRST is 1 in the band that has the first row of the triangle's
+   box. Only that band makes the triangle's counts. */
 unsigned long port_raster_triangle_plain(struct port_raster_walk *k, int first);
 
 /* Returns 1 if all three edges keep the column with edge values ROW_EDGE - STEPS * EDGE_STEP, 0 otherwise.
    The bounding box contains every column the edges keep. Each edge's value changes by a constant step,
-   so the columns all three keep form one run. The walk tests columns one at a time from each end of
-   the row in the box. Once it finds both ends of the run, the columns between need no test. */
+   so the columns all three keep form one run. The plain walk first narrows the range using the edge crossings.
+   Mode 0 tests each remaining column. Other modes test columns from each end to find the run.
+   Once both ends are known, only check mode tests the columns between them. */
 static inline int port_raster_edges_keep(long long const row_edge[3], long long const edge_step[3],
 	int const edge_top_left[3], long steps)
 {
@@ -275,10 +321,12 @@ static inline int port_raster_edges_keep(long long const row_edge[3], long long 
 	return 1;
 }
 
-/* the pixel stage's parts' planes (the second colour, the four
-   stages' coordinates, then the fog factor: port_part's order), four at a
-   time: each lane takes the steps of one part, with the same operands in
-   the same order as a part alone. The corners' places are numbers
+/* Computes how much each part that the pixel stage reads changes across one
+   pixel (DPDX) and down one (DPDY). The parts are in port_part's order: the
+   second color, the four stages' coordinates, then the fog factor.
+   Four parts are worked out at a time. Each lane takes the steps of one part,
+   with the same operands in the same order as a part alone
+   (port_raster_part_planes_one). The corners' places are numbers
    (port_snap_with leaves out a triangle with a corner that is not), but
    the parts themselves may be NaNs. */
 static inline __attribute__((always_inline)) void port_raster_part_planes(struct port_triangle const *triangle,
@@ -297,7 +345,7 @@ static inline __attribute__((always_inline)) void port_raster_part_planes(struct
 		port_vec px, py;
 		/* the products held as they are: without this the compiler turns
 		   a subtracted product into an added product of a negated operand,
-		   the same number when the unit rounds to the nearest or towards
+		   the same number when the unit rounds to the nearest or toward
 		   0 but not when it rounds up or down, as the one-at-a-time code
 		   does not */
 #if defined(__i386__) || defined(__x86_64__)
@@ -320,8 +368,11 @@ static inline __attribute__((always_inline)) void port_raster_part_planes(struct
 
 /* ---- settings of the walk that the list asks for (graphics_raster.c) ---- */
 
-/* Whether to count triangles that read past texture level 0 or compute
-   a level of detail at each pixel, even if they draw no pixels. */
+/* Whether to count triangles with a computed triangle level above 0.25
+   or with planes for per-pixel levels of detail, even if they draw no
+   pixels. Turning counts on disables dark_texels except in the check
+   of the reads side by side. The even path can still skip groups with
+   empty texels. */
 int port_raster_counts(void);
 /* Return the HALF setting the target and depth buffer allow (see above). */
 int port_raster_half_of(struct port_target const *target, struct port_pixel_state const *pixel);

@@ -71,6 +71,10 @@ def check(compiler, path, bundled=None):
              "port_link_time_ready", "port_settings_place", "port_sse_fixup_count"}
     optional = {name for name, kind in imports.items()
                 if path.name == "image.elf" and kind == "w" and name in hooks}
+    # The game's own heap answers malloc and free in the image. It cannot free what these allocate in Bionic's.
+    foreign = {"getline", "getdelim", "asprintf", "vasprintf", "open_memstream"} & set(imports)
+    if path.name == "image.elf" and foreign:
+        sys.exit("%s: memory from Bionic's heap: %s" % (path.name, ", ".join(sorted(foreign))))
     required = sorted(set(imports) - optional)
     missing = sorted(set(required) - available)
     if missing:
@@ -81,7 +85,7 @@ def check(compiler, path, bundled=None):
 
 def table(compiler, out):
     """Write imports.s and return its path. Each entry pairs a name with its address."""
-    # The system linker resolves the addresses in the outer library or test program.
+    # The system linker resolves the addresses in libgame.so, which carries the game image, or in the test program.
     # This also works with a local dlopen and with static Bionic under QEMU.
     names = check(compiler, out / "image.elf")
     lines = ['.section .data.rel.ro,"aw"', '.balign 8', '.global port_imports', '.hidden port_imports',

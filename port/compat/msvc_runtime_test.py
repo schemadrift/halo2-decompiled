@@ -8,14 +8,15 @@
 
 Start at main to see which programs the driver builds and runs. There are two tests:
 
-- msvc_runtime_test.cpp is compiled with the game's flags and linked with the runtime. RUNS has its runs, each with the
+- msvc_runtime_test.cpp is compiled with the probe's flags and linked with the runtime. RUNS has its runs, each with the
   function that checks what it says: all ordinary checks in one, and one for each way in which the runtime ends a program.
   A second build with clang's checks of types and of the stack tests the runtime's messages about those.
 - print_test.c prints random numbers through the runtime. try_prints compares floats with print_model.py and integers
   with the Linux C library.
 
 Windows builds need lld-link and 32-bit Windows DLLs, Wine's if no others are named. To run the programs, Wine needs a
-prefix that is up to date or has updates disabled. Without one the driver only links them, and says so.
+prefix that is up to date or has updates disabled. Without one, or without --wine, the driver links only the ordinary
+test build and says why it skips the runs. It skips the checks build and the print test.
 Build files and logs go in build/port/msvc-runtime/. The exit status is 0 if no check or build step fails."""
 
 import argparse
@@ -27,6 +28,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path[:0] = [str(folder) for folder in Path(__file__).resolve().parents[:2]]
+from game_tests import BuildError, WindowsLink  # noqa: E402
 import print_model  # noqa: E402
 import probe  # noqa: E402
 import type_reports  # noqa: E402
@@ -63,7 +65,7 @@ def everything_passes(status, output, errors):
 
 
 def stops_at_assume(status, output, errors):
-    """With the setting for it the runtime ends the program at an __assume(0), and says so."""
+    """With HALO2_PORT_ASSUME_STOP=1 the runtime ends the program at an __assume(0), and says so."""
     said = type_reports.ASSUME.search(output + "\n" + errors)
     wrong = ""
     if "__assume(0) returned" in output or not status:
@@ -87,8 +89,11 @@ def refuses_delete(status, output, errors):
 
 
 def reports_types(status, output, errors):
-    """The runtime reports each of these once, and the program goes on with the console's results: four bools that hold
-    neither 0 nor 1, two functions of another type called at one place, and two floats too large for a long."""
+    """Check that the program continues and the runtime reports each case once.
+    The four invalid bool values are read by their low bit. Clang reads 2 and 4 as false where the console reads
+    them as true. One call site calls two functions through a pointer of the wrong type. Two reported conversions
+    give different integers on the console and here. The float is too large for long and the double is too large
+    for unsigned long."""
     bools = sorted((m.group(3), bool(m.group(4))) for m in type_reports.BOOL.finditer(errors))
     calls = [m.groups()[:3] for m in type_reports.CALL.finditer(errors)]
     floats = sorted(m.group(3, 4, 5, 6) for m in type_reports.FLOAT.finditer(errors))
@@ -122,10 +127,6 @@ RUNS = (
 )
 
 
-class BuildError(Exception):
-    """A step of a build failed. The message says which one, in the tool's own words."""
-
-
 class Build:
     """The test and the runtime, built in one way.
 
@@ -148,14 +149,15 @@ class Build:
         return done
 
     def must(self, what, command):
-        """Run a step of the build, and raise BuildError if it fails. what names the step in the message."""
+        """Run a step of the build, and raise BuildError if it fails. what names the step in the message.
+        The message includes the end of the tool's output."""
         done = self.run(command)
         if done.returncode:
             raise BuildError("%s failed (exit %d)\n%s" % (what, done.returncode,
                                                           (done.stdout + done.stderr).strip()[-ERROR_LETTERS:]))
 
     def test_object(self, kind):
-        """Compile the test with the game's flags and return the object path.
+        """Compile the test with the probe's flags and return the object path.
         Only the "checks" build enables clang's bool, call, float and stack checks, whatever the caller's environment says."""
         with patch.dict(os.environ, {"HALO2_PORT_TYPE_CHECKS": "1,float,stack" if kind == "checks" else ""}):
             command = probe.command(self.args, TEST, self.out)
@@ -202,31 +204,23 @@ class WindowsBuild(Build):
 
     def __init__(self, args):
         super().__init__(args)
-        self.tools, dlls = probe.windows_tools(), probe.windows_dll_dir(args)
-        if not self.tools or not dlls:
+        tools, dlls = probe.windows_tools(), probe.windows_dll_dir(args)
+        if not tools or not dlls:
             raise BuildError("needs lld-link, llvm-readobj, llvm-dlltool, llvm-nm and a folder of 32-bit Windows DLLs "
                              "(--windows-dlls)")
         wine, self.why_not = probe.wine_ready() if args.wine else (None, "give --wine to run them")
         self.front = [wine] if wine else None
         self.runtime = self.out / "msvc_runtime.obj"
         self.must("compiling the runtime", probe.windows_runtime_command(args, self.runtime))
-        self.start_objects, bad = probe.windows_start_objects(self.out, self.run)
-        if not self.start_objects:
-            raise BuildError("%s does not compile" % bad)
-        self.libraries = probe.windows_import_libraries(self.tools, dlls, self.out, self.run)
-        self.system = probe.windows_decorated_libraries(self.tools, dlls, self.out, self.run, self.start_objects.values())[0]
+        self.windows = WindowsLink(probe, tools, dlls, self.out, self.run)
 
     def link(self, name, obj):
         """Link an object with each C library there is. Return [(the library, the program)]."""
         programs = []
-        for library in probe.WINDOWS_C_LIBRARIES:
-            if library in self.libraries:
-                program = self.out / ("%s_%s.exe" % (name, library))
-                self.must("linking with %s" % library, [
-                    self.tools["lld"], *probe.WINDOWS_LINK_FLAGS, "/ENTRY:" + probe.WINDOWS_ENTRY, "/OUT:%s" % program,
-                    obj, self.runtime, self.start_objects["start"], self.start_objects[library], self.libraries[library][0],
-                    *self.system])
-                programs.append((library, program))
+        for library in self.windows.libraries:
+            program = self.out / ("%s_%s.exe" % (name, library))
+            self.must("linking with %s" % library, self.windows.command(library, program, [obj, self.runtime]))
+            programs.append((library, program))
         return programs
 
     def programs(self, kind):
@@ -253,8 +247,8 @@ def runs_of(args):
 
 
 def try_runs(build, say):
-    """Build the test in both ways and check each run. say takes the C library, what a run shows, the failure or "", and the
-    summary."""
+    """Build the test in each of the two ways that has a run on this system, and check those runs. say takes the C library,
+    what a run shows, the failure or "", and the summary."""
     for kind in ("test", "checks"):
         runs = [run for run in runs_of(build.args) if run[1] == kind]
         for library, program in build.programs(kind) if runs else ():
@@ -265,20 +259,25 @@ def try_runs(build, say):
 
 def try_prints(build, host, count, say):
     """Compare each program's printed floats with print_model.py and its integers with the Linux host's C library.
-    host is the Linux build, whose program prints both answers, and count the number of random inputs of each kind.
-    The exit status is not looked at: a program that ends early lacks answers, and these count as wrong."""
+    host is the Linux build. Its program prints both the runtime's answer and the C library's answer for each integer.
+    count is the number of random inputs of each kind. Ignore the exit status. Count a missing result from the program
+    under test as wrong. A missing Linux reference answer also counts as wrong for an integer."""
     cases = [("f", *case) for case in print_model.random_doubles(count)] + \
             [("i", *case) for case in print_model.random_integers(count)]
     lines = "".join("%s %s %x\n" % (kind, form.replace(" ", "_"), bits) for kind, form, bits in cases)
 
     def printed(on, program):
-        return on.start(program, input=lines)[1].split("\n")
+        return on.start(program, input=lines)[1].splitlines()
+
+    def host_library_answer(line):
+        _, tab, answer = line.partition("\t")
+        return answer if tab else None
 
     # Each Linux integer line gives the runtime's answer, a tab and the host library's answer.
     # Keep the float lines too so the indices still match cases.
     library, program = host.print_programs()[0]
     linux = printed(host, program)
-    hosts = [line.partition("\t")[2] for line in linux]
+    hosts = [host_library_answer(line) for line in linux] + [None] * len(cases)
     expected = [print_model.printed(form, bits) if kind == "f" else hosts[i]
                 for i, (kind, form, bits) in enumerate(cases)]
     if build is host:
@@ -286,10 +285,10 @@ def try_prints(build, host, count, say):
     else:
         outputs = ((name, printed(build, path)) for name, path in build.print_programs())
     for library, output in outputs:
-        got = [line.partition("\t")[0] for line in output] + [""] * len(cases)
+        got = [line.partition("\t")[0] for line in output] + [None] * len(cases)
         for kind, shows in (("f", "floats"), ("i", "integers")):
             wrong = ["%s of %x: %r, not %r" % (*case[1:], have, want)
-                     for case, have, want in zip(cases, got, expected) if case[0] == kind and have != want]
+                     for case, have, want in zip(cases, got, expected) if case[0] == kind and (have is None or have != want)]
             say(library, "%d random %s" % (count, shows),
                 "%d differ: %s" % (len(wrong), "; ".join(wrong[:MOST_WRONG_PRINTS])) if wrong else "",
                 "printed as they have to be")
@@ -301,7 +300,7 @@ def options():
     ap.add_argument("--compiler", choices=("clang", "gcc"), default="clang")
     ap.add_argument("--target", choices=("msvc-elf", "msvc", "linux"), default="msvc-elf",
                     help="clang's target, as port/probe.py names them (default: msvc-elf)")
-    ap.add_argument("--opt", choices=("0", "1", "2"), default="1", help="the test's optimisation level (default: 1)")
+    ap.add_argument("--opt", choices=("0", "1", "2"), default="1", help="the test's optimization level (default: 1)")
     ap.add_argument("--wine", action="store_true", help="with --target msvc: run the programs under Wine")
     ap.add_argument("--windows-dlls", metavar="DIR", help="the folder of 32-bit Windows DLLs (default: Wine's)")
     ap.add_argument("--prints", type=int, default=20000, metavar="N",

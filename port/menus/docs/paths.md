@@ -5,12 +5,18 @@ a path that visits the menu you are working on. To try `settings.txt` from the p
 
     python3 port/menus/run.py settings --data copy --ready 90
 
-Replace `copy` with [your data folder](../../README.md#run-it). Look in `build/menus/settings.txt`
-for `as the script is written: yes`. For a NO, see [what the runner checks](#when-a-path-is-called-good).
+Replace `copy` with [your disc image or game folder](../../docs/playing.md#your-copy-of-the-game).
+For Windows or commands without `--data`, see [what to set first](../README.md#running-it).
+Look for `as the script is written: yes` in `build/menus/settings.txt`. For a NO, see [the checks](#when-a-path-is-called-good).
 To add a script, see [Writing a path](writing_a_path.md).
 
 ## The whole set
 
+    python3 port/menus/suite.py
+    python3 port/menus/suite.py --part menus
+
+The first command plays the whole set. The second plays just the
+[paths for one copy without a game](#one-copy-no-game---part-menus).
 `suite.py` runs up to three copies of the game at once. The copies in one system link game
 run together as a group. The largest groups go first and smaller ones fill the free places.
 Only one set can run at a time for each program.
@@ -40,25 +46,33 @@ all of this is true:
 - The run left a report and the guard did not stop it. It reached its time limit or the runner
   ended it after the last step. A script can also ask for a particular dashboard exit with
   `--ends dashboard:REASON` or stop the program itself with `{program stops}`.
-- The game read every press on the screen named in the comment. Where the comment gives a row
-  or a list length, each must agree with the game.
-- No d-pad press lasted enough reads for the runner to count more than one move.
+- The game read every press. The screen, focused row and list length must agree with
+  the numbers in the comment. `[any]` accepts any screen and `?` leaves a number unchecked.
+- No d-pad press lasted three or more consecutive reads
+  ([how the runner counts moves](writing_a_path.md#one-tap-one-move)).
 - Where a picture was kept, at least one pixel in 300 is lit in the last picture before the
   next press. If the last menu screen went away, the runner also accepts a black picture
   followed by a lit one after the next press.
-- The last screen agrees with `--ends`, by default the main menu (0x6). `--ends any` and
-  `{program stops}` skip this check.
+- If the runner could read the font count, the last count was above zero.
+  Without fonts the game shows its screens with no text.
+- The last screen agrees with `--ends`, by default the main menu (0x6). `--ends any`,
+  `--ends dashboard:REASON` and `{program stops}` skip this check.
 - Every measurement finished and passed.
 
 The tables are in `build/menus/` (`build/menus/windows/` for the Windows program): `NAME.txt` to
-read, `NAME.tsv` and `NAME.json` for programs, and `summary.txt` with one line for each path. A
-table has the run's settings, its frames a second (those that `--draw-frames` leaves out count
-too), each press (the second it came, the second the game read it, the screens before and after,
-the row, the frames the game counted it down), the screens in order, the saves counted on the
-drives, the session's states, the teams, and where the run stopped. With `--ready` the runner uses
-the runtime's press times on the runner's clock when it can match at least three times between the
-two. When the game asks for the console's dashboard, which the port does not have, the program
-ends with status 0 and the table names the reason.
+read, `NAME.tsv` for the presses and `NAME.json` for the whole table. `summary.txt` covers
+every path with a table in that folder, including earlier runs. For this run alone,
+look for `this time` at the end of `run.py`'s output.
+
+The table gives the run's settings and frame rate, counting even the frames `--draw-frames`
+leaves out. Each press has its time, when the game read it, the screens before and after,
+the focused row and how many frames the button stayed down. With `--ready` the runner
+uses presses timed by both the runtime and the runner to put the two clocks in step.
+It needs at least three such presses.
+
+The table also lists the screens in order, the number of saves, the session's states,
+the teams and where the run stopped. A request for the console's dashboard ends the
+game with status 0. The table names the reason. The path still has to pass the checks above.
 
 ## The scripts
 
@@ -72,8 +86,8 @@ ends with status 0 and the table names the reason.
 | `profile-edit`, `profile-pages` | a profile's edit menu: its first three pages, its last three |
 | `controller-pages`, `player-pages` | each of the six pages of the controller settings, each of the seven of the multiplayer settings |
 | `variants` | the game types, a type's variants, a new one made and deleted |
-| `variant-options`, `variant-types-a`, `variant-types-b` | every page of a variant's options, for the first game type and for the other six |
-| `variant-every-a`, `variant-every-b` | a new variant of each of the seven types with every one of its settings changed (92 in all) |
+| `variant-options`, `variant-types-a`, `variant-types-b` | the six pages of a variant's options for the first game type, and for the other six types the three pages that differ |
+| `variant-every-a`, `variant-every-b` | a new variant of each of the seven types; between them every one of the 92 settings is changed |
 | `saves-profiles`, `saves-variants` | all that can be done with a saved profile or variant: made with the offered name, a long one and one that is taken, renamed, changed, deleted |
 | `saves-damaged` | the program started on saves of which one, the last by its folder's name, is cut in half |
 | `saves-twin` | the program started on two profiles of one name: the second signs in and is changed, and the first keeps its own settings |
@@ -88,6 +102,13 @@ ends with status 0 and the table names the reason.
 | `gamepad-unplug`, `split-screen-unplug-two` | a gamepad out and in again in the menus, for one player and for a second |
 
 ### Two and three copies in a lobby (`--part lobbies`)
+
+With `run.py`, give all the scripts of one game together and use `--parallel`.
+For example, to have a guest join a lobby and leave again, run
+
+    python3 port/menus/run.py join-host join-guest --parallel --ready 90
+
+Look for `this time 2 of 2 paths went as their scripts are written`.
 
 | Scripts | What they play |
 | --- | --- |
@@ -113,7 +134,7 @@ ends with status 0 and the table names the reason.
 | `variant-kept-a`, `variant-kept-b` | a game on each kept variant |
 | `variant-vehicles`, `variant-vehicles-half` | the seven settings that need a map with vehicles; vehicles that come back in half the time |
 | `end-one`, `end-two`, `end-three`, `end-four` | every way a game ends, with one to four players on one screen; each time every page of the results, the lobby and the next game |
-| `rules-two` | three variants that between them turn every shared setting another way, held to the running game |
+| `rules-two` | three variants with different lives, shields and weapons, checked in play |
 | `rules-weapons` | six choices of the weapons on the map and of those a life begins with |
 | `rules-teams` | two players on one team: friendly fire on, with the wait for a betrayal, and off |
 | `rules-hits` | two players and three variants: what one shot takes of the other's shields, plain, with more damage, with damage resistance |
@@ -137,22 +158,21 @@ ends with status 0 and the table names the reason.
 
 ### The campaign's menus (`--part campaign`)
 
-`campaign-later` needs a solo save from a later level on the first difficulty. It also plays the
-level before that one, which has to open with a scene and save by itself early on. A save in the
-tenth level will do; one in the third will not, for the second level is the tutorial. On Linux,
-use `port/play/run.py` with `--keep-saves NAME` for that game. Copy the `u` and `t` folders from
-`build/play/saves/NAME/` into `build/menus/saves/later/`. The script's `--saves-given later` makes
-a fresh copy for the run.
-
 | Script | What it plays |
 | --- | --- |
 | `campaign-one` | a new campaign, its difficulty, the pause screen's five entries, save and quit, the saved game, the list of levels |
 | `campaign-two` | two players: the cooperative game's sign-in, its lobby with level and difficulty, each player's pause screen, quit |
 | `campaign-four` | the same with four players, which `HALO2_PORT_CAMPAIGN_PLAYERS=4` allows, up to the fourth player's way back to the last save |
+| `campaign-language` | a new campaign with the game in German and its speech in English: a player who has set nothing gets the spoken lines as text; the pause screen and its settings, save and quit |
 | `campaign-two-saves` | what is kept of one player's campaign and of one with two players |
-| `campaign-later` | a profile that has come to a later level (`--saves-given later`): its saved game, the list of levels, the level before it from its start and the save its own script makes |
+| `campaign-later` | a profile that has come to the tenth level (the runner puts it there): the list of ten levels, the tenth from its start and its saved game, the ninth from its start and the save its own script makes |
 
 ### Two and three copies, a game (`--part link-games`)
+
+Run the copies [together](#two-and-three-copies-in-a-lobby---part-lobbies).
+A name beginning with `-` replaces the last part of the preceding name.
+For example, `three-quit-host`, `-guest`, `-third` stand for `game-link-three-quit-host`,
+`game-link-three-quit-guest` and `game-link-three-quit-third`.
 
 | Scripts (`game-link-` before each) | What they play |
 | --- | --- |
@@ -188,17 +208,19 @@ a fresh copy for the run.
 ## The screens no path opens
 
 The source gives 77 screen ids a name; the scripts name 55 of them (`test.py` holds these counts
-and the list below to that). `runner/screen_names.py` finds the names in the source. A screen can
-appear in a run without a press aimed at it. The following screens have no press aimed at them.
+and the list below to that). `runner/screen_names.py` finds the names in the source. The scripts aim
+presses at these 55. Some of the other 22 still appear in the tables.
 
 - 0x5 is the empty screen behind every menu; 0xb6, 0xcc, 0xd1, 0xe7 and 0xee come and go by themselves
-  (a task; the games list's search; a saved game that loads; the joining screen; an edited save's
+  (a task; the wait while a lobby is joined; a campaign level that loads; the joining screen; a save's
   progress) and are in the tables;
-- those that need a user signed in to the online service, which the port answers as unreachable:
+- those that need an account of the online service, which the port answers as unreachable:
   0x15, 0x1b, 0x1f, 0x22, 0x24, 0xba, 0xc0, 0xd2, 0xd3, 0xd7, 0xd8, 0xd9, 0xe6, 0xec;
-- two that nothing in this build opens: 0xcb, the legal notice (its flag is only ever cleared), and
-  0x11, the maps from the second kind of variant list
-  (`variant_game_engine_type_screen_load_with_maps` has no caller).
+- two that nothing in this build opens. The legal notice (0xcb) needs
+  `g_window_manager.requires_online_play`, which the game only ever clears.
+  The map list (0x11) follows a variant list opened with `chooses_map_next` set.
+  Only `variant_game_engine_type_screen_load_with_maps` sets it, and nothing starts
+  that sequence.
 
 ## Map packs
 
@@ -206,16 +228,18 @@ appear in a run without a press aimed at it. The following screens have no press
     python3 port/menus/packs.py whole faults    # some of them
     python3 port/menus/packs.py --windows       # on the Windows program
 
-`packs.py` checks how the game handles [map packs](../../docs/map_packs.md). `made_packs.py` copies your maps under
-made-up names and makes `patch.lvl` and `patch_v3.lvl` from scratch. `packs.py` removes the temporary folder under
-`build/menus/packs` and all the copies in it at the end. It keeps the logs.
+`packs.py` checks how the game handles [map packs](../../docs/map_packs.md). It copies your maps under
+made-up names, and `made_packs.py` makes `patch.lvl` and `patch_v3.lvl` for them from scratch. At the
+end `packs.py` removes the temporary folder under `build/menus/packs` and all the copies in it. It
+keeps the logs.
 
 | Case | What it plays |
 | --- | --- |
 | `look` | no game: the program's look at the player's files, which comes before one, with a good pack |
 | `whole` | a good pack beside the maps, in a folder with dots and spaces in its name: its place and its picture in the list, two matches for two players, the way back to the main menu |
-| `several` | a pack with five maps and one with two, with the files that a player told us of: all in the list, a match on the second, back to the main menu, and one on the fifth |
-| `several-faults` | such packs with bytes in front of the first record, with a bad record among good ones, and with a file cut in the middle of a record: the menu's dialog, and matches on the good ones |
+| `several` | a pack with five maps and one with two, whose `patch_v3.lvl` has a record for each: all in the list, a match on the second, back to the main menu, and one on the fifth |
+| `several-reported` | a pack of five maps with a `patch_v3.lvl` that the game cannot read, in the lengths that a player told us of: the first map comes from `patch.lvl`, the others from what their own files say. A match on the second and one on the fifth |
+| `several-faults` | packs as in `several`, with bytes in front of the first record, with a bad record among good ones, and with a file cut in the middle of a record, where the maps without a good record do not say their number themselves: the menu's dialog, and matches on the good ones |
 | `replaced` | another map in the place of the pack's between two starts: the game plays the new one, not its copy of the old |
 | `faults` | a pack for each fault, one that the list hides and one a folder deeper: the menu's dialog, a lobby that does not start the map, a match on a map of another build, and the good one |
 | `sixty` | more packs than the menu has places for |
@@ -228,6 +252,7 @@ made-up names and makes `patch.lvl` and `patch_v3.lvl` from scratch. `packs.py` 
     python3 port/menus/run.py settings --windows --ready 90 --draw-frames 1s --pace 0.1
     python3 port/menus/run.py settings --windows --ready 90 --relink   # link the image again after a change, and end
 
+Run these commands on Linux with [the Windows build tools and 32-bit Wine support](../../winplay/README.md#running-it).
 `--windows` needs `--ready SECONDS`. `port/winplay` starts the Windows program under Wine,
 in a Wine folder of its own and with no display. The scripts and checks are the same as on Linux.
 The network is off unless the script asks for it. Even a single copy can ask for loopback.
@@ -237,9 +262,12 @@ command above, then the first command to play the path. `suite.py --windows` lin
 Both programs can read the same kept map copies. The program handles the end of a run as it
 handles Ctrl+C.
 
-A player's copy has [the film decoder's two files](../../library/docs/movies.md#the-windows-decoder) beside
-the program. Put them in `build/port/menus-win/windows/`. Without them the game skips its films: the table
-says so, and `idle-film` goes wrong.
+To run `idle-film`, you need the films in `bink` beside `maps` and
+[the Windows decoder](../../library/docs/movies.md#the-windows-decoder).
+Give `run.py` `--film-decoder FOLDER` with exactly one `avcodec-*.dll` and one
+`avutil-*.dll` in `FOLDER`. The runner copies each missing file beside the program.
+Every link empties that folder, so keep the originals elsewhere. Without a decoder
+the game skips its films, the table says so and `idle-film` fails.
 
 ## A picture of each screen
 
@@ -247,14 +275,19 @@ says so, and `idle-film` goes wrong.
     python3 port/menus/suite.py --windows --pictures build/menus/pictures/windows settings
     python3 port/menus/pictures.py build/menus/pictures/linux build/menus/pictures/windows --sheets build/menus/pictures/sheets
 
-`--pictures` holds each press until a picture is there that was begun after its screen had settled, and
-keeps that one as `PATH-LINE-SCREEN.bmp`. `pictures.py` matches pictures by path, script line and screen.
-It compares the writing line by line, since the backdrop moves. It checks up to three pairs
-per screen. A missing, cut or moved line can give a high score.
+`--pictures` waits for a frame begun after the screen settled. At the press it saves the latest frame
+available as `PATH-LINE-SCREEN.bmp`. `pictures.py` matches pictures by path, script line and screen.
+Since the backdrop moves, it compares the bright strokes of the writing in horizontal
+bands. `missing` is the largest fraction of those pixels in a band of the first picture
+with no writing nearby in the second. `extra` measures the reverse. By default either
+score reaching 0.5 marks the pair DIFFERENT.
 
-The status is 1 if **any** pair is DIFFERENT. Pictures found on one side alone are reported
-separately and do not fail the check. Check that there were pairs to compare even on status 0.
+It checks up to three pairs per screen. A press in a level with no menu open keeps a
+picture of the level as screen 0x0. Such pairs are on the sheets only.
+
+The status is 1 if **any** pair is DIFFERENT. A screen with pictures on one side alone is
+reported separately and does not fail the check. Check that there were pairs to compare even on status 0.
 
 `--sheets` puts the pairs side by side. Look for blinking text and for differences the game
-picks at random, such as a new player's name, colours and emblem. The pictures show your own
+picks at random, such as a new player's colors and emblem. The pictures show your own
 game. Keep them under `build/` and delete them once you have looked.

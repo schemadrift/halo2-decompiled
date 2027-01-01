@@ -1,15 +1,17 @@
 // Check the word a caller receives from a function or a script. A function's byte result must be
 // zero-extended and its short result sign-extended, regardless of the contents of the stack.
 // A script must pass the whole word through unchanged when the caller requests the same type.
-// @with src/hs_evaluation.cpp
+// @with src/scripts/hs_evaluation.cpp
 
-#include "../../../src/hs_script_execution.cpp"
+#include "../../../src/scripts/hs_script_execution.cpp"
 #include <string.h>
 #include "check.h"
 
 /* Greater than, equality and AND each pass a word to hs_thread_return_value.
    On the console these operators set only the low byte. The port clears the other three bytes.
-   hs_thread_return_value looks up the result width in the script type table. */
+   hs_thread_return_value looks up the result width in the script type table.
+   The two numbers are indices into g_hs_functions_table. k_equal is the equality test, which the game's own list of
+   indices leaves out. k_test_function is the entry where port_check_result_widths installs its own signature. */
 enum { k_equal = 13, k_test_function = 900 };
 static s_record_pool port_threads, port_nodes;
 s_record_pool *g_hs_expression_nodes = &port_nodes;
@@ -115,7 +117,7 @@ static void port_check_result_widths(void)
 			hs_thread_return_value(0, words[i]);
 			wrong += port_stored != expected;
 			changed_words += port_stored != words[i];
-			/* A script passes on a result that a function already stored.
+			/* A script passes on the result of its root expression.
 			   Give the script the original test word so a second extension would show up. */
 			port_script.return_type = type;
 			port_call(0, type, _hs_expression_node_flag_script_call, 0);

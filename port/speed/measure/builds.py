@@ -9,7 +9,7 @@ from measure.folders import HOST, ROOT, write
 CLANG_32 = ["clang", "--target=i686-linux-gnu", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra"]
 SAMPLER = os.path.join(HOST, "sampler.c")
 # The loader expands $LIB in LD_PRELOAD for each program. The 32-bit game gets the sampler.
-# The 64-bit tools it runs get an empty library with the same name.
+# The 64-bit programs that a run starts get an empty library with the same name.
 LIB_32, LIB_64 = os.path.join("lib", "i386-linux-gnu"), os.path.join("lib", "x86_64-linux-gnu")
 SAMPLER_LIBRARY = "sampler.so"
 
@@ -20,9 +20,8 @@ QUIET_WINDOWS_CC = ["clang", "--target=i686-pc-windows-msvc", "-mrtd", "-ffreest
                     "-Wextra", "-c"]
 QUIET_WINDOWS_CALLS = {
     "kernel32": ["VirtualAlloc@16", "VirtualFree@12"],
-    "msvcrt": ["_snprintf", "calloc", "fclose", "fopen", "fprintf", "free", "getenv", "memcpy", "memset", "strcmp",
-               "strcpy", "strtoul"]}
-LLVM_RELEASES = ("", "-18", "-19", "-20")       # Debian's names have the release behind them
+    "msvcrt": ["_snprintf", "calloc", "fclose", "fopen", "fprintf", "free", "getenv", "memcpy", "memset", "strtoul"]}
+LLVM_RELEASES = ("", "-18", "-19", "-20")       # Debian may append the release number to the tool name.
 
 
 def build(what, command, text=None):

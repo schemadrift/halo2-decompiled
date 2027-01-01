@@ -1,5 +1,12 @@
 /* port/runtime/windows/pc_check_game.c: the parts of check-pc.exe on the game: whether its program is whole and starts, how
-   the last game went by the words of its log, and the player's copy of its files with the map packs beside it. */
+   the last game went by the words of its log, and the player's copy of its files with the map packs and the films.
+
+   Start at the four parts, each of which pc_check.c runs in a process of its own: part_program, part_start, part_last and
+   part_data. A part tells what it finds with result (pc_check_base.c). part_start and part_data start the game's program
+   for its own look at the player's files, after which it ends (start_image).
+
+   In find_image, start_image and IMAGE_STARTS an image is the game's program. In take_image and in the words for the
+   player it is the image of a disc. */
 
 #include "pc_check.h"
 #include "../disc_files.h"
@@ -10,7 +17,7 @@
 
 /* ---- the game's program ---- */
 
-/* a program's file from the net carries the system's mark, a second stream
+/* whether Windows has marked a file as downloaded: the mark is a second stream
    of the file with this name */
 static int marked_as_downloaded(const char *path)
 {
@@ -46,7 +53,7 @@ void part_program(void)
 			"whole ZIP file into a folder of your own first, and start check-pc.exe there.");
 		return;
 	}
-	if (find_image(image, sizeof(image)) < 0 || own_folder(own, sizeof(own)) != 0)
+	if (find_image(image, sizeof(image)) < 0 || port_host_program_folder(own, sizeof(own)) != 0)
 	{
 		result(FAILED, "This program's own folder cannot be listed (error %d). "
 			"Copy the game's folder to a place of your own, such as Documents.", errno);
@@ -86,14 +93,39 @@ void part_program(void)
 		result(PASSED, "This is %s%s.", build, *start_build ? ": the program and play.cmd are of one build" : "");
 }
 
+/* the status with which the game's program ends at its start where it cannot use what it was given as the player's copy
+   (PORT_NO_COPY_STATUS, port/link/first_start.c) */
+#define ENDED_WITHOUT_COPY 6
+/* and the one with which it ends itself when the seconds of HALO2_PORT_WINDOWS_SECONDS are over. A look at the player's
+   files gets LOOK_SECONDS of them (look_begins) */
+#define ENDED_AT_LIMIT 5
+#define LOOK_SECONDS 20
+
+/* Windows's reasons not to start a program, by Windows's own names, and the status of one that lacks a library */
+enum
+{
+	ERROR_VIRUS_INFECTED = 225,
+	ERROR_VIRUS_DELETED = 226,
+	ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION = 4551,
+	ERROR_ACCESS_DISABLED_BY_POLICY = 1260,
+	ERROR_ACCESS_DISABLED_NO_SAFER_UI_BY_POLICY = 786,
+	ERROR_BAD_FORMAT = 11,
+	ERROR_BAD_EXE_FORMAT = 193,
+	ERROR_EXE_MACHINE_TYPE_MISMATCH = 216
+};
+#define STATUS_DLL_NOT_FOUND 0xc0000135ul
+
 #define IMAGE_STARTS 3
 #define IMAGE_SECONDS 25
 #define NOT_ENDED (-1)
 
-/* starts the game's program once: 0 with its status and how long it took,
-   Windows's error when it would not start it, or NOT_ENDED. What it says
-   goes into SAID (no more than fits a pipe, so it never waits for a reader),
-   or with none nowhere: it may name folders */
+/* Starts the game's program once and waits for its end, IMAGE_SECONDS at most.
+   Returns 0 with its status and how many milliseconds it took, Windows's error
+   when it would not start it, errno's number when the path cannot be given to
+   Windows, or NOT_ENDED when its time was over and it was ended.
+   What it writes on its standard error goes into SAID, or nowhere when SAID is
+   NULL: it may name folders. SAID is read after the program's end, so what it
+   writes has to fit the pipe, 64 KB: with more it waits until its time is over */
 static long start_image(const char *image, unsigned long *status, long *took, char *said, size_t room)
 {
 	static port_wide program[PORT_HOST_WIDE_SIZE], line[PORT_HOST_WIDE_SIZE + 3];
@@ -113,19 +145,9 @@ static long start_image(const char *image, unsigned long *status, long *took, ch
 	line[length + 1] = '"';
 	line[length + 2] = 0;
 	nowhere = open("NUL", O_RDWR);
-	memset(&start, 0, sizeof(start));
-	start.size = sizeof(start);
-	start.flags = START_USES_HANDLES;
-	if (nowhere >= 0)
-	{
-		start.input = start.output = start.errors = (void *)_get_osfhandle(nowhere);
-		SetHandleInformation(start.output, HANDLE_INHERITABLE, HANDLE_INHERITABLE);
-	}
-	if (said && _pipe(ends, 0x10000, 0x8000 | O_CLOEXEC) == 0)
-	{
-		start.errors = (void *)_get_osfhandle(ends[1]);
-		SetHandleInformation(start.errors, HANDLE_INHERITABLE, HANDLE_INHERITABLE);
-	}
+	if (said && _pipe(ends, 0x10000, PORT_O_BINARY | O_CLOEXEC) != 0)
+		ends[0] = ends[1] = -1;
+	prepare_handles(&start, nowhere, nowhere, ends[1] >= 0 ? ends[1] : nowhere);
 	clock_gettime(CLOCK_MONOTONIC, &began);
 	if (!CreateProcessW(program, line, NULL, NULL, 1, NO_WINDOW, NULL, NULL, &start, &process))
 		answer = (long)RtlGetLastWin32Error();
@@ -161,17 +183,19 @@ static long start_image(const char *image, unsigned long *status, long *took, ch
 	return answer;
 }
 
-/* The settings with which a player's start (launch_windows.c) has the program
-   look at a copy of the game's files and end. The folder for the saves is the
-   same, since the program looks at it too (drives.c); with no copy named it
-   looks in a folder d of its own there. An image is looked at where it lies,
-   whatever the player wants of it for the game */
+/* the saves folder that the program gets for its look, the folder d in it, and
+   whether each of the two was there before (look_begins, look_ends) */
 struct look
 {
 	char folder[PATH_ROOM], inner[PATH_ROOM + 8];
 	int there, inner_there;
 };
 
+/* Makes the settings with which a player's start (launch_windows.c) has the
+   program look at a copy of the game's files and end. The folder for the saves
+   is the same, since the program looks at it too (drives.c). With no copy named
+   that folder stands for the copy. The image of a disc is looked at where it
+   lies, whatever the player wants of it for the game */
 static void look_begins(struct look *look, const char *copy)
 {
 	char setting[PATH_ROOM + 20];
@@ -194,11 +218,14 @@ static void look_begins(struct look *look, const char *copy)
 	_putenv("HALO2_PORT_COPY_IMAGE=0");
 	_putenv("HALO2_PORT_DATA_CHECK=1");
 	_putenv("HALO2_PORT_WINDOW=0");
-	_putenv("HALO2_PORT_WINDOWS_SECONDS=20");
+	snprintf(setting, sizeof(setting), "HALO2_PORT_WINDOWS_SECONDS=%d", LOOK_SECONDS);
+	_putenv(setting);
 }
 
-/* an empty folder that a program made there is taken away again: beside
-   the program it would be the one that the next game keeps its saves in */
+/* Takes away the empty folders that the program made in its look: beside the
+   program such a folder would be the one that the next game keeps its saves in.
+   An older program may make them. The present one makes no drive's folder in a
+   look (drives.c) */
 static void look_ends(const struct look *look)
 {
 	if (!look->inner_there)
@@ -207,10 +234,12 @@ static void look_ends(const struct look *look)
 		rmdir(look->folder);
 }
 
-/* the game's own program, started as for a player (launch_windows.c) for its look at
-   the folder of the game's files, after which it ends: everything Windows,
-   a scanner or a missing library could have against the program shows
-   there. The time limit is for a program that would go on */
+/* Tells whether the game's program starts here. It is started as for a player
+   (launch_windows.c) for its look at the folder of the game's files, after which
+   it ends: everything Windows, a scanner or a missing library could have against
+   the program shows there. Status 0 and 1 are the look's own ends: nothing is
+   wrong with the files, or something is. The time limit is for a program that
+   would go on: it ends with ENDED_AT_LIMIT then */
 void part_start(void)
 {
 	char image[PATH_ROOM + 300];
@@ -224,7 +253,7 @@ void part_start(void)
 	for (i = 0; i < IMAGE_STARTS; i++)
 	{
 		error = start_image(image, &status, &took, NULL, 0);
-		if (error || status > 1)
+		if (error || (status > 1 && status != ENDED_WITHOUT_COPY)) /* (the part about the copy tells of that one) */
 			break;
 		if (took > slowest)
 			slowest = took;
@@ -232,24 +261,25 @@ void part_start(void)
 	look_ends(&look);
 	if (i == IMAGE_STARTS)
 		result(PASSED, "The game's program starts here: %d of %d times, the slowest in %ld ms.", i, IMAGE_STARTS, slowest);
-	else if (error == NOT_ENDED || (!error && status == 5))
+	else if (error == NOT_ENDED || (!error && status == ENDED_AT_LIMIT))
 		result(FAILED, "The game's program started and did not come back from its look at the game's files in %d s. "
 			"The disk they are on may be asleep or very slow: copy them to a disk inside the PC.",
-			error ? IMAGE_SECONDS : 20);
-	else if (error == 225 || error == 226)
+			error ? IMAGE_SECONDS : LOOK_SECONDS);
+	else if (error == ERROR_VIRUS_INFECTED || error == ERROR_VIRUS_DELETED)
 		result(FAILED, "A virus scanner does not let the game's program start. Look at 31 in by-hand.txt, which says what to compare "
 			"before you allow the file.");
-	else if (error == 4551 || error == 1260 || error == 786)
+	else if (error == ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION || error == ERROR_ACCESS_DISABLED_BY_POLICY ||
+		error == ERROR_ACCESS_DISABLED_NO_SAFER_UI_BY_POLICY)
 		result(FAILED, "This Windows starts only programs it knows (Smart App Control, or a rule of the PC's owner), and the "
 			"game's is not one (error %ld). On a PC of your own that is in Windows's security settings, under app control; on "
 			"another's, ask its owner.", error);
-	else if (error == 193 || error == 216 || error == 11)
+	else if (error == ERROR_BAD_EXE_FORMAT || error == ERROR_EXE_MACHINE_TYPE_MISMATCH || error == ERROR_BAD_FORMAT)
 		result(FAILED, "The game's program is not whole: its copy was cut short. Unpack the ZIP file again.");
 	else if (error)
 		result(FAILED, "Windows does not start the game's program (error %ld): you may not start programs in this folder, or a "
 			"virus scanner holds it back. Copy the game's folder to a place of your own, such as Documents; about a scanner "
 			"look at 31 in by-hand.txt.", error);
-	else if (status == 0xc0000135ul)
+	else if (status == STATUS_DLL_NOT_FOUND)
 		result(FAILED, "The game's program does not start: Windows lacks a library it needs. "
 			"Install Windows's updates, then unpack the game's ZIP file again.");
 	else
@@ -258,11 +288,20 @@ void part_start(void)
 			"End such programs and try again.", status, i + 1, IMAGE_STARTS);
 }
 
-/* how the last game went, by the lines it left in log.txt and window.txt
-   beside the game's program. They may name folders, so only their kinds are told */
-#define RATE_MOST 1000
-static unsigned long rates[RATE_MOST + 1]; /* how often a hundred of its pictures came so many a second */
+/* ---- how the last game went ---- */
 
+/* It is told by the lines the game left in log.txt and window.txt beside its
+   program. They may name folders, so only their kinds are told */
+
+/* the most pictures a second with a count of their own: a higher number counts as this one */
+#define RATE_MOST 1000
+/* [N]: how many of the log's lines, each on a hundred pictures, gave N pictures a second */
+static unsigned long rates[RATE_MOST + 1];
+
+/* Counts the lines of the file NAME in the folder OWN by their kinds: a line
+   that has WORDS[i] in it adds one to COUNTS[i]. A line on the pictures shown
+   also adds one to rates. Returns how many lines there are, or -1 when the file
+   cannot be opened */
 static int count_lines(const char *own, const char *name, const char *const *words, unsigned long *counts, int kinds)
 {
 	static char line[4096];
@@ -295,13 +334,18 @@ static int count_lines(const char *own, const char *name, const char *const *wor
 enum { BEGAN, FAULT, BY_CARD, BY_PROCESSOR, LOST_SOUND, SOUND_BACK, PORT_TAKEN, DISK_FULL, NOT_WRITABLE,
 	FOLDER_GONE, DISK_FAILS, STARTED_AGAIN, NO_PLACE, OTHER_PORTS, NO_MUSIC, FRAMES, BY_SOFTWARE,
 	SILENT, SILENT_BY_ITSELF, KEYS, KEYS_FILE, OTHER_BUILD, STANDSTILL, WENT_ON, LOG_KINDS };
-static const char *const log_words[] = {LOG_BEGAN, LOG_CRASH, LOG_VULKAN_ON, LOG_BY_PROCESSOR, LOG_LOST_SOUND, LOG_SOUND_BACK,
-	LOG_PORT_NOT_BOUND, LOG_DISK_FULL, LOG_NOT_WRITABLE, LOG_FOLDER_GONE, LOG_DISK_FAILS, LOG_STARTED_AGAIN, LOG_NO_PLACE,
-	LOG_OTHER_PORTS, LOG_NO_MUSIC, LOG_FRAMES, LOG_BY_SOFTWARE, LOG_SILENT, LOG_SILENT_BY_ITSELF, LOG_KEYS, LOG_KEYS_FILE,
-	LOG_OTHER_BUILD, LOG_STANDSTILL, LOG_WENT_ON};
+static const char *const log_words[LOG_KINDS] = {
+	[BEGAN] = LOG_BEGAN, [FAULT] = LOG_CRASH, [BY_CARD] = LOG_VULKAN_ON, [BY_PROCESSOR] = LOG_BY_PROCESSOR,
+	[LOST_SOUND] = LOG_LOST_SOUND, [SOUND_BACK] = LOG_SOUND_BACK, [PORT_TAKEN] = LOG_PORT_NOT_BOUND,
+	[DISK_FULL] = LOG_DISK_FULL, [NOT_WRITABLE] = LOG_NOT_WRITABLE, [FOLDER_GONE] = LOG_FOLDER_GONE,
+	[DISK_FAILS] = LOG_DISK_FAILS, [STARTED_AGAIN] = LOG_STARTED_AGAIN, [NO_PLACE] = LOG_NO_PLACE,
+	[OTHER_PORTS] = LOG_OTHER_PORTS, [NO_MUSIC] = LOG_NO_MUSIC, [FRAMES] = LOG_FRAMES, [BY_SOFTWARE] = LOG_BY_SOFTWARE,
+	[SILENT] = LOG_SILENT, [SILENT_BY_ITSELF] = LOG_SILENT_BY_ITSELF, [KEYS] = LOG_KEYS, [KEYS_FILE] = LOG_KEYS_FILE,
+	[OTHER_BUILD] = LOG_OTHER_BUILD, [STANDSTILL] = LOG_STANDSTILL, [WENT_ON] = LOG_WENT_ON};
 
-/* whether its window opened, and whether it stopped at a fault, stood still at
-   its end or had no place in memory */
+/* Tells whether the last game's window opened, and whether the game stopped at a
+   fault, stood still at its end or had no place in memory. LOG: how many lines
+   of each kind the game's log has */
 static void tell_start(const char *own, const unsigned long *log)
 {
 	enum { OPENED, NOT_OPENED, WINDOW_KINDS };
@@ -370,7 +414,7 @@ static void tell_pictures(const unsigned long *log)
 	}
 }
 
-static void tell_sound_and_network(const unsigned long *log)
+static void tell_sound(const unsigned long *log)
 {
 	if (log[SILENT] || log[SILENT_BY_ITSELF])
 		result(FAILED, "The last game had no sound: no way to the speakers opened. Look below, under \"Sound\". If nothing is wrong "
@@ -383,6 +427,10 @@ static void tell_sound_and_network(const unsigned long *log)
 	else if (log[LOST_SOUND])
 		result(TO_KNOW, "The last game was without a sound device %lu time%s and found one again %lu time%s.",
 			log[LOST_SOUND], log[LOST_SOUND] == 1 ? "" : "s", log[SOUND_BACK], log[SOUND_BACK] == 1 ? "" : "s");
+}
+
+static void tell_network(const unsigned long *log)
+{
 	if (log[PORT_TAKEN])
 		result(TO_KNOW, "The last game could not have all of its network ports (it was refused one %lu times), so no system link "
 			"game was open to it: more copies of the game ran at once than there are ports for, or another program holds them.",
@@ -393,6 +441,11 @@ static void tell_sound_and_network(const unsigned long *log)
 	if (log[OTHER_BUILD])
 		result(TO_KNOW, "The last game met a copy of the game on your network that is of another build of the port: the two cannot "
 			"play together. Everybody needs a folder of the same build.");
+}
+
+/* what the last game could not use of the player's own keys */
+static void tell_keys(const unsigned long *log)
+{
 	if (log[KEYS])
 		result(TO_KNOW, "Your own keys, HALO2_PORT_WINDOW_MAP in settings.txt, have something that the last game could not use "
 			"(%lu part%s of the line). log.txt, beside this program, names it and what would be right: look there for "
@@ -401,6 +454,10 @@ static void tell_sound_and_network(const unsigned long *log)
 		result(TO_KNOW, "The last game could use nothing of your file of keys, HALO2_PORT_WINDOW_MAP_FILE in settings.txt. See "
 			"whether it is there under just that name: Windows may hide the end of a name, so that a file shown as keys.txt is "
 			"keys.txt.txt.");
+}
+
+static void tell_music(const unsigned long *log)
+{
 	if (log[NO_MUSIC])
 		result(FAILED, "The last game had no music: this Windows has no decoder for it, or one that does not take it. On an "
 			"edition with an N in its name, install the Media Feature Pack from the optional features in Windows's settings, on "
@@ -411,7 +468,7 @@ void part_last(void)
 {
 	unsigned long log[LOG_KINDS] = {0};
 	char own[PATH_ROOM];
-	if (own_folder(own, sizeof(own)) != 0)
+	if (port_host_program_folder(own, sizeof(own)) != 0)
 		return;
 	/* (without its fixed places a game ends before it says its settings) */
 	if (count_lines(own, "log.txt", log_words, log, LOG_KINDS) < 0 || !(log[BEGAN] || log[NO_PLACE] || log[FAULT]))
@@ -423,8 +480,13 @@ void part_last(void)
 	tell_start(own, log);
 	tell_disk(log);
 	tell_pictures(log);
-	tell_sound_and_network(log);
+	tell_sound(log);
+	tell_network(log);
+	tell_keys(log);
+	tell_music(log);
 }
+
+/* ---- the player's copy of the game's files ---- */
 
 /* whether one of a folder's own folders holds a maps folder: the player
    gave the folder around the right one */
@@ -446,8 +508,9 @@ static int maps_one_further_in(const char *folder)
 	return found;
 }
 
-/* whether a folder has a file whose name begins (in small letters) and ends
-   so; its name */
+/* Whether a folder has a file whose name begins with BEGINS and ends with ENDS,
+   large and small letters alike. BEGINS has to be in small letters. The name of
+   the first such file goes into NAME */
 static int has_file(const char *folder, const char *begins, const char *ends, char *name, size_t size)
 {
 	const char *entry;
@@ -478,7 +541,7 @@ static void look_at_films(const char *copy)
 	const void *(__cdecl *find)(const char *) = NULL;
 	void *tools, *codec;
 	int films, one, two, i;
-	if (own_folder(own, sizeof(own)) != 0 || find_image(path, sizeof(path)) <= 0)
+	if (port_host_program_folder(own, sizeof(own)) != 0 || find_image(path, sizeof(path)) <= 0)
 		return; /* no game beside this program */
 	snprintf(path, sizeof(path), "%s\\bink", copy);
 	films = has_file(path, "", ".bik", first, sizeof(first));
@@ -517,31 +580,55 @@ static void look_at_films(const char *copy)
 			"The game passes its films over. Unpack %s", again);
 }
 
-/* The game's own look at a copy whose files are all there: the program knows
-   what a listing does not show, a map of another build or cut short, a font
-   that is missing, an executable that is not the game's. Its lines name
-   folders, so they are for the window alone. What it has against default.xbe
-   names none, and look_at_executable tells it */
-#define EXECUTABLE_WORDS "the game's executable, default.xbe, "
+/* what the program's look has against default.xbe: nothing, that it cannot be opened, or that it is not the game's */
 enum { EXECUTABLE_GOOD, EXECUTABLE_SHUT, EXECUTABLE_OTHER };
 
-/* a line of that look on the map packs: how many there are, or what is wrong with one. The rest are for the log */
-static void tell_packs(const char *line)
+/* Returns the rest of LINE after the words BEGINNING, or NULL when it does not begin with them. */
+static const char *words_after(const char *line, const char *beginning)
 {
-	const char *folder;
-	if (strncmp(line, "pack ", 5) == 0)
-		return;
-	if (strncmp(line, "fault: ", 7) != 0)
-	{
-		result(TO_KNOW, "Map packs: %s", line);
-		return;
-	}
-	line += 7;
-	folder = strstr(line, LOG_PACK_FOLDER);
-	result(FAILED, "Map packs: %.*s", (int)(folder ? (size_t)(folder - line) : strlen(line)), line);
-	result(ALOUD, "Map packs: %s", line);
+	const size_t length = strlen(beginning);
+	return strncmp(line, beginning, length) == 0 ? line + length : NULL;
 }
 
+/* Tells of one line on the map packs that the program's look wrote (LOG_PACKS): the line that has all of them in
+   numbers, or what is wrong with one. A line with the details of one pack is for the log alone */
+static void tell_packs(const char *line)
+{
+	const char *fault = words_after(line, LOG_PACK_FAULT);
+	if (fault)
+	{
+		const char *folder = strstr(fault, LOG_PACK_FOLDER);
+		result(FAILED, "Map packs: %.*s", (int)(folder ? (size_t)(folder - fault) : strlen(fault)), fault);
+		result(ALOUD, "Map packs: %s", fault);
+	}
+	else if (!words_after(line, LOG_PACK_DETAILS))
+		result(TO_KNOW, "Map packs: %s", words_after(line, LOG_PACKS));
+}
+
+/* Tells of a copy that the program cannot play from at all, such as an image that was cut short. The last line that the
+   program SAID of it tells why and what to do. 0 when there is none. */
+static int tell_refusal(char *said)
+{
+	static const char speaker[] = "port link: ";
+	char *line = NULL;
+	while ((said = strstr(said, speaker)))
+		line = said += sizeof(speaker) - 1;
+	if (!line)
+		return 0;
+	line[strcspn(line, "\r\n")] = 0;
+	result(FAILED, "The game's program cannot play from what was given as the game's files. Look at the end of this window for "
+		"what to do: it may name your folders, so pc-check.txt leaves it out.");
+	result(ALOUD, "%s", line);
+	return 1;
+}
+
+/* Has the game's program look at a copy whose files are all there, and tells
+   what it finds. The program knows what a listing does not show, a map of
+   another build or cut short, a font that is missing, an executable that is not
+   the game's. Its lines name folders, so they are for the window alone. What it
+   has against default.xbe names none: that is returned (EXECUTABLE_GOOD and the
+   others), and look_at_executable tells it. EXECUTABLE_GOOD is also the answer
+   when the look did not come to its end */
 static int look_at_copy(const char *folder)
 {
 	static char said[0x10000];
@@ -556,30 +643,36 @@ static int look_at_copy(const char *folder)
 	error = start_image(image, &status, &took, said, sizeof(said));
 	look_ends(&look);
 	if (error || status > 1)
-		return EXECUTABLE_GOOD; /* (how it ends is another part's) */
+	{
+		if (error || status != ENDED_WITHOUT_COPY || !tell_refusal(said))
+			result(NOT_CHECKED, "The game's own look at these files did not come to its end, so a map that is cut short or of "
+				"another build would not be told of here.");
+		return EXECUTABLE_GOOD;
+	}
 	for (at = said; *at; at = end)
 	{
+		const char *words, *of_executable;
 		end = at + strcspn(at, "\r\n");
 		while (*end == '\r' || *end == '\n')
 			*end++ = 0;
-		if (strncmp(at, LOG_PACKS, sizeof(LOG_PACKS) - 1) == 0)
-			tell_packs(at + sizeof(LOG_PACKS) - 1);
-		if (strncmp(at, LOG_DATA, sizeof(LOG_DATA) - 1) != 0)
+		if (words_after(at, LOG_PACKS))
+			tell_packs(at);
+		words = words_after(at, LOG_DATA);
+		if (!words)
 			continue;
-		at += sizeof(LOG_DATA) - 1;
-		if (strncmp(at, EXECUTABLE_WORDS, sizeof(EXECUTABLE_WORDS) - 1) == 0)
+		of_executable = words_after(words, LOG_EXECUTABLE);
+		if (of_executable)
 		{
-			at += sizeof(EXECUTABLE_WORDS) - 1;
-			if (strncmp(at, "is not one ", 11) == 0)
+			if (words_after(of_executable, LOG_EXECUTABLE_OTHER))
 				executable = EXECUTABLE_OTHER;
-			else if (strncmp(at, "cannot be opened", 16) == 0)
+			else if (words_after(of_executable, LOG_EXECUTABLE_SHUT))
 				executable = EXECUTABLE_SHUT;
 			continue;
 		}
 		if (!lines++)
 			result(FAILED, "Something is wrong with your copy of the game's files. What it is stands at the end of this window: "
 				"it names your folders, so pc-check.txt leaves it out.");
-		result(ALOUD, "%s", at);
+		result(ALOUD, "%s", words);
 	}
 	return executable;
 }
@@ -596,9 +689,6 @@ static int take_image(const char *path)
 		port_disc_image_close(&image);
 		snprintf(setting, sizeof(setting), "HALO2_PORT_DRIVE_D=%s", path);
 		_putenv(setting);
-		if (on_the_net(attributes(path)))
-			result(FAILED, "The image of your disc is on the net until it is read (a synced folder): the game would stand still while "
-				"it is fetched. Copy it to a place that is not synced.");
 		return 1;
 	}
 	result(FAILED, "What was given as the game's files is a file, and none that the game can play from. Give the image of your disc, "
@@ -607,9 +697,11 @@ static int take_image(const char *path)
 	return 0;
 }
 
-/* the folder that was given for the game's files, the one beside this program,
-   or the last start's. The answer: whether there is one to look at; if not, the
-   result says why */
+/* Finds the copy of the game's files to look at and puts its path into FOLDER:
+   the one that was given, the one beside this program, or the last start's. It
+   is a folder or the image of a disc. A path to default.xbe becomes the path of
+   the folder it is in. Returns 1 when there is a copy to look at, or 0 after a
+   result that says why not */
 static int choose_copy(char *folder, size_t size)
 {
 	const char *set = port_setting("HALO2_PORT_DRIVE_D");
@@ -627,7 +719,7 @@ static int choose_copy(char *folder, size_t size)
 	}
 	else
 	{
-		snprintf(folder, size, "%s", own_folder(own, sizeof(own)) == 0 ? own : ".");
+		snprintf(folder, size, "%s", port_host_program_folder(own, sizeof(own)) == 0 ? own : ".");
 		snprintf(path, sizeof(path), "%s\\maps", folder);
 		remembered = !is_folder(path) && remembered_copy(folder, size);
 		if (!remembered && !is_folder(path))
@@ -654,19 +746,25 @@ static int choose_copy(char *folder, size_t size)
 		(folder[length - 12] == '\\' || folder[length - 12] == '/'))
 		folder[length > 14 ? length - 12 : 3] = 0; /* (C:\ keeps its mark) */
 	if (is_file(folder))
-		return take_image(folder);
-	if (!is_folder(folder))
+	{
+		if (!take_image(folder))
+			return 0;
+	}
+	else if (!is_folder(folder)) /* (is_folder is also true of a disc's image that HALO2_PORT_DRIVE_D names) */
 	{
 		result(FAILED, "The folder or the image given for the game's files is not there, or may not be opened. Give the one that "
 			"has them now: drop it on this program, or on halo2-port.exe, which remembers it.");
 		return 0;
 	}
+	if (port_disc_in_image(folder) && on_the_net(attributes(folder)))
+		result(FAILED, "The image of your disc is on the net until it is read (a synced folder): the game would stand still while "
+			"it is fetched. Copy it to a place that is not synced.");
 	return 1;
 }
 
-/* the maps folder and the files in it. The answer: 1 when all is there, so that
-   the game itself can look at it; 0 when something is amiss; -1 when there is no
-   such folder */
+/* Looks at the maps folder and the files in it, and tells what is wrong. Returns
+   1 when all is there, so that the game itself can look at it; 0 when something
+   is amiss; -1 when there is no such folder or it may not be opened */
 static int look_at_maps(const char *folder)
 {
 	unsigned long away = 0, shut = 0, files = 0, map_files = 0, empty = 0;
@@ -735,7 +833,8 @@ static int look_at_maps(const char *folder)
 	return 0;
 }
 
-/* EXECUTABLE: what the game said of it (look_at_copy) */
+/* Tells whether default.xbe is beside the maps folder and whether the game can
+   use it. EXECUTABLE: what the game said of it (look_at_copy) */
 static void look_at_executable(const char *folder, int executable)
 {
 	char path[PATH_ROOM + 800];

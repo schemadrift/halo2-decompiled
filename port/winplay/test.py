@@ -11,7 +11,8 @@ The player walks and fights in simulated levels (tests/worlds.py, level_worlds.p
 The runner clears inherited HALO2_PORT_* settings. Each check has a process of its own, and some of them run side by side.
 It keeps its scratch files under build/winplay.
 The stand-in Wine's prefix goes beside the harness's own prefix, outside the checkout.
-Both temporary folders are removed when the check ends. Python 3, standard library only."""
+Both temporary folders are removed when the check ends. The Python code uses only the standard library.
+Some checks also run external commands such as pgrep and sleep."""
 
 import argparse
 import collections
@@ -60,7 +61,8 @@ def one_check(fn):
 
 def side_by_side(checks, max_jobs):
     """Run the checks in processes of their own, max_jobs at once, and return their outcomes.
-    They are forked from here: a Pool forks from a thread, while another may hold a lock that the child needs."""
+    Each is forked from this thread, the only one. A Pool starts new processes in the place of old ones from a thread of
+    its own, and those can inherit a lock that another thread holds just then."""
     fork, pending_checks, running, outcomes = multiprocessing.get_context("fork"), collections.deque(checks), [], []
     while pending_checks or running:
         while pending_checks and len(running) < max_jobs:
@@ -69,13 +71,16 @@ def side_by_side(checks, max_jobs):
             process.start()
             running.append(process)
         connection.wait([process.sentinel for process in running])
-        for process in [process for process in running if process.exitcode is not None]:
+        for process in running.copy():
+            status = process.exitcode
+            if status is None:
+                continue
             running.remove(process)
-            if process.exitcode in range(len(OUTCOMES)):
-                outcomes.append(OUTCOMES[process.exitcode])
+            if status in range(len(OUTCOMES)):
+                outcomes.append(OUTCOMES[status])
             else:
                 outcomes.append("FAIL")
-                print("FAIL  %s: its process ended with %d" % (process.name, process.exitcode), flush=True)
+                print("FAIL  %s: its process ended with %d" % (process.name, status), flush=True)
     return outcomes
 
 

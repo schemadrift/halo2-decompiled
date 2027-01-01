@@ -1,7 +1,7 @@
 // Check the signed 24-bit fixed-point encoding of a sound effect parameter. The port replaces the
 // console's assembly multiplications with C++ and must leave the floating-point stack unchanged.
 
-#include "../../../src/sound_dsp_fixed_point.cpp"
+#include "../../../src/sound/sound_dsp_fixed_point.cpp"
 #include "check.h"
 
 /* Return the tag word that records which floating-point registers are empty.
@@ -36,7 +36,7 @@ static void port_test(void)
 		changed_tags += port_tags() != before;
 		wrong_later_results += port_twice_indirect(1.5f) != 3.0f;
 	}
-	printf("%d of %d results wrong, %d of %d calls leave a value on the float unit's stack, %d of %d later results lost\n",
+	printf("%d of %d results wrong, %d of %d calls change the float unit's tag word, %d of %d later results lost\n",
 		wrong, count, changed_tags, count, wrong_later_results, count);
 	port_check(!wrong, "a sound effect's parameter in fixed point");
 	port_check(!changed_tags && !wrong_later_results, "the float unit's stack after it");

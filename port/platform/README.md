@@ -4,22 +4,26 @@ The game includes `xtl.h`, `xonline.h`, `xhv.h` and `d3d8.h`. For a port build t
 headers under those names. They declare what the game uses and have a few inline functions. The table shows where
 to find the implementations of the library calls.
 
-| Header | What it declares | Where the calls are made |
+Keep these declarations when [adding a system](../README.md#another-system). For example,
+[system_threads.h](system_threads.h) declares `CreateThread`. [clock_threads.c](../runtime/clock_threads.c)
+calls `pthread_create` to implement it. Supply that call in the [host layer](../runtime/README.md#another-host).
+
+| Header | What it declares | Where the calls are implemented |
 | --- | --- | --- |
 | `xtl.h` | the system services: it brings in the `system_` headers, the sound, the graphics and the network below | |
-| `xonline.h` | the online service: users, sign-in, friends, messages, clans, matchmaking, statistics | `port/online` |
-| `xhv.h` | the voice engine and what the game answers it | `port/online` |
-| `xtl_net.h` | sockets, the secure network layer, the measuring of a connection | `port/online` |
+| `xonline.h` | the online service: users, sign-in, friends, messages, clans, matchmaking, statistics | [online](../online/README.md) |
+| `xhv.h` | the voice engine and what the game answers it | [online](../online/README.md) |
+| `xtl_net.h` | sockets, the secure network layer, the measuring of a connection | [online](../online/README.md) |
 | `system_types.h` | the words the others are made of: integers, handles, times, error codes | |
-| `system_files.h`, `system_input.h`, `system_memory.h`, `system_settings.h`, `system_threads.h` | files and saves, gamepads, memory, the console's settings, threads and the clock | `port/runtime` |
-| `sound_device.h` | the sound device, its buffers, streams and effects | `port/sound` |
-| `graphics_device.h`, with `graphics_setup.h` and `graphics_push.h` | the graphics device: states, textures, drawing; making and showing it; the buffer that the game writes its orders into | `port/graphics` |
+| `system_files.h`, `system_input.h`, `system_memory.h`, `system_settings.h`, `system_threads.h` | files and saves, gamepads, memory, the console's settings, threads and the clock | [runtime](../runtime/README.md) |
+| `sound_device.h` | the sound device, its buffers, streams and effects | [Game packets](../../src/sound/README.md#how-it-works) reach [the sound device](../sound/README.md#how-it-works) |
+| `graphics_device.h`, with `graphics_setup.h` and `graphics_push.h` | the graphics device: states, textures, drawing; making and showing it; the buffer that the game writes its orders into | [Game passes](../../src/rendering/README.md#how-it-works) reach [the graphics device](../graphics/README.md#how-a-frame-is-drawn) |
 | `d3d8.h` | `graphics_device.h` under the name that a few game files ask for | |
-| `game_address.h` | how a pointer is kept in the game's memory, whose addresses have 4 bytes, where the host's have 8 | |
+| `game_address.h` | how to store and read the game's 4-byte pointers, including on hosts with 8-byte pointers | |
 
 ## Where a declaration comes from
 
-From the game alone: never from the console SDK's headers, samples or documents, and not from memory of them.
+Use only evidence from the game.
 
 - **A name** is here because the game's source uses it.
 - **Its arguments** come from the game's calls. Where the game never reads the result, the declaration can
@@ -31,16 +35,22 @@ From the game alone: never from the console SDK's headers, samples or documents,
 
 So a new name needs a use in the game first, and then the function that shows how it is used.
 
-The larger headers also say how each family of calls must answer, for the program with a network and for the one
-without: what the game does with a failure is in its callers, which the notes name.
+The network and voice headers describe how the calls must answer in builds with and without network support.
+Their comments name the game functions to read to see how the game handles a failure.
 
 ## Who reads them
 
-The game's C++ files and the port's C files must agree on the sizes of shared records and the offsets of their
-fields. Otherwise they read different words. To check a change, run this from the repository's root:
+Game C++ and host C must agree on sizes and offsets in shared records. On Linux with
+[the build tools](../docs/building.md#the-tools), run this from the repository root.
 
     python3 port/platform/test.py
 
-The test compiles `layout_test.c` as C++ with three Clang targets and with GCC, then as C with Clang. It runs
-no game code. Look for five `ok` lines and `0 of 5 forms failed`. Each line gives the number of checks in
-that form. The one in C has two fewer: those for `xhv.h` apply only to C++.
+Look for zero failed forms in the 32-bit x86 checks. Clang and GCC check C++. The C check skips two sizes in `xhv.h`.
+For the game's layout in the first step of both ARM builds, this should exit silently.
+
+    clang --target=thumbv7-pc-windows-msvc -Iport/compat -Wno-invalid-offsetof -fsyntax-only -x c++ port/platform/layout_test.c
+
+The table assumes a four-byte `HANDLE`. Native ARM64 C has an eight-byte `HANDLE`.
+Use [system_types.h](system_types.h) for game words. For shared pointer fields use
+`PORT_ADDRESS`, `PORT_STORE` and `PORT_LOAD` from [game_address.h](game_address.h).
+Keep host-only pointers native. Then check [calls on ARM64](../compat/docs/arm.md#64-bit-arm-linux).

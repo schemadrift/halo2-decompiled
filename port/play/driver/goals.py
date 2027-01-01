@@ -3,19 +3,15 @@ Start with Goals.play and Goals.act for the order of actions. Goals.passed recor
 import math
 
 from driver import levels, look
-from driver.geometry import box, centre, flat, half_turn, inside, local
+from driver.geometry import box, center, flat, half_turn, inside, local
 from driver.levels import level3, level4
 from driver.look import Look, floats
+from driver.runs import RUN_STATE
 
 # the first tick the driver walks at where the script takes no steps of its own at a level's start
 START_TICK = 200
 RUN_ON = 30                 # ticks after the script's own steps before the driver takes over
 MENU_UP = 15.0              # seconds the pause screen has to bring the level back to its checkpoint
-
-
-def volume_number(goal):
-    """Return the trigger volume number by removing the level offset from a numeric goal."""
-    return goal % level4.THOUSAND
 
 
 class Goals:
@@ -30,7 +26,8 @@ class Goals:
         self.look_round(seconds, tick, reads, scripts, pos)
         self.on_moving_ground(seconds, tick, reads, pos)
         self.kills(tick, reads)
-        self.pace(seconds, tick, pos, fw)
+        if "going_back" not in s:
+            self.pace(seconds, tick, pos, fw)
         self.read_view(seconds, reads)
         if self.look is None:
             return                          # (without its rule the view cannot be turned)
@@ -42,12 +39,15 @@ class Goals:
             return
         passive = self.only_counts(seconds, tick, pos)
         goal = self.goal
-        volume = box(reads, volume_number(goal)) if isinstance(goal, int) else None
+        volume = box(reads, levels.volume_number(goal)) if isinstance(goal, int) else None
         self.actors(tick, reads, pos, fw)
         if passive:
             self.count_goal(seconds, tick, reads, pos, goal, volume)
             return
         self.act(seconds, tick, reads, pos, fw, goal, volume)
+        if "going_back" in s:
+            return
+        self.stand_up(tick)
         # (last, whatever took the sample: this short press of the action button would end a long one at a control)
         self.load_in_a_lull(tick, reads, pos)
 
@@ -63,6 +63,7 @@ class Goals:
                 or self.on_top_floor(seconds, tick, reads, pos, fw, goal)
                 or self.off_the_lip(tick, pos, fw, goal)
                 or not s.get("restored") and self.board(tick, reads, pos, fw)
+                or self.cover_first(tick, pos, fw)
                 or self.in_danger(seconds, tick, pos, fw, goal, volume)
                 or self.restored(seconds, tick, pos)
                 or self.waits_for_others(seconds, tick, reads, pos, fw)
@@ -82,8 +83,8 @@ class Goals:
 
     def has_frame(self, seconds, tick, pos, fw):
         """Whether the start's frame is taken, in which the third level's places are written (s["origin"],
-        s["start_facing"]): the unit's place 1.5 s into the play, and its facing, which settles some ticks later; nothing
-        turns the view until then."""
+        s["start_facing"]). At the opening, take the unit's place 1.5 s into play and check its facing at tick 15
+        or later. When play resumes from a save, the frame already comes from two volumes."""
         s = self.s
         if "origin" not in s:
             if seconds < s["play"] + 1.5:
@@ -121,7 +122,7 @@ class Goals:
         Hold back commands because the pause screen would take the button presses.
         If the restore has not happened after MENU_UP seconds, clear the request and resume play."""
         s = self.s
-        if not s.get("going_back"):
+        if "going_back" not in s:
             return False
         if seconds - s["going_back"] < MENU_UP:
             return True
@@ -131,7 +132,7 @@ class Goals:
 
     def only_counts(self, seconds, tick, pos):
         """Whether the followed script's own steps for the third level still run or ended less than RUN_ON ticks
-        ago. The driver only counts the goals they pass until then."""
+        ago. Until then the driver counts the goals they pass and skips act. It can still turn away from a slow view."""
         s = self.s
         passive = s.get("fixed") is not None and tick + s.get("lost", 0) < s["fixed"] + RUN_ON
         if passive != s.get("was_passive"):
@@ -154,20 +155,24 @@ class Goals:
                 or (s.get("ride") or s.get("seat")) and self.ride(seconds, tick, reads, pos))
 
     def in_a_jump(self, tick):
-        """A jump that has begun is allowed to end: a fight or a retreat would drop the steps still to come, the crouch
-        in the air among them."""
+        """Allow a pending push marked "up" or "jump" to end. A fight or a retreat would drop the steps still to come,
+        the crouch in the air among them."""
         jump = self.s.get("pending") or {}
         return (jump.get("up") or jump.get("jump")) and \
                 jump["t0"] <= tick < jump["t0"] + max(jump["n"] + 5, 50 if jump.get("up") else 0)
 
     def in_danger(self, seconds, tick, pos, fw, goal, volume):
         """Decide whether danger interrupts the walk to the goal. Return True if another action takes
-        this sample. A run suppresses fighting and retreat but lets the caller continue toward the goal."""
+        this sample. A run suppresses fighting and the usual shield check. It can still take the unit to nearby
+        cover and back before the walk to the goal continues."""
         s, foes = self.s, self.foes()
         hit = tick - s.get("hit_at", -10000) <= 100
         runs = self.rush(seconds, tick, pos, goal, volume) or self.refuge(seconds, tick, pos) or self.lure(tick, pos)
         if runs and s.get("vitality"):
             self.record_trail(pos, s["vitality"].shield)        # (the way back from where the run ends)
+        # (from such a rest first out again by the way it came in)
+        if runs and "rush" in s and (self.rests_on_run(seconds, tick, pos, fw) or self.returning(tick, pos, fw)):
+            return True
         # After a recent hit during a retreat, give the fight first turn if an enemy is within 1.5.
         # If a fight is already active, use step_away instead.
         side = self.o["step_away"] if (s.get("fight") or {}).get("on") else 1.5
@@ -184,16 +189,17 @@ class Goals:
                              self.returning(tick, pos, fw))
 
     def nearly_inside(self, pos, goal, volume, foes):
-        """Within 2.5 of the volume's middle at its height the unit goes on in, whatever its shield, except at volume
-        17 while an enemy near sees it."""
-        if volume is None or flat(pos, centre(volume)) >= 2.5 or \
+        """Whether the unit is so near the goal's volume that it goes on in, whatever its shield: within 2.5 of the
+        middle and at the volume's height. Not at volume 17 while an enemy within 7.0 sees it."""
+        if volume is None or flat(pos, center(volume)) >= 2.5 or \
                 not -1.0 <= local(pos, volume)[2] <= volume.extent[2] + 1.0:
             return False
         return goal != 17 or not any(self.sees(a) and math.dist(a.place, pos) <= 7.0 for a in foes)
 
     def waits_for_others(self, seconds, tick, reads, pos, fw):
-        """The stand in a volume until all players have stayed in it long enough or the wait runs out."""
-        if not self.both(seconds, tick, reads, pos):
+        """Stand in a volume whose script waits for all players, until they have stayed in it long enough or the wait
+        runs out. Return True while the unit stands there."""
+        if not self.waits_in_shared_volume(seconds, tick, reads, pos):
             return False
         if self.s.get("later"):
             self.later_stop()
@@ -213,7 +219,9 @@ class Goals:
         """Handle the wait for a door that a script unlocks late.
         Return True when the unit hunts, takes cover or waits in place.
         Return False when the caller can walk, even if the door is still closed and the unit
-        can only go as far as the approach to it."""
+        can only go as far as the approach to it.
+        The door before volume 21 opens once a group is beaten down. There the unit hunts: enemies within 20 in the
+        first 1,200 ticks after the last goal, then within 40."""
         s, why = self.s, self.hold(goal, tick)
         if why and (goal == 21 and self.hunt(seconds, tick, pos, fw, 20.0 if tick - self.passed_at() < 1200 else 40.0)
                     or self.shelter(goal, tick, pos, fw)):
@@ -315,9 +323,9 @@ class Goals:
         return tick
 
     def passed_by_script(self, seconds, tick, pos, goal):
-        """Mark the goal passed and return True if its script or global shows the wait is over.
+        """Mark the goal passed and return True if a script, global or device shows the wait is over.
         The unit may have been driven out of the volume before the walk counted it.
-        Return False if neither reading establishes that the wait is over."""
+        Return False if none of these readings establishes that the wait is over."""
         last = self.passed_at()
         since = None if last is None else tick - last
         why = self.script_is_past(goal, since)
@@ -329,18 +337,20 @@ class Goals:
         return bool(why)
 
     def passed(self, seconds, tick, pos, note):
-        """The goal is done: on to the next one."""
+        """The goal is done: on to the next one, with a walk that begins again. note tells the log how it was passed.
+        A run through fire gets its whole time again. It ends instead before a goal of FIGHT_FOR, and one with a time
+        of its own (rush_for) ends once the enemies of ARMORED are behind the unit. Past a door that shuts behind the
+        unit (DOOR_SHUTS) the trail back is forgotten."""
         s = self.s
         goal = self.goal
         s["passed"].append((goal, tick))
         s["goal"] += 1
         fought = s["goal"] < len(self.goals) and self.goal in levels.FIGHT_FOR
-        behind = "rush_for" in s and goal in levels.ARMOURED and self.goal not in levels.ARMOURED
+        behind = "rush_for" in s and goal in levels.ARMORED and self.goal not in levels.ARMORED
         if "rush" in s and (fought or behind):
             self.log("t%d the run is over: the way to volume %s is fought for" % (tick, self.goal) if fought else
                      "t%d the run is over: the strong ones are behind the unit" % tick)
-            s.pop("rush")
-            s.pop("rush_for", None)
+            self.forget(RUN_STATE)
         elif "rush" in s:
             s["rush"] = tick                # (a run that is on has all its ticks for the next volume again)
         self.reset_walk()

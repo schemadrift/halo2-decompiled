@@ -1,5 +1,10 @@
 """Test how tools/standins.py reads source markers and generates C++ callers.
 
+Start at test_scan_reads_markers_and_signatures for parsing and
+test_tu_includes_the_source_then_turns_inlining_off for generated translation
+units. See test_standard_marker_on_a_constructor_gets_a_caller_built_without_ltcg
+for constructor callers built without link-time code generation.
+
 Run pytest tests/test_standins.py. The tests inspect the generated source
 without compiling it.
 """
@@ -11,7 +16,7 @@ from standins import scan
 
 
 def test_scan_reads_markers_and_signatures():
-    marked = scan(SOURCE, 'src/crc.cpp')
+    marked = scan(SOURCE, 'src/base/crc.cpp')
     assert [(m.retail, m.name, m.returns, m.params) for m in marked] == [
         (0x163ba0, 'crc32_add_bytes', 'void', ['unsigned long *', 'void const *', 'long']),
         (0x163c00, 'crc32_build_table', 'void', ['unsigned long *']),
@@ -19,9 +24,9 @@ def test_scan_reads_markers_and_signatures():
     ]
 
 
-def tu(text=SOURCE, classes=()):
-    """Return the translation unit for the sample source and its known class names."""
-    return standins.tu_source('/abs/src/crc.cpp', scan(text, 'src/crc.cpp'), 'crc', classes)
+def tu():
+    """Return the translation unit generated for the sample source."""
+    return standins.tu_source('/abs/src/crc.cpp', scan(SOURCE, 'src/base/crc.cpp'), 'crc')
 
 
 def test_tu_includes_the_source_then_turns_inlining_off():
@@ -117,7 +122,7 @@ def test_tu_copy_constructs_classes_with_a_vtable():
 
 
 def test_outside_callees_are_game_functions_called_from_library_code():
-    rows = {0x10: {'owner': 'game', 'calls': '00000030'}, 0x20: {'owner': 'third:havok', 'calls': '00000010 00000040'},
+    rows = {0x10: {'owner': 'game', 'calls': '00000030'}, 0x20: {'owner': 'third:physics_library', 'calls': '00000010 00000040'},
             0x30: {'owner': 'game', 'calls': ''}, 0x40: {'owner': 'other:library', 'calls': ''}}
     assert standins.outside_callees(rows) == {0x10}
 
@@ -257,10 +262,10 @@ def test_class_names_come_from_declarations():
 
 
 def test_scan_reads_stub_markers():
-    (stub,) = scan(STUBS, 'src/stubs/havok.cpp')
+    (stub,) = scan(STUBS, 'src/stubs/physlib.cpp')
     assert (stub.retail, stub.name, stub.returns, stub.params, stub.stub) == (
-        0x2f0a40, 'hkVector4_length', 'real', ['real const *'], True)
-    assert not scan(SOURCE, 'src/crc.cpp')[0].stub
+        0x2f0a40, 'physlib_vector4_length', 'real', ['real const *'], True)
+    assert not scan(SOURCE, 'src/base/crc.cpp')[0].stub
 
 
 def test_deleting_marker_names_the_compilers_deleting_destructor():
@@ -308,14 +313,14 @@ def test_vcall_marker_names_the_compilers_thunk_and_gets_no_standin():
 
 
 def test_adjustor_marker_names_the_compilers_this_adjustor_thunk_and_gets_no_standin():
-    text = ('// @retail 0x278b30 adjustor c_object 8' + chr(10) +
-            '// @retail 0x1c58d0 adjustor c_havok_game_filter_view::havok_game_filter_destroy 0xc' + chr(10) +
-            '// @retail 0x1010' + chr(10) + 'void f(long a)' + chr(10) + '{' + chr(10) + '}' + chr(10))
+    text = ('// @retail 0x278b30 adjustor c_object 8\n'
+            '// @retail 0x1c58d0 adjustor c_physlib_game_filter_view::physlib_game_filter_destroy 0xc\n'
+            '// @retail 0x1010\nvoid f(long a)\n{\n}\n')
     deleting, method, f = scan(text, 'src/a.cpp')
     assert (deleting.retail, deleting.name, deleting.cls, deleting.kind, deleting.params, deleting.stub) == (
         0x278b30, "c_object::`deleting destructor'`adjustor{0x8}'", 'c_object', 'adjustor', [], False)
     assert (method.name, method.cls, method.kind) == (
-        "c_havok_game_filter_view::havok_game_filter_destroy`adjustor{0xc}'", 'c_havok_game_filter_view', 'adjustor')
+        "c_physlib_game_filter_view::physlib_game_filter_destroy`adjustor{0xc}'", 'c_physlib_game_filter_view', 'adjustor')
     tu = standins.tu_source('/abs/src/a.cpp', [deleting, method, f], 'a', {'c_object'}, {'c_object'})
     # Both adjustor markers reserve indices. Only c_object is in the
     # supplied set of polymorphic classes, so it gets a vtable stand-in.
@@ -326,7 +331,7 @@ def test_adjustor_marker_names_the_compilers_this_adjustor_thunk_and_gets_no_sta
 
 def test_adjustor_marker_is_not_for_stubs():
     with pytest.raises(SystemExit, match='"adjustor" marks'):
-        scan('// @stub 0x278b30 adjustor c_object 8' + chr(10), 'src/stubs/s.cpp')
+        scan('// @stub 0x278b30 adjustor c_object 8\n', 'src/stubs/s.cpp')
 
 
 def test_vcall_marker_is_not_for_stubs():
@@ -348,7 +353,7 @@ def test_vtable_standins_come_before_inlining_is_turned_off():
 
 
 def test_standin_names_number_each_sources_markers_in_order():
-    marked = [standins.Marked('src/ui.cpp', 0x10, 'a', 'void', []), standins.Marked('src/hud.cpp', 0x20, 'b', 'void', []),
+    marked = [standins.Marked('src/ui.cpp', 0x10, 'a', 'void', []), standins.Marked('src/menus_and_screens/hud/hud.cpp', 0x20, 'b', 'void', []),
               standins.Marked('src/ui.cpp', 0x30, 'c', 'void', [])]
-    assert standins.standin_names(marked) == {('src/ui.cpp', 0x10): 'standin_ui_0', ('src/hud.cpp', 0x20): 'standin_hud_0',
+    assert standins.standin_names(marked) == {('src/ui.cpp', 0x10): 'standin_ui_0', ('src/menus_and_screens/hud/hud.cpp', 0x20): 'standin_hud_0',
                                            ('src/ui.cpp', 0x30): 'standin_ui_1'}

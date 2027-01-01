@@ -4,7 +4,10 @@
       lists many; it looks for no memory left at the end, as the game ends the way the console's did, with everything still
       in use; it takes no signal stack of its own, as the runtime gives each thread one and takes it back (two owners would
       free one stack twice); and it keeps its own memory small, since the game, its fixed places and the checker's map of
-      the memory share the 4 GB of addresses a 32-bit program has.
+      the memory share the 4 GB of addresses a 32-bit program has. These options are for a start by hand. A run by run.py
+      gets its own through ASAN_OPTIONS and UBSAN_OPTIONS (ADDRESS_RUN and UNDEFINED_RUN there), so change both places.
+      The address checker's options here are those of ADDRESS_RUN and two more: allow_user_segv_handler and
+      print_stacktrace.
 
    2. The settings that say what of the game's own memory is marked.
 
@@ -70,8 +73,9 @@ static struct { uintptr_t start, end; } port_checks_regions[PORT_CHECKS_REGIONS]
 static int port_checks_region_count, port_checks_regions_lost;
 static volatile int port_checks_lock;
 
-/* the counts, said in the run's own output as they grow (each time one of them doubles, and at each of the first passes over
-   the whole state), so a run that is ended from outside has them to its last doubling */
+/* Writes the counts to the standard error in one line. "what" names what was counted last. The callers do so when a count
+   of theirs has doubled, and at each of the first passes over the whole state, so a run that is ended from outside has the
+   counts to its last doubling. heaps.c calls it for its blocks too, whose count is not in the line. */
 void port_checks_say(const char *what)
 {
 	fprintf(stderr, "port checks: %s: %lu pools marked (%lu outside the game state, %lu forgotten), %lu records "
@@ -117,10 +121,10 @@ void port_checks_settings(void)
 	port_checks_settings_read = 1;
 }
 
-/* the game state's memory: a pool in [start, start + size) is marked. The
-   block is new to the game, so nothing in it is closed and no pool is
-   known in it (the game makes its pools after it has the block). A test
-   names its own block with this */
+/* Notes where the game state's memory is: from here on a pool in
+   [start, start + size) is marked. Opens all of it, and forgets the pools and
+   heaps that were noted in the game state before. The block is new to the
+   game, which makes its pools after it has the block */
 void port_checks_state_memory(void *start, size_t size)
 {
 	port_checks_state_start = (uintptr_t)start;
@@ -166,8 +170,8 @@ int port_checks_followed(uintptr_t start, uintptr_t end)
 }
 
 /* [start, start + size) is handed out or given back: opened, and what was
-   marked in it is forgotten. The game state's own pools in it are marked
-   again by what they hold */
+   marked in it is forgotten. The game state's own pools, heaps and caches in
+   it are marked again by what they hold, unless a pass over them is going on */
 void port_checks_handed(uintptr_t start, size_t size)
 {
 	uintptr_t end = start + size;
@@ -178,19 +182,22 @@ void port_checks_handed(uintptr_t start, size_t size)
 	port_checks_heaps_handed(start, end);
 	port_checks_level_handed(start, end);
 	__asan_unpoison_memory_region((void *)start, size);
-	if (port_checks_state_end && start < port_checks_state_end && end > port_checks_state_start && !port_checks_whole)
+	if (port_checks_state_end && start < port_checks_state_end && end > port_checks_state_start && !port_checks_passes_running)
 	{
-		port_checks_whole++; /* as a pass over the state that ends at once */
-		port_checks_pools_by_content();
+		port_checks_passes_running++; /* as a pass over the state that ends at once */
+		port_checks_pass_end();
 	}
 }
 
-/* the console's call that every piece of its memory passes through when
-   the game hands it out (include/physical_memory_stages.h) */
+/* Opens the pages that [address, address + size) touches and forgets what was
+   marked in them, then makes the console's call, XPhysicalProtect. With all
+   marks turned off it only makes the call. Every piece of the console's memory
+   passes through that call when the game hands it out
+   (include/memory/physical_memory_stages.h) */
 void PORT_CHECKS_STD port_checks_new_owner(void *address, uint32_t size, uint32_t protection)
 {
 	uintptr_t start = (uintptr_t)address & ~(uintptr_t)(PORT_CHECKS_PAGE - 1);
-	uintptr_t end = ((uintptr_t)address + size + PORT_CHECKS_PAGE - 1) & ~(uintptr_t)(PORT_CHECKS_PAGE - 1);
+	uintptr_t end = port_checks_page_end((uintptr_t)address + size);
 	port_checks_settings();
 	if (port_checks_pool_mode || port_checks_cache_mode || port_checks_heaps_on || port_checks_level_on)
 		port_checks_handed(start, end - start);
@@ -204,7 +211,7 @@ void *PORT_CHECKS_STD port_checks_pages_new(void *address, uint32_t size, uint32
 	void *block = port_checks_real_pages_new(address, size, type, protection);
 	if (block && !address && size)
 	{
-		uintptr_t end = ((uintptr_t)block + size + PORT_CHECKS_PAGE - 1) & ~(uintptr_t)(PORT_CHECKS_PAGE - 1);
+		uintptr_t end = port_checks_page_end((uintptr_t)block + size);
 		__asan_unpoison_memory_region(block, end - (uintptr_t)block);
 		port_checks_take();
 		if (port_checks_region_count < PORT_CHECKS_REGIONS)

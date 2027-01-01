@@ -1,5 +1,7 @@
 /* port/graphics/graphics_shader_lod.c generates the fragment shader instructions that choose
-   each texture stage's mip level from the change in texture coordinates across a pixel. */
+   each texture stage's mip level from the change in texture coordinates across a pixel.
+   Each successive mip level halves the texture dimensions down to one texel.
+   Start with port_fragment_lods for the levels and coordinates that later reads use. */
 
 #define _GNU_SOURCE
 
@@ -15,11 +17,11 @@ static uint32_t port_shader_log2(struct port_spirv *s, uint32_t x)
 	uint32_t bits = port_unary(s, OP_BITCAST, s->t_int, x);
 	uint32_t exponent_bits = port_binary_int(s, OP_BITWISE_AND,
 		port_binary_int(s, OP_SHIFT_RIGHT_LOGICAL, bits,
-		port_const_i(s, 23)), port_const_i(s, 0xff));
+		port_const_bits(s, 23)), port_const_bits(s, 0xff));
 	uint32_t exponent = port_unary(s, OP_CONVERT_S_TO_F, s->t_float, port_binary_int(s, OP_ISUB, exponent_bits,
-		port_const_i(s, 127)));
+		port_const_bits(s, 127)));
 	uint32_t mantissa_bits = port_binary_int(s, OP_BITWISE_OR, port_binary_int(s, OP_BITWISE_AND, bits,
-		port_const_i(s, 0x7fffff)), port_const_i(s, 0x3f800000));
+		port_const_bits(s, 0x7fffff)), port_const_bits(s, 0x3f800000));
 	uint32_t x1 = port_sub(s, port_unary(s, OP_BITCAST, s->t_float, mantissa_bits), port_const_f(s, 1.0f));
 	static float const coefficients[6] = {
 		PORT_LOG2_P5, PORT_LOG2_P4, PORT_LOG2_P3, PORT_LOG2_P2, PORT_LOG2_P1, PORT_LOG2_P0 };
@@ -59,7 +61,8 @@ static uint32_t port_shader_stage_lod(struct port_fragment *f, DWORD stage, uint
 	return port_select(s, minified, mip, port_const_f(s, 0.0f));
 }
 
-/* rho is the squared change in texels per pixel. Halve its logarithm to get the level before bias. */
+/* Returns the ID of the stage's level of detail for rho, the squared change in texels per pixel.
+   Half the base 2 logarithm of rho is the level before the bias. */
 uint32_t port_shader_lod_of(struct port_fragment *f, DWORD stage, uint32_t rho)
 {
 	struct port_spirv *s = &f->s;
@@ -89,7 +92,8 @@ uint32_t port_shader_lod_of(struct port_fragment *f, DWORD stage, uint32_t rho)
 #define LOD_SEL(condition, a, b) port_select(s, (condition), (a), (b))
 #include "graphics_lod.h"
 
-/* Emit the same three products and two additions for the combiners as for level selection. */
+/* Emit the dot product of two vectors of three parts and return its ID. The combiners get it by the same three products and
+   two additions as the choice of a level. */
 uint32_t port_shader_dot3(struct port_spirv *s, uint32_t const a[3], uint32_t const b[3])
 {
 	return port_lods_dot3(s, a, b);
@@ -102,15 +106,15 @@ enum
 };
 
 /* Unpack one coordinate plane and emit its value and changes in x and y at the pixel.
-   The planes start at fragment input 10. Each stage has four planes of three
-   floats each. The floats run across four-component input vectors without padding. */
-static void port_shader_lod_value(struct port_fragment *f, DWORD stage, int component,
+   Each stage has four planes of three floats each. The floats run across four-component
+   input vectors without padding. */
+static void port_shader_coordinate_at_pixel(struct port_fragment *f, DWORD stage, int component,
 	uint32_t across, uint32_t down, uint32_t w, uint32_t value[3])
 {
 	int at = PORT_SHADER_STAGE_FLOATS * (int)stage + PORT_SHADER_PLANE_FLOATS * component, k;
 	uint32_t plane[PORT_SHADER_PLANE_FLOATS];
 	for (k = 0; k < PORT_SHADER_PLANE_FLOATS; k++)
-		plane[k] = f->loaded[PORT_SHADER_LOD_INPUT + (at + k) / 4][(at + k) % 4];
+		plane[k] = f->loaded[PORT_SHADER_LOD_PLANES_INPUT + (at + k) / 4][(at + k) % 4];
 	port_lods_value(&f->s, plane, across, down, w,
 		f->loaded[PORT_SHADER_W_INPUT][1], f->loaded[PORT_SHADER_W_INPUT][2], value);
 }
@@ -123,9 +127,9 @@ static uint32_t port_shader_pixel_lod(struct port_fragment *f, DWORD stage,
 {
 	struct port_spirv *s = &f->s;
 	uint32_t u[3], v[3], width, height, ux, vx, uy, vy, rho, lod;
-	uint32_t level = f->loaded[6][stage];
-	port_shader_lod_value(f, stage, 0, across, down, w, u);
-	port_shader_lod_value(f, stage, 1, across, down, w, v);
+	uint32_t level = f->loaded[PORT_SHADER_LODS_INPUT][stage];
+	port_shader_coordinate_at_pixel(f, stage, 0, across, down, w, u);
+	port_shader_coordinate_at_pixel(f, stage, 1, across, down, w, v);
 	width = port_shader_lod_number(f, stage, PORT_LOD_U_SCALE);
 	height = port_shader_lod_number(f, stage, PORT_LOD_V_SCALE);
 	ux = port_mul(s, u[1], width);
@@ -138,8 +142,10 @@ static uint32_t port_shader_pixel_lod(struct port_fragment *f, DWORD stage,
 }
 
 /* Initializes f->lods from the triangle and prepares coordinates for later texture reads.
-   If any stage in the flat mask has a negative level (-1), the shader computes a candidate
-   level for every flat stage at the pixel. Only stages with negative levels use their candidates.
+   own_coordinate_lods marks stages that choose a level from their own coordinates,
+   including volume reads and the coordinates before a bump displacement.
+   If any marked level is negative, compute candidates for all marked stages at the pixel.
+   Only stages with negative levels use their candidates.
    The others keep the triangle's levels. For the final OP_PHI, entry labels the block that
    skips this calculation.
 
@@ -151,24 +157,21 @@ void port_fragment_lods(struct port_fragment *f, uint32_t entry)
 	struct port_spirv *s = &f->s;
 	uint32_t const zero = port_const_f(s, 0.0f);
 	int c;
-	DWORD flat = 0, needs = key->program ? port_pixel_lookup_needs(key->modes, key->reads) : 0;
+	DWORD own_coordinate_lods = 0, needs = key->program ? port_pixel_lookup_needs(key->modes, key->reads) : 0;
 	uint32_t across = 0, down = 0, w = 0;
 	DWORD stage;
 	for (stage = 0; stage < PORT_TEXTURE_STAGES; stage++)
 	{
-		f->lods[stage] = f->loaded[6][stage];
+		f->lods[stage] = f->loaded[PORT_SHADER_LODS_INPUT][stage];
 		if (f->samplers[stage] && PORT_FIXED_SPREAD_OF(key->fixed[stage]) > 1)
 			needs |= 1u << stage;    /* (its level goes with its reads: port_shader_sample_spread) */
-		else if (f->samplers[stage] && !port_pixel_mode_looks_up(key->modes[stage]))
-			flat |= 1u << stage;
+		else if (f->samplers[stage] && !port_pixel_mode_uses_lookup_lod(key->modes[stage]))
+			own_coordinate_lods |= 1u << stage;
 	}
-	if (flat || needs)
+	if (own_coordinate_lods || needs)
 	{
 		uint32_t const *plane = f->loaded[PORT_SHADER_W_INPUT];
-		uint32_t place = port_load(s, s->t_vec4, f->frag_coord);
-		across = port_sub(s, port_sub(s, port_extract(s, place, 0), port_const_f(s, 0.5f)), plane[3]);
-		down = port_sub(s, port_sub(s, port_extract(s, place, 1), port_const_f(s, 0.5f)),
-			f->loaded[PORT_SHADER_ORIGIN_Y_INPUT][0]);
+		port_fragment_offsets(f, &across, &down);
 		/* Reuse w when the depth calculation has already evaluated this plane. */
 		w = f->w ? f->w : port_inverse(s, port_add(s,
 			port_add(s, plane[0], port_mul(s, plane[1], across)), port_mul(s, plane[2], down)));
@@ -181,33 +184,33 @@ void port_fragment_lods(struct port_fragment *f, uint32_t entry)
 		{
 			int k;
 			uint32_t value[3];
-			port_shader_lod_value(f, stage, c, across, down, w, value);
+			port_shader_coordinate_at_pixel(f, stage, c, across, down, w, value);
 			for (k = 0; k < 3; k++)
 				f->point[stage][k][c] = value[k];
 		}
 	}
-	if (flat)
+	if (own_coordinate_lods)
 	{
 		uint32_t worked = port_new_id(s), joined = port_new_id(s), any = 0, at_pixel[PORT_TEXTURE_STAGES];
 		for (stage = 0; stage < PORT_TEXTURE_STAGES; stage++)
-			if (flat & (1u << stage))
+			if (own_coordinate_lods & (1u << stage))
 			{
-				uint32_t marked = port_relation(s, OP_FLESS, f->loaded[6][stage], zero);
+				uint32_t marked = port_relation(s, OP_FLESS, f->loaded[PORT_SHADER_LODS_INPUT][stage], zero);
 				any = any ? port_binary_bool(s, OP_OR, any, marked) : marked;
 			}
 		PORT_OP(s, &s->code, OP_MERGE, joined, 0);
 		PORT_OP(s, &s->code, OP_BRANCH_IF, any, worked, joined);
 		PORT_OP(s, &s->code, OP_LABEL, worked);
 		for (stage = 0; stage < PORT_TEXTURE_STAGES; stage++)
-			if (flat & (1u << stage))
+			if (own_coordinate_lods & (1u << stage))
 				at_pixel[stage] = port_shader_pixel_lod(f, stage, across, down, w);
 		PORT_OP(s, &s->code, OP_BRANCH, joined);
 		PORT_OP(s, &s->code, OP_LABEL, joined);
 		for (stage = 0; stage < PORT_TEXTURE_STAGES; stage++)
-			if (flat & (1u << stage))
+			if (own_coordinate_lods & (1u << stage))
 			{
 				f->lods[stage] = port_new_id(s);
-				PORT_OP(s, &s->code, OP_PHI, s->t_float, f->lods[stage], at_pixel[stage], worked, f->loaded[6][stage],
+				PORT_OP(s, &s->code, OP_PHI, s->t_float, f->lods[stage], at_pixel[stage], worked, f->loaded[PORT_SHADER_LODS_INPUT][stage],
 					entry);
 			}
 	}
@@ -220,8 +223,10 @@ void port_shader_cube_place(struct port_spirv *s, uint32_t const direction[3], u
 	port_lods_cube_place(s, direction, &place[2], &place[0], &place[1], valid);
 }
 
-/* the level of detail of a read whose place is worked out at the pixel
-   (graphics_pixel.c's port_lookup_lod) */
+/* Return the ID of the level of detail for a cube map or a read at dot products,
+   as port_lookup_lod does in graphics_pixel.c. Use the coordinate changes in
+   f->point and the vectors used in the dot products to measure the change
+   in the lookup position. The light shader keeps the stage's existing level. */
 uint32_t port_shader_lookup_lod(struct port_fragment *f, DWORD stage, DWORD mode,
 	uint32_t const vectors[PORT_TEXTURE_STAGES][3])
 {

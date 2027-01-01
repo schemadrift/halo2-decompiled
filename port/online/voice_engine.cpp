@@ -13,20 +13,19 @@
    is the engine's running number for the port, which comes round at 256. The
    other nine are the headset's (PORT_VOICE_HEADSET_SIZE). The game supplies no
    sequence number of its own. voice_channel_write_entries (0x55c40) puts only
-   a radio flag and, for relay through the host, a two-byte destination mask
+   a radio flag and, for packets to the relay, a two-byte destination mask
    before each frame. */
 
 #ifdef PORT_ONLINE_NATIVE
 
 #include "online_native.h"
+#include "voice_codec.h"
 
 /* ---- the numbers the engine goes by ---- */
 
 /* the most talkers of other PCs: the game's lists of them have room for 30 ids
    (voice_xhv_has_remote_talker 0x55130) */
 const int port_voice_remote_room = 30;
-/* so long after its last frame a talker still counts as talking */
-const unsigned int port_voice_talking_milliseconds = 250;
 /* the most frames of a port that go to the game in one DoWork. The game's queue
    for a channel holds 15 between two sends and empties itself at the 16th
    (voice_channel_add_packet 0x55b40) */
@@ -43,13 +42,10 @@ const unsigned int port_voice_wait_milliseconds = 200;
 /* Stop waiting sooner if the active talk has fewer than this many
    milliseconds left to play. */
 const int port_voice_left_least = 60;
-/* the first frame after a pause longer than this begins a new run, */
+/* A pause in arrivals and a jump in frame numbers are separate cases. */
 const unsigned int port_voice_silence_milliseconds = 500;
-/* and so does one whose number is this far from the expected one, unless the game
-   names another distance */
-const int port_voice_sync_default = 32;
-/* port_voice_take measures the distance as a signed byte, from -128 to 127. */
-const DWORD port_voice_half_sequence_range = 256 / 2;
+const int port_voice_sync_range = 500 / PORT_VOICE_FRAME_MILLISECONDS;
+const DWORD port_voice_default_sync_threshold = 32;
 
 /* A datagram holds about 46 frames, and each costs the host's decoder its time,
    as does each number that is given up. So a talker has no more played than one
@@ -57,6 +53,10 @@ const DWORD port_voice_half_sequence_range = 256 / 2;
    seconds, more than the headset would still play after a long stop of the
    game */
 const unsigned int port_voice_burst = 512;
+/* The earpiece waits for six frames before a talk begins to play, and keeps 40
+   at most (port_voice_lead_least and EAR_QUEUE_BLOCKS, voice_sound.c). */
+const unsigned int port_voice_lead_milliseconds = 6 * PORT_VOICE_FRAME_MILLISECONDS;
+const unsigned int port_voice_queue_milliseconds = 40 * PORT_VOICE_FRAME_MILLISECONDS;
 
 /* a message's file: the format word that names the port's own frames, and the
    bytes in front of the first one */
@@ -101,10 +101,12 @@ struct port_voice_remote
 {
 	bool used;
 	bool heard;                /* a frame has come since it was registered */
-	bool running;              /* next is the number the engine expects */
-	unsigned char next;
+	unsigned char next;        /* expected frame number once heard is true */
 	XUID xuid;
-	unsigned int last_frame;   /* the host's clock at its last frame */
+	unsigned int last_frame;   /* the host's clock at the last arrival, even a discarded one */
+	DWORD arrivals_out_of_step; /* consecutive arrivals outside port_voice_sync_range */
+	bool talking;              /* decoded speech may still be heard, until speech_ends */
+	unsigned int speech_ends;  /* when the last decoded frame has been heard (port_voice_speech_goes_on) */
 	port_allowance played;     /* its frames and the numbers given up (port_voice_burst) */
 	int held;                  /* frames that wait for an earlier one */
 	bool waiting[port_voice_hold];   /* by number, modulo port_voice_hold */
@@ -117,8 +119,8 @@ struct port_voice_remote
 struct port_voice_state
 {
 	ITitleXHV *callback;
-	DWORD remote_room;
-	int sync;
+	DWORD remote_limit;        /* the most remote talkers the game asked for, up to port_voice_remote_room */
+	DWORD sync_threshold;      /* how many out-of-sync frames to discard before starting over */
 	port_voice_local local[PORT_VOICE_PORTS];
 	port_voice_remote remote[port_voice_remote_room];
 };
@@ -137,8 +139,8 @@ static port_voice_remote *port_voice_find(const XUID *xuid)
 }
 
 /* ---- the order of a remote talker's frames ----
-   With three machines or more the game sends some members a talker's frames
-   itself and leaves others to the host to relay, so a few come after later ones
+   With three machines or more the game can send some members a talker's frames
+   itself and leave others to a relay, so a few come after later ones
    (measured with three and four machines: up to 7 numbers and 84 ms behind, the
    time of one of the game's sends, about 12 a second). So the engine keeps for
    each talker the number that is played next.
@@ -153,19 +155,38 @@ static port_voice_remote *port_voice_find(const XUID *xuid)
      port_voice_left_least milliseconds left. It tells the host side
      about each missing number within the talker's allowance.
    - A frame whose place has gone is dropped.
-   - The first frame, the first after port_voice_silence_milliseconds without
-     one, and one too far from the expected number begin a new run. Numbers do
-     jump: a talker's game sends a listener only the frames meant for it, in a
-     map by proximity, radio or the rules for dead players. The game says how far is too far
-     (dwOutOfSyncThreshold, 32 from voice_xhv_get_runtime_parameters 0x55780);
-     that the number means this is the port's reading of it. */
+   - The first frame and the first after a long pause begin a new run.
+     The console also starts over after more than dwOutOfSyncThreshold
+     consecutive frames over 500 ms early or late. The game sets the count
+     to 32 in voice_xhv_get_runtime_parameters. */
+
+/* The game sends about four frames in one packet, twelve times a second, and
+   the engine decodes them at once. The console's sound chip took 20 ms for each,
+   so its library could say that a player talks for 20 ms after a decoded frame.
+   Here that would switch the mark beside the name off between two packets. So
+   the talk lasts until the last decoded frame has been heard. The first one is
+   heard after port_voice_lead_milliseconds, and the others follow it. */
+static void port_voice_speech_goes_on(port_voice_remote *entry)
+{
+	unsigned int now = port_net_milliseconds();
+	if (!entry->talking || (int)(entry->speech_ends - now) <= 0)
+		entry->speech_ends = now + port_voice_lead_milliseconds;
+	entry->speech_ends += PORT_VOICE_FRAME_MILLISECONDS;
+	if (entry->speech_ends - now > port_voice_queue_milliseconds)
+		entry->speech_ends = now + port_voice_queue_milliseconds;
+	entry->talking = true;
+}
 
 /* one frame goes out to be played, unless the talker has had its share
    (port_voice_burst); frame NULL: the number was given up */
 static void port_voice_out(port_voice_remote *entry, const unsigned char *frame)
 {
 	if (port_allowed(&entry->played, port_voice_burst, PORT_VOICE_FRAME_MILLISECONDS))
+	{
 		port_voice_play((unsigned int)entry->xuid.qwUserID, frame);
+		if (frame)
+			port_voice_speech_goes_on(entry);
+	}
 }
 
 /* whether the frame of the next number is there, and waits */
@@ -247,11 +268,21 @@ static void port_voice_wait_out(port_voice_remote *entry, unsigned int now)
 static void port_voice_take(port_voice_remote *entry, unsigned char number, const unsigned char *frame, unsigned int now)
 {
 	int distance = (signed char)(unsigned char)(number - entry->next);
-	if (!entry->running || now - entry->last_frame > port_voice_silence_milliseconds ||
-		distance >= port_voice.sync || -distance >= port_voice.sync)
+	bool restart = !entry->heard || now - entry->last_frame > port_voice_silence_milliseconds;
+	if (!restart && (distance > port_voice_sync_range || distance < -port_voice_sync_range))
+	{
+		if (entry->arrivals_out_of_step < port_voice.sync_threshold)
+		{
+			entry->arrivals_out_of_step++;
+			entry->order.late++;
+			return;
+		}
+		restart = true;
+	}
+	entry->arrivals_out_of_step = 0;
+	if (restart)
 	{
 		port_voice_drain(entry);
-		entry->running = true;
 		entry->next = number;
 		entry->order.runs++;
 		distance = 0;
@@ -307,7 +338,8 @@ static void port_voice_take(port_voice_remote *entry, unsigned char number, cons
    chunk names the port's own format, and a data chunk has the headset's frames of
    nine bytes, one for every 20 ms.
 
-   Playing. DoWork hands a buffer's frames to the host side, one every 20 ms, for
+   Playing. DoWork hands the host side all frames due so far. The first is due
+   at the start and another every 20 ms. The frames are for
    the port's headset, or for the speakers when the game forces it
    (voice_play_voice_mail 0x538e0: the player chose them or cannot talk).
    The engine calls VoiceMailStopped (0x55680) when playback ends, when
@@ -350,7 +382,10 @@ static void port_voice_mail_finish(DWORD port)
    with *frames pointing into the caller's buffer and *count set to the
    number of complete frames. If the data chunk extends past the buffer,
    only the complete frames in the buffer count. Returns false for
-   another format or if it cannot find the data chunk. */
+   another format or if it cannot find the data chunk.
+   Each chunk starts with 8 bytes for its name and size. The fmt chunk
+   starts at 12, so its fields begin at 20. If a chunk has an odd number
+   of data bytes, skip one padding byte before the next chunk. */
 static bool port_voice_mail_read(const BYTE *data, DWORD size, const BYTE **frames, DWORD *count)
 {
 	if (size < port_voice_mail_header || memcmp(data, "RIFF", 4) || memcmp(data + 8, "WAVE", 4) || memcmp(data + 12, "fmt ", 4))
@@ -414,22 +449,24 @@ extern "C" int PORT_NET_CALL port_voice_order_of(unsigned int talker, port_voice
 	return 0;
 }
 
-/* making the one engine again clears its state */
+/* Gives the game the one engine, and always succeeds. Making it again clears its
+   state and turns off every port's voice mask.
+   The game supplies the talker limit and how many consecutive frames
+   outside the 500 ms range to tolerate. */
 HRESULT __stdcall XHVEngineCreate(XHV_RUNTIME_PARAMS *parameters, XHVEngine **engine)
 {
 	memset(&port_voice, 0, sizeof(port_voice));
-	port_voice.sync = port_voice_sync_default;
+	port_voice.sync_threshold = port_voice_default_sync_threshold;
 	for (int port = 0; port < PORT_VOICE_PORTS; port++)
 		port_voice_mask(port, XHV_VOICE_MASK_PARAM_DISABLED, XHV_VOICE_MASK_PARAM_DISABLED);
 	if (parameters)
 	{
-		port_voice.remote_room = parameters->dwMaxRemoteTalkers;
-		if (parameters->dwOutOfSyncThreshold >= (DWORD)port_voice_hold &&
-			parameters->dwOutOfSyncThreshold <= port_voice_half_sequence_range)
-			port_voice.sync = (int)parameters->dwOutOfSyncThreshold;
+		port_voice.remote_limit = parameters->dwMaxRemoteTalkers;
+		if (parameters->dwOutOfSyncThreshold)
+			port_voice.sync_threshold = parameters->dwOutOfSyncThreshold;
 	}
-	if (port_voice.remote_room > (DWORD)port_voice_remote_room)
-		port_voice.remote_room = port_voice_remote_room;
+	if (port_voice.remote_limit > (DWORD)port_voice_remote_room)
+		port_voice.remote_limit = port_voice_remote_room;
 	*engine = &port_voice_engine;
 	return S_OK;
 }
@@ -437,7 +474,7 @@ HRESULT __stdcall XHVEngineCreate(XHV_RUNTIME_PARAMS *parameters, XHVEngine **en
 /* Accepts every processing mode and ignores it.
    The modes are pointers from the game's g_voice_processing_mode_table.
    Each points to an object in the console's library. A build from source
-   leaves the table empty (src/view_limits.cpp). The game itself drops
+   leaves the table empty (src/cameras/view_limits.cpp). The game itself drops
    the frames of a player whose voice is off or not allowed
    (voice_send_local_chat_data 0x53a20). */
 HRESULT __stdcall XHVEngine::EnableProcessingMode(XHV_PROCESSING_MODE mode) { (void)mode; return S_OK; }
@@ -458,8 +495,10 @@ HRESULT __stdcall XHVEngine::SetMaxPlaybackStreamsCount(DWORD count)
 /* ---- this PC's ports ----
    A port with a headset reports "inserted". The game reads that once, as it makes
    the engine, and hears of a later change by CommunicatorStatusUpdate (0x555b0),
-   which DoWork calls. It then marks the port's player as one that can talk
-   (voice_port_can_talk 0x536b0) and tells the other machines. */
+   which DoWork calls. While chat is enabled, the game marks the port's player
+   as able to talk if a headset is present, voice output is on and the account
+   allows voice (voice_port_can_talk 0x536b0). It shares the flags through
+   the player's session record. */
 
 HRESULT __stdcall XHVEngine::RegisterLocalTalker(DWORD port)
 {
@@ -528,7 +567,7 @@ HRESULT __stdcall XHVEngine::RegisterRemoteTalker(XUID xuid)
 		else if (!free_entry)
 			free_entry = &port_voice.remote[i];
 	}
-	if (!free_entry || used >= port_voice.remote_room)
+	if (!free_entry || used >= port_voice.remote_limit)
 		return E_FAIL;
 	memset(free_entry, 0, sizeof(*free_entry));
 	free_entry->used = true;
@@ -549,15 +588,16 @@ HRESULT __stdcall XHVEngine::UnregisterRemoteTalker(XUID xuid)
 BOOL __stdcall XHVEngine::IsTalking(XUID xuid)
 {
 	port_voice_remote *entry = port_voice_find(&xuid);
-	return entry && entry->heard &&
-		port_net_milliseconds() - entry->last_frame <= port_voice_talking_milliseconds;
+	if (entry && entry->talking && (int)(entry->speech_ends - port_net_milliseconds()) <= 0)
+		entry->talking = false;
+	return entry && entry->talking;
 }
 
 HRESULT __stdcall XHVEngine::SetVoiceMask(DWORD port, const XHV_VOICE_MASK *mask)
 {
 	if (port >= PORT_VOICE_PORTS || !mask)
 		return E_FAIL;
-	port_voice_mask((int)port, mask->fPitchScale, mask->fWhisperValue);
+	port_voice_mask((int)port, mask->fSpecEnergyWeight, port_voice_source(mask->fPitchScale, mask->fWhisperValue));
 	return S_OK;
 }
 
@@ -663,9 +703,10 @@ HRESULT __stdcall XHVEngine::VoiceMailStop(DWORD port)
 	return S_OK;
 }
 
-/* one frame of the game: what the headsets have goes to the game or into a
-   message, messages are played on or ended, and the talkers' frames that have
-   waited long enough are played */
+/* Processes one network update. Reports headset changes and sends captured
+   frames to the game or records them in a voice message. Advances voice mail
+   playback and ends recordings that reach their limit. Releases remote
+   frames when playback runs low or the wait for missing frames expires. */
 HRESULT __stdcall XHVEngine::DoWork(void)
 {
 	unsigned int now = port_net_milliseconds();

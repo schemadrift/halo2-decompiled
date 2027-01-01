@@ -13,11 +13,12 @@ If neither comparison settles the order, compare each product's first factor wit
 second factor. A product ranks higher if at least one of these comparisons favors it and
 neither favors the other product.
 
-Move t1 to the end only if t3 ranks above t1. Further rules depend on the products.
+For three products, move t1 to the end only if t3 ranks above t1. Further rules depend on the products.
 
 - For squares, keep the original order if all the values come from memory after optimization.
-  Before optimization, also keep it if the source reads every value through a pointer and the function
-  is not marked for inlining. The console reads these values again even when clang reuses a stored result.
+  Before optimization, also keep it if the source reads every value at a constant offset from a loaded
+  pointer and the function is not marked for inlining. The console reads these values again even when clang
+  reuses a stored result.
   In an inline function, a pointer can refer to a local variable of the caller.
 - For other products, keep the original order if t2 ranks above t3.
   Also keep it if the first factors of t1 and t2 come through one pointer in descending offset order,
@@ -34,9 +35,10 @@ Two temporary flags carry information across optimization.
 
 - SQUARE marks the first product and the additions of a sum of squares. After inlining,
   after() can tell whether the values still come from memory.
-- READS_FIELD marks arithmetic with exactly one operand read through a pointer. The optimiser
-  can replace a field read with a value stored earlier. float_rules/on_the_unit.py uses the mark to
-  recognize it.
+- READS_FIELD marks the game's float additions, subtractions and multiplications with exactly one
+  operand read at a constant offset from a loaded pointer. Only functions with a floating-point
+  addition that the pass treats as non-inline get this mark. The optimizer can replace a field read
+  with a value stored earlier. float_rules/on_the_unit.py uses the mark to recognize it.
 
 without_marks() removes both flags before code generation.
 
@@ -44,8 +46,9 @@ These rules reproduce the console compiler's order in about 19 out of 20 sums in
 
 import re
 import sys
+from typing import NamedTuple, Optional
 
-# A pointer or a value is followed back through at most so many steps. Behind that it counts as a value of its own.
+# Trace a pointer or value back this many steps at most. At the limit, use its name or number.
 MAX_LOOKUP_DEPTH = 20
 
 # clang's flags on a float instruction. OWN is on the arithmetic of the game's own lines (compat/msvc.h). The other two mean
@@ -55,12 +58,13 @@ SQUARE, READS_FIELD = "afn", "arcp"
 
 # LLVM's text: the name of a value, a name or a number, and the lines that are looked at.
 # The groups of STEP: the value, the operation, its flags, the two operands and the rest of the line.
-# The groups of READER: the line up to its flags, the line from there on, and in that the two operands.
-NAME = r'%(?:"[^"]*"|[-\w$.]+)'
+# The groups of READER: the line up to and with its flags, the line from "float" on, and in that the two operands.
+IDENTIFIER = r'(?:"[^"]*"|[-\w$.]+)'
+NAME = '%' + IDENTIFIER
 VALUE = r'(?:%s|[-+.\w]+)' % NAME
 FLAGS = r'(?:(?:nnan|ninf|nsz|arcp|contract|afn|reassoc|fast) )*'
 STEP = re.compile(r'^  (%s) = (fadd|fmul) (%s)float (%s), (%s)(.*)$' % (NAME, FLAGS, VALUE, VALUE))
-LOAD = re.compile(r'^  (%s) = load (?:volatile )?[^,]+, ptr (%s|@(?:"[^"]*"|[-\w$.]+))' % (NAME, NAME))
+LOAD = re.compile(r'^  (%s) = load (?:volatile )?[^,]+, ptr (%s|@%s)' % (NAME, NAME, IDENTIFIER))
 PLACE = re.compile(r'^  (%s) = getelementptr (?:inbounds |nuw |nusw )*(.*)$' % NAME)
 ANY = re.compile(r'^  (%s) = ' % NAME)
 STORE = re.compile(r'^  store (?:volatile )?[^,]+, ptr (%s)' % NAME)
@@ -68,9 +72,18 @@ READER = re.compile(r'^(  %s = (?:fadd|fsub|fmul) %s)(float (%s), (%s).*)$' % (N
 FLAGGED = re.compile(r'^(  %s = f(?:add|sub|mul) )(%s)' % (NAME, FLAGS), re.M)
 # The attributes of functions marked for inlining
 INLINE = re.compile(r'^attributes (#\d+) = \{[^}]*\b(?:alwaysinline|inlinehint)\b', re.M)
-TYPE = re.compile(r'^(%(?:"[^"]*"|[-\w$.]+)) = type (.*)$', re.M)
+TYPE = re.compile(r'^(%s) = type (.*)$' % NAME, re.M)
 # One word or bracket of a type
-PIECE = re.compile(r'\s*(<\{|\}>|[{}\[\],]|x(?=\s)|%(?:"[^"]*"|[-\w$.]+)|[\w.]+)')
+PIECE = re.compile(r'\s*(<\{|\}>|[{}\[\],]|x(?=\s)|%s|[\w.]+)' % NAME)
+
+
+class Layout(NamedTuple):
+    """Size and alignment in bytes, plus the fields of a struct or the element of an array."""
+    size: int
+    alignment: int
+    offsets: Optional[list] = None
+    members: Optional[list] = None
+    element: Optional["Layout"] = None
 
 
 class Types:
@@ -87,51 +100,55 @@ class Types:
 
     def read(self, text, at=0):
         """Parse a type at position at and return its layout and the next position.
-        A layout holds the size, alignment, member offsets and member layouts.
-        For arrays the last two entries are the element stride and element layout."""
+        The size includes trailing padding so it also gives the stride in an array."""
         m = PIECE.match(text, at)
         word, at = m.group(1), m.end()
         if word in self.SIZES:
-            return self.SIZES[word] + (None, None), at
+            return Layout(*self.SIZES[word]), at
         if word.startswith("%"):
             if word not in self.known:
                 self.known[word] = self.read(self.texts[word])[0]
             return self.known[word], at
         if word == "[":
             count = PIECE.match(text, at)
-            one, at = self.read(text, PIECE.match(text, count.end()).end())      # (behind the count stands an x)
-            return (one[0] * int(count.group(1)), one[1], one[0], one), PIECE.match(text, at).end()
+            element, at = self.read(text, PIECE.match(text, count.end()).end())      # skip the x after the count
+            size = element.size * int(count.group(1))
+            return Layout(size, element.alignment, element=element), PIECE.match(text, at).end()
         if word in ("{", "<{"):                 # (<{ is a struct without gaps)
-            places, members, size, most = [], [], 0, 1
+            offsets, members, size, alignment = [], [], 0, 1
             while True:
                 m = PIECE.match(text, at)
                 if m.group(1) in ("}", "}>"):
                     break
-                one, at = self.read(text, m.end() if m.group(1) == "," else at)
-                align = 1 if word == "<{" else one[1]
+                member, at = self.read(text, m.end() if m.group(1) == "," else at)
+                align = 1 if word == "<{" else member.alignment
                 size += -size % align
-                places.append(size)
-                members.append(one)
-                size, most = size + one[0], max(most, align)
-            return (size + -size % most, most, places, members), m.end()
+                offsets.append(size)
+                members.append(member)
+                size += member.size
+                alignment = max(alignment, align)
+            size += -size % alignment
+            return Layout(size, alignment, offsets, members), m.end()
         raise ValueError(word)          # (a vector: no float of the game's own lines lies in one)
 
     def place(self, words):
         """Split a getelementptr address into its base pointer, constant byte offset
         and a list of (variable index, stride in bytes) pairs."""
-        kind, at = self.read(words)
+        layout, at = self.read(words)
         parts = [p.strip() for p in words[at:].lstrip(" ,").split(",")]
         parts = [p for p in parts if p and not p.startswith(("align", "!"))]
         pointer, distance, variable_indices = parts[0].split()[-1], 0, []
         for i, part in enumerate(parts[1:]):
             number = part.split()[-1]
-            if i == 0:
-                step = kind[0]
-            elif isinstance(kind[2], list):
-                distance, kind = distance + kind[2][int(number)], kind[3][int(number)]
+            # The first index steps over whole objects. Later indices select fields or array elements.
+            if i and layout.offsets is not None:
+                index = int(number)
+                distance += layout.offsets[index]
+                layout = layout.members[index]
                 continue
-            else:
-                step, kind = kind[2], kind[3]
+            if i:
+                layout = layout.element
+            step = layout.size
             if re.fullmatch(r"-?\d+", number):
                 distance += int(number) * step
             else:
@@ -188,8 +205,9 @@ class Body:
         return self.what(pointer, depth + 1), 0
 
     def what(self, value, depth=0):
-        """Return a value as what it is read from, so that two reads of one variable are the same. Look through a change of
-        width. A value that is not read from memory stands for itself."""
+        """Return what a value is read from, so that two reads of one variable are the same. A value read from memory gives
+        ("read", base, offset), with the base and the offset of where(). Any other value gives its own name or number.
+        Look through a change of width."""
         line = self.text(value)
         m = LOAD.match(line)
         if m and depth < MAX_LOOKUP_DEPTH:
@@ -220,12 +238,14 @@ class Body:
         return True in crosswise and False not in crosswise
 
     def reads_field(self, value):
-        """Whether a value is read through a pointer."""
+        """Whether a value is loaded through a pointer that was itself loaded, at a constant distance from it."""
         m = LOAD.match(self.text(value))
         return bool(m and self.where(m.group(2))[0][0] == "read")
 
     def ranks_last(self, steps):
-        """Whether the last of these products ranks above the first, and in a longer sum each above the one before it."""
+        """Return whether the products meet the ranking rule for reordering.
+        For three products, the third must rank above the first.
+        For a longer sum, each product after the first must rank above its predecessor."""
         if len(steps) > 3:
             return all(self.above(b, a) for a, b in zip(steps, steps[1:]))
         return self.above(steps[2], steps[0])
@@ -237,7 +257,7 @@ class Body:
             self.at_changed(first.group(4)) or self.at_changed(first.group(5))
 
     def behind_one_pointer(self, a, b):
-        """Whether the first factors of two products lie behind one pointer, that of a further on."""
+        """Are both first factors read through the same pointer, with a at a higher offset than b?"""
         return self.reads_field(a.group(4)) and bool(self.higher(a.group(4), b.group(4)))
 
     def at_changed(self, value):
@@ -293,11 +313,11 @@ def with_mark(line):
 
 
 def without_marks(text):
-    """Take SQUARE and READS_FIELD from every float instruction."""
+    """Take SQUARE and READS_FIELD from floating-point additions, subtractions and multiplications."""
     return FLAGGED.sub(lambda m: m.group(1) + m.group(2).replace(SQUARE + " ", "").replace(READS_FIELD + " ", ""), text)
 
 
-def last_is_first(lines, additions, products):
+def add_last_pair_first(lines, additions, products):
     """Rewrite (first + second) + third as (second + third) + first, and a longer sum in the same way: from its last two
     products back to its first. additions has the indices of the lines, the innermost first. All move to the place of the
     last one, where every product has been made."""
@@ -363,7 +383,7 @@ def before(text):
                     for k in [body.line[products[0]]] + additions:
                         lines[k] = with_mark(lines[k])
             elif body.ranks_last(steps) and not body.begins_with_the_first(steps):
-                last_is_first(lines, additions, products)
+                add_last_pair_first(lines, additions, products)
 
     return functions(text, work)
 
@@ -405,7 +425,7 @@ def after(text):
                 continue
             whole_text = "\n".join(line for line in lines if line)
             if all(times_named(value, whole_text) == NAMED_IN_ONE_SUM for value in additions[:-1]):
-                last_is_first(lines, [at[value] for value in additions], products)
+                add_last_pair_first(lines, [at[value] for value in additions], products)
 
     return functions(text, work)
 

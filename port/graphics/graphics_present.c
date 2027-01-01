@@ -14,10 +14,18 @@
 
 #include "graphics_present.h"
 #include "graphics_vulkan.h"
+#include "graphics_look.h"
 #include "graphics_frames.h"
 #include "graphics_second.h"
 #include "graphics_time.h"
 #include "../window/window.h"
+#ifdef PORT_ANDROID_APP
+#include "../android/host/screen.h"
+#include "../window/window_backend.h"
+
+int port_android_direct_picture(void);
+int port_vulkan_direct(struct port_target const *target, D3DGAMMARAMP const *curve);
+#endif
 
 /* ---- the back buffer and the depth buffer ---- */
 
@@ -83,7 +91,8 @@ char const *port_backend_name(void)
 /* the gamma ramp (D3DDevice_SetGammaRamp) works on the picture that is
    shown, never on the back buffer's memory. The window and the frame file
    can be handed a frame a few presents late, so each present keeps the ramp
-   it was made with, by its number (port_gamma_present) */
+   it was made with, by its number (port_gamma_present). bent is 1 if the
+   game set a ramp that changes at least one channel value */
 enum { PORT_GAMMA_KEPT = 64 };
 static struct { int bent; D3DGAMMARAMP ramp; } port_gamma_kept[PORT_GAMMA_KEPT];
 
@@ -117,7 +126,7 @@ void port_gamma_row(D3DGAMMARAMP const *ramp, unsigned char *to, unsigned char c
 }
 
 /* Return 1 if the buffer can hold BYTES, keeping the old buffer and capacity on failure. */
-static int port_grow_pixels(unsigned char **pixels, size_t *room, size_t bytes)
+int port_grow_pixels(unsigned char **pixels, size_t *room, size_t bytes)
 {
 	unsigned char *more;
 	if (bytes <= *room)
@@ -156,21 +165,31 @@ static void const *port_gamma_picture(void const *pixels, DWORD width, DWORD hei
    copy here. The window shows only the device's two linear 32-bit color formats (the back buffer's) and never fails
    the caller. */
 
-/* the window's last answer (port_window_wanted), -1 before the first question. The draws and push runs come to it
-   tens of thousands of times a second. When the window was not wanted (off, failed or closed) they leave the call
-   out: a window opens only at a present (port_window_present) */
+/* The last result of port_window_wanted, or -1 before the first call. port_target_window_answer reads it to decide
+   whether to let the window take its waiting events (port_window_answer). The draws and push runs come there tens of
+   thousands of times a second. When the window was not wanted (off, failed or closed) that call is left out: a window
+   opens only at a present (port_window_present) */
 static int port_window_answering = -1;
 static unsigned long long port_window_answer_counts[2];   /* calls made, left out */
+
+static int port_window_last_wanted(void)
+{
+	return __atomic_load_n(&port_window_answering, __ATOMIC_RELAXED);
+}
 
 void port_target_window_answer(void)
 {
 	/* (the window is the game's thread's) */
 	if (port_second_here())
 		return;
-	if (port_window_answering < 0)
-		port_window_answering = port_window_wanted();
-	port_window_answer_counts[!port_window_answering]++;
-	if (port_window_answering)
+	int answering = port_window_last_wanted();
+	if (answering < 0)
+	{
+		answering = port_window_wanted();
+		__atomic_store_n(&port_window_answering, answering, __ATOMIC_RELAXED);
+	}
+	port_window_answer_counts[!answering]++;
+	if (answering)
 		port_window_answer();
 }
 
@@ -180,17 +199,108 @@ void port_target_window_answer_counts(unsigned long long counts[2])
 	counts[1] = port_window_answer_counts[1];
 }
 
+struct port_window_delivery
+{
+	void const *pixels;
+	DWORD width, height, pitch, format;
+	int shown;
+#ifdef PORT_ANDROID_APP
+	D3DGAMMARAMP const *curve;
+#endif
+};
+
+#ifdef PORT_ANDROID_APP
+/* Only the first visible picture and a window capture need corrected
+   rows after the upload. Otherwise lend the window the saved curve. */
+static int port_window_lend_curve(struct port_window_delivery *picture, unsigned long frame)
+{
+	static unsigned long capture;
+	static int asked;
+	if (!asked)
+	{
+		char const *path = getenv("HALO2_PORT_WINDOW_FRAME_FILE");
+		if (path && *path)
+			capture = port_frame_requested_number();
+		asked = 1;
+	}
+	if (frame == capture || port_android_waiting_for_picture())
+		return 0;
+	picture->curve = port_gamma_of(frame);
+	return 1;
+}
+
+static void port_window_deliver(void *argument)
+{
+	struct port_window_delivery *p = argument;
+	if (p->curve)
+	{
+		struct port_curve const curve = {p->curve->blue, p->curve->green, p->curve->red};
+		p->shown = port_android_present(p->pixels, p->width, p->height, p->pitch, p->format, &curve);
+		return;
+	}
+	p->shown = port_window_present(p->pixels, p->width, p->height, p->pitch, p->format);
+}
+
+/* The app keeps window lines in its report. Count only pictures the
+   window accepted, including uploads before the first visible frame. */
+static void port_window_route(int direct)
+{
+	static unsigned long shown[2];
+	static int last = -1;
+	shown[direct]++;
+	if (last != direct || (shown[0] + shown[1]) % 600 == 0)
+		fprintf(stderr, "window: showing pictures, %lu uploaded, %lu direct\n", shown[0], shown[1]);
+	last = direct;
+}
+
+static void port_window_uploaded(struct port_window_delivery const *picture, unsigned long frame)
+{
+	port_window_route(0);
+	port_android_shown(frame, picture->pixels, picture->width, picture->height, picture->pitch);
+}
+#else
+static int port_window_lend_curve(struct port_window_delivery *picture, unsigned long frame)
+{
+	(void)picture;
+	(void)frame;
+	return 0;
+}
+
+static void port_window_deliver(void *argument)
+{
+	struct port_window_delivery *p = argument;
+	p->shown = port_window_present(p->pixels, p->width, p->height, p->pitch, p->format);
+}
+
+static void port_window_uploaded(struct port_window_delivery const *picture, unsigned long frame)
+{
+	(void)picture;
+	(void)frame;
+}
+#endif
+
 /* Apply the frame's gamma ramp and record the frame only if the window accepts it. */
 static void port_window_show(void const *pixels, DWORD width, DWORD height, DWORD pitch, DWORD format,
 	unsigned long frame)
 {
-	pixels = port_gamma_picture(pixels, width, height, &pitch, frame);
-	if (!port_window_present(pixels, width, height, pitch, format))
+	struct port_window_delivery picture = {.pixels = pixels, .width = width, .height = height, .pitch = pitch,
+		.format = format};
+	if (!port_window_lend_curve(&picture, frame))
+		picture.pixels = port_gamma_picture(pixels, width, height, &picture.pitch, frame);
+	/* Even on Android, showing the frame checks for a pending close
+	   and may have to ask the game to leave its level. */
+	if (port_second_here())
+	{
+		port_time_enter(PORT_TIME_GAME); /* reader idle during the loan */
+		port_second_show_window(port_window_deliver, &picture);
+		port_time_leave();
+	}
+	else
+		port_window_deliver(&picture);
+	if (!picture.shown)
 		return;
-#ifdef PORT_ANDROID_APP
-	port_android_shown(frame, pixels, width, height, pitch);
-#endif
-	port_window_frame_file(pixels, width, height, pitch, frame);
+	port_window_uploaded(&picture, frame);
+	port_window_frame_file(picture.pixels, width, height, picture.pitch, frame);
 }
 
 /* The software path's frames for the window, in the queue's order. The frame
@@ -275,16 +385,16 @@ static void port_window_frame_read(struct port_target const *target, unsigned lo
 	port_window_taken = number;
 }
 
-/* Deliver a frame to the window or the frame file. With Vulkan, copied
+/* Deliver a frame to the window or the frame file. With Vulkan, collect_copy
    tells us to collect a copy the backend has already submitted. It may
    be from an earlier present. With the window off, we still collect a
    copy if the frame file awaits one. */
-static void port_window_frame(struct port_target const *target, int copied)
+static void port_window_frame(struct port_target const *target, int collect_copy)
 {
 	unsigned long const number = port_graphics.swaps + 1;
 	size_t const bytes = (size_t)target->width * target->height * 4;
 	int const window = port_window_wanted();
-	port_window_answering = window;
+	__atomic_store_n(&port_window_answering, window, __ATOMIC_RELAXED);
 	/* (the frame file can use the same Vulkan copies, with the window on or off) */
 	if (!window && !(port_frame_file_awaits() && port_vulkan_on()))
 		return;
@@ -296,7 +406,7 @@ static void port_window_frame(struct port_target const *target, int copied)
 	/* the backend is on, after a time without it perhaps (a lost device opened again, with every queued copy drawn):
 	   drop any software copies still waiting for the window */
 	port_window_copies[0].queued = port_window_copies[1].queued = 0;
-	if (copied || !window)
+	if (collect_copy || !window)
 		port_window_frame_copied(number, window);
 	else
 		port_window_frame_read(target, number, bytes);
@@ -341,7 +451,7 @@ static void port_target_present_left_out(void)
 	port_time_enter(PORT_TIME_FILE);
 	if (port_vulkan_on())
 	{
-		if ((port_frame_file_awaits() || port_window_answering > 0) && port_vulkan_window_ready() &&
+		if ((port_frame_file_awaits() || port_window_last_wanted() > 0) && port_vulkan_window_ready() &&
 			port_back_buffer_target(&target))
 			port_window_frame(&target, 1);
 	}
@@ -350,9 +460,9 @@ static void port_target_present_left_out(void)
 	port_time_leave();
 }
 
-/* the frame on the drawing backend's image: what the game wrote into the memory since the backend last worked on it goes
-   there now. 1 when the present's commands carry a copy of the image, for the window or for the frame file's writer.
-   With the check the depth buffer and the swizzled targets are compared with the memory too */
+/* Bring the drawing backend's image up to date with what the game wrote into the memory, and submit the frame's
+   commands. Return 1 when these commands carry a copy of the image, for the window or for the frame file's writer.
+   With the check on, compare the depth buffer and the swizzled targets with the memory too. */
 static int port_present_backend(struct port_target const *target, enum port_frame_due due)
 {
 	struct port_target depth;
@@ -368,13 +478,101 @@ static int port_present_backend(struct port_target const *target, enum port_fram
 	return copied;
 }
 
+#ifdef PORT_ANDROID_APP
+/* Use the same handoff as for pixels. The reader has finished the last
+   draw and holds no lock while the game thread records and submits the
+   window commands. Keep the close and save checks on the game thread. */
+struct port_direct_delivery
+{
+	struct port_target const *target;
+	unsigned long number;
+	int shown;
+};
+
+static void port_direct_deliver(void *argument)
+{
+	struct port_direct_delivery *picture = argument;
+	picture->shown = port_vulkan_direct(picture->target, port_gamma_of(picture->number));
+	if (picture->shown > 0)
+	{
+		port_window_answer();
+		port_window_room_step(port_window_clock());
+	}
+}
+
+static int port_direct_window(struct port_target const *target)
+{
+	static int asked = -1;
+	if (asked < 0)
+	{
+		char const *value = getenv("HALO2_PORT_WINDOW_DIRECT");
+		/* Captures and checksums inspect the actual delivered rows. */
+		char const *capture = getenv("HALO2_PORT_WINDOW_FRAME_FILE");
+		char const *counts = getenv("HALO2_PORT_WINDOW_COUNTS");
+		char const *file = getenv("HALO2_PORT_FRAME_FILE");
+		asked = value && !strcmp(value, "1") && !(capture && *capture) &&
+			!(counts && strtoul(counts, NULL, 10)) && !(file && *file);
+	}
+	if (!asked || !port_android_direct_picture() || !port_window_wanted() ||
+		(target->format != PORT_WINDOW_FORMAT_LINEAR_ARGB8888 && target->format != PORT_WINDOW_FORMAT_LINEAR_XRGB8888))
+		return 0;
+	struct port_direct_delivery picture = {target, port_graphics.swaps + 1, 0};
+	if (port_second_here())
+	{
+		port_time_enter(PORT_TIME_GAME);
+		port_second_show_window(port_direct_deliver, &picture);
+		port_time_leave();
+	}
+	else
+		port_direct_deliver(&picture);
+	if (picture.shown > 0)
+	{
+		/* An outstanding upload from the first-picture check must never
+		   appear after this newer picture. */
+		if (picture.shown == 1)
+			port_window_route(1);
+		port_window_taken = picture.number;
+		port_window_copies[0].queued = port_window_copies[1].queued = 0;
+		__atomic_store_n(&port_window_answering, 1, __ATOMIC_RELAXED);
+	}
+	return picture.shown;
+}
+
+/* Return 1 if the window took this present, including a skipped picture.
+   Otherwise report whether the usual delivery has a copy to collect. */
+static int port_present_on_card(struct port_target const *target, enum port_frame_due due, int *copied)
+{
+	int const direct = port_direct_window(target);
+	if (direct > 0)
+		return 1;
+	if (!port_vulkan_on())
+		return 0;
+	if (direct < 0)
+	{
+		/* Retry this very frame. No older copy and no wait on the
+		   next frame for a copy that may never be collected. */
+		port_graphics_note("window: direct presentation failed, retrying with an upload");
+		port_vulkan_present(target, 0, port_graphics.swaps + 1, copied);
+	}
+	else
+		*copied = port_present_backend(target, due);
+	return 0;
+}
+#else
+static int port_present_on_card(struct port_target const *target, enum port_frame_due due, int *copied)
+{
+	*copied = port_present_backend(target, due);
+	return 0;
+}
+#endif
+
 /* Present a drawn frame to the window and the frame file unless the
    device is lost during the frame.
-   The frame includes every draw queued before this present. The file
-   and the backend each wait before reading the back buffer's memory.
-   The window also waits unless the queue makes its copy in draw order.
-   This lets queued draws continue in order while the game presents
-   the frame and queues the next frame's draws behind them. */
+   The frame includes every draw queued before this present. The backend
+   waits before reading the back buffer's memory. The file and the window
+   also wait unless the queue makes their copies in draw order.
+   While those draws run, the game can present the frame and append
+   the next frame's draws to the queue. */
 static void port_target_present_drawn(void)
 {
 	struct port_target target;
@@ -386,13 +584,13 @@ static void port_target_present_drawn(void)
 	   file or window needs it. Wait if necessary. On the software path,
 	   port_window_frame_queued shows the old window copy or drops it
 	   if the new frame needs the same slot. */
-	if (port_presents_left_out && port_vulkan_on() && (port_frame_file_awaits() || port_window_answering > 0))
+	if (port_presents_left_out && port_vulkan_on() && (port_frame_file_awaits() || port_window_last_wanted() > 0))
 		port_window_frame(&target, 1);
 	port_presents_left_out = 0;
 	port_gamma_present();
 	due = port_frame_due();
-	if (port_vulkan_on())
-		copied = port_present_backend(&target, due);
+	if (port_vulkan_on() && port_present_on_card(&target, due, &copied))
+		return;
 	/* the device was lost in this frame, and what it had drawn of it went with it: the window and the frame file keep
 	   their last frame, and the next drawn frame uses the device or the software path */
 	if (port_losses_now() != port_present_losses)
@@ -406,10 +604,22 @@ static void port_target_present_drawn(void)
 	port_time_leave();
 }
 
+int port_film_came_last;
+
+/* The movie player tells the input code when a film opens and closes.
+   Tests that omit the runtime have no film player. */
+extern int port_gamepad_film_shown(void) __attribute__((weak));
+
+int port_film_on_screen(void)
+{
+	return port_gamepad_film_shown && port_gamepad_film_shown();
+}
+
 /* Handle the game's present for a drawn or skipped frame. Give Vulkan
    a chance to reopen a lost device before the next frame.
    The check and the frame file have separate timers. The frame file's
-   timer includes delivery to the window. */
+   timer includes delivery to the window except when a drawn frame
+   first collects a pending Vulkan copy after skipped presents. */
 void port_target_present(void)
 {
 	port_time_enter(PORT_TIME_PRESENT);
@@ -417,18 +627,43 @@ void port_target_present(void)
 		port_target_present_left_out();
 	else
 		port_target_present_drawn();
-	/* a lost device is opened again here, between two frames */
-	port_vulkan_again();
-	port_present_losses = port_losses_now();
+	unsigned const presses = port_window_look_presses();
+	if (presses)
+		port_look_present(presses, !port_frame_left_out && port_present_losses == port_losses_now());
+	if (!port_second_here())
+	{
+		port_present_complete();
+		port_film_came_last |= port_film_on_screen();
+	}
 	port_time_leave();
 }
 
+/* Reopening can change cards and start preparing shapes. Only the game
+   thread does that, after the reader gives back the device. */
+void port_present_complete(void)
+{
+	port_vulkan_again();
+	port_present_losses = port_losses_now();
+}
+
 #ifdef PORT_APP
+#ifdef __ANDROID__
+static void port_app_save_programs(void)
+{
+	port_android_keep_programs();
+}
+#else
+static void port_app_save_programs(void)
+{
+}
+#endif
+
+/* Finish the queued software draws before the app pauses (port_app_frame).
+   Then wait for the frame file's writer (port_frame_file_finish).
+   This does not wait for Vulkan draws to finish. */
 void port_app_drain(void)
 {
-#ifdef __ANDROID__
-	port_android_keep_programs();
-#endif
+	port_app_save_programs();
 	port_raster_wait(PORT_STEP_FRAME);
 	port_frame_file_finish();
 }

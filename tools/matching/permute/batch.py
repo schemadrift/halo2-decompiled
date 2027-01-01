@@ -24,10 +24,13 @@ from reduced import Image, fields_within, find_body, rel_target
 from xbe import FUNCTIONS_CSV, ROOT, xdk_dir
 
 from .context import function_context
-from .mutations import MUTATIONS
+from .mutations import MUTATIONS, mut_logical_if, mut_volatile_access
 from .scoring import FastScorer, new_scratch, prepare_scratch
 from .typed_mutations import TYPED_MUTATIONS, mutate
 
+# Keep the names printed by --check-mutations stable for readers of its reports.
+REPORT_NAMES = {mut_logical_if: 'mut_or_split', mut_volatile_access: 'mut_volatile_read'}
+DEFAULT_CHECK_BATCH = 64
 BATCH_ROUNDS = 8  # rounds of compiling the survivors, excluding diagnostic compiles
 COPY_FILE = 'permute_batch_copy_'  # the #line name of a copy, when the copies are named apart
 END_FILE = 'permute_batch_end'  # the #line name of what follows the last copy (end-of-file errors)
@@ -39,7 +42,7 @@ COUNTER_NAME = re.compile(r'^(\$SG|\$L|\$T)\d+')  # names the compiler numbers p
 
 
 class BatchFailed(Exception):
-    """A batch that cannot be built as a whole: an error outside the copies, or a failed link."""
+    """A batch that cannot be built or whose compile errors cannot be traced to individual copies."""
 
 
 def _declarator(text, va):
@@ -56,15 +59,19 @@ def _line_directive(line, name):
 
 
 def batch_copy(text, va, marked, body, j, static=False, origin=None):
-    """(the definition of copy j of the function marked va in text, with body
-    as its body, and its Marked, for build.tu_source). A function is renamed
-    <name>__batch<j>. A method is defined on a struct permute_batch_<j>
-    derived from its class, so the body sees the same members; static says
-    the method is a static member. The copy keeps the original's address
-    escape (see build.tu_source), so it keeps its calling convention. origin,
-    if given, is the file name of a #line before the copy that gives its
-    declarator the line the function's has in text, so __LINE__ in the copy
-    is the function's own."""
+    """Return the definition and Marked record for copy j of the function marked va in text.
+
+    Use body as the replacement body. Rename a free function to <name>__batch<j>.
+    Define a method on a struct permute_batch_<j> derived from its class.
+    The method cannot access private members of the base class. Set static
+    for a static member.
+
+    If build.tu_source stores the original's address in a global, the copy's
+    Marked record requests the same treatment to preserve the calling convention.
+
+    If supplied, origin names the file in a #line directive. This puts the
+    declarator on its original line so __LINE__ starts at the same value.
+    """
     s, e = _declarator(text, va)
     line = text.count('\n', 0, s) + 1
     # Keep newlines when removing inline so __LINE__ in the body stays aligned.
@@ -95,8 +102,8 @@ def batch_copy(text, va, marked, body, j, static=False, origin=None):
 
 
 def _static_method(marked, context):
-    """Look for a static declaration with the same member name anywhere
-    in the source and headers in context. The search ignores class scope."""
+    """Return True if a static declaration matches the member name.
+    Search the source and its headers without checking class scope."""
     member = marked.name.rpartition('::')[2]
     return bool(context and re.search(r'\bstatic\b[^;{}()]*\b%s\s*\(' % re.escape(member), context.text))
 
@@ -155,7 +162,6 @@ class BatchSieve:
         self.image = os.path.join(os.path.dirname(scorer.image), 'batch.img')
         self.inputs = None  # build.tu_inputs, read once
         self.errors = {}  # a copy that did not compile -> its first error
-        self.batches = self.compiles = self.links = 0
         self.seconds = 0.0
 
     def keys(self, text, bodies, link=True):
@@ -163,9 +169,11 @@ class BatchSieve:
         Return one result per body, in input order.
 
         A successful copy gets its code key, or True if link is False.
-        None means the copy failed to compile. self.errors records errors
-        by copy index. False means no key was available, for example
-        because the linker omitted the copy or the retry limit was reached.
+        None means the copy failed to compile. self.errors keeps the first
+        error per copy index across calls. Clear it between batches if you
+        need diagnostics for the current batch.
+        False means no key was available, for example because the linker
+        omitted the copy or the retry limit was reached.
 
         Raise BatchFailed if the batch as a whole cannot be built."""
         started = time.time()
@@ -196,7 +204,6 @@ class BatchSieve:
                 alive = [j for j in alive if j not in bad]
         for j in alive:
             keys[j] = False
-        self.batches += 1
         self.seconds += time.time() - started
         return keys
 
@@ -268,19 +275,18 @@ class BatchSieve:
         marked = self.own + [copies[j] for j in sorted(copies)]
         tu = build.tu_source(os.path.abspath(source_path), marked, self.stem, classes, polymorphic, outside,
                              keep_results='/GL-' in flags)
-        # one function the link is told to keep (/INCLUDE), which keeps every copy's stand-in
+        # /INCLUDE keeps this function and, through its calls, every copy's stand-in.
         first = len(self.own)
         calls = ' '.join(f'standin_{self.stem}_{first + n}();' for n in range(len(copies)))
         tu += f'extern "C" void __cdecl permute_batch_{self.stem}(void) {{ {calls} }}\n'
         with open(tu_path, 'w', encoding='utf-8', newline='') as f:
             f.write(tu)
         obj = os.path.join(self.folder, f'{self.stem}_batch.obj')
-        includes = ['/I', os.path.join(self.root, 'include'), '/I', os.path.join(self.root, 'src')]
-        self.compiles += 1
-        # the last batch's object must not pass for this one's (a compiler that exits 0 without writing)
+        # Remove the old object in case the compiler exits successfully without writing a new one.
         build.remove_if_present(obj)
         try:
-            build.run_tool('CL.Exe', ['/c', *build.compile_flags(build.source_flags(flags)), *includes, tu_path,
+            build.run_tool('CL.Exe', ['/c', *build.compile_flags(build.source_flags(flags)),
+                                      *build.include_flags(self.root), tu_path,
                                       '/Fo' + obj], self.root, self.xdk, lease=lease, compiler_output=obj)
         except SystemExit as exc:
             build.remove_if_present(obj)
@@ -290,7 +296,7 @@ class BatchSieve:
         return None
 
     def _link(self, copies, lease):
-        """Links the batch in place of the source's object; {copy: its code key}."""
+        """Link the batch in place of the original object and return code keys by copy index."""
         out = os.path.join(self.root, 'build')
         with open(os.path.join(out, f'link_{build.REDUCED_NAME}.rsp'), encoding='utf-8') as f:
             lines = f.read().splitlines()
@@ -305,7 +311,6 @@ class BatchSieve:
             f.write(''.join(line + '\n' for line in lines))
         os.makedirs(os.path.dirname(self.image), exist_ok=True)
         d3d = build.d3d_objects(self.root, self.xdk, lease=lease)
-        self.links += 1
         try:
             # /OPT:NOICF: identical copies stay apart, each under its own name, where the linker would fold
             # them into one body and drop the others' names from the map
@@ -324,7 +329,7 @@ class BatchSieve:
 
 
 def _first_error(output):
-    """The first error in a compiler's output, or its end."""
+    """Return the first compiler error or the last 300 characters of output if none matches."""
     m = ANY_ERROR.search(output)
     return m.group(2).strip() if m else output[-300:]
 
@@ -347,15 +352,18 @@ class SieveStats:
     seconds: float = 0.0
 
 
-def check_mutations(va, per=8, seed=0, k=64, scratch=None, log=print):
+def check_mutations(va, per=8, seed=0, k=DEFAULT_CHECK_BATCH, scratch=None, log=print):
     """Test each mutation on the function at va without linking.
 
     Draw up to per distinct variants for each mutation and compile them
     in groups of k. Each variant applies one mutation to the original body.
 
-    Map each mutation that produced variants to (made, failed, example).
-    The example is None or the first failure's error and up to four
-    changed lines from its diff."""
+    Return (made, failed, example) keyed by mutation name for mutations
+    that produced variants. Count each distinct variant in made and only
+    confirmed compile failures in failed. Unknown results count in made alone.
+    The example is None or the first failure's error and up to four changed
+    lines from its diff.
+    """
     owns_scratch = scratch is None
     scratch = scratch or new_scratch()
     try:
@@ -380,7 +388,8 @@ def check_mutations(va, per=8, seed=0, k=64, scratch=None, log=print):
                     found.add(out)
                 if len(found) >= per:
                     break
-            drawn += [(mut.__name__, v) for v in sorted(found)]
+            name = REPORT_NAMES.get(mut, mut.__name__)
+            drawn += [(name, v) for v in sorted(found)]
         log(f'{len(drawn)} single-mutation variants of {va:#x}, compiled {k} at a time')
         results = {}
         for at in range(0, len(drawn), k):

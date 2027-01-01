@@ -1,4 +1,5 @@
 """The measurements of a run: which one a step's comment asks for, and what it reads of the game and waits for."""
+import collections
 import re
 import struct
 
@@ -14,20 +15,25 @@ from measures.variant_steps import variant_measurement
 from runner.facts import TAGS, TAG_DATA, TAG_SIZE
 from runner.gamepads import PADS
 from runner.memory import read_block, read_word
+from runner.session import PLAYER_SLOTS, SLOT_FLAGS, SLOT_SESSION_USER, SLOT_SIGNED_IN, SLOT_SIZE
 
+# the campaign's words: "opens" takes a number of levels and "plays" a difficulty, the others stand alone
+CAMPAIGN_NUMBERS = {"opens": r" \d+", "plays": " [0-3]"}
 # what a step's comment can ask for: {probe NAME}, a player's gamepad and profile, or one of the others by its words
 PROBE_RE = re.compile(r"\{(?:probe ([a-z0-9-]+)|(%s))\}" % "|".join((
     r"variant (?:begins|kept|plays|places|puts) [a-z0-9-]+(?: [0-9a-f]+-[0-9a-f]+)*",
     r"game (?:%s) [a-z0-9-]+" % "|".join(LOOKS), r"game (?:%s) \d+" % "|".join(DEEDS),
-    r"campaign (?:%s)(?: [0-3])?" % "|".join(CAMPAIGN_STEPS), r"page [1-6]", r"session \d+(?: host| guest)?",
-    r"film (?:comes|(?:ends|stays) [a-z0-9-]+)", r"program stops")))
+    r"campaign (?:%s)" % "|".join(word + CAMPAIGN_NUMBERS.get(word, "") for word in CAMPAIGN_STEPS),
+    r"page [1-6]", r"session \d+(?: host| guest)?", r"film (?:comes|(?:ends|stays) [a-z0-9-]+)", r"program stops")))
 # those that are read with no level running, too
 TICKLESS = ("variant ", "page ", "game ends", "game places", "game near over", "session ", "film ")
+ControlState = collections.namedtuple("ControlState", "unit yaw pitch ahead side can_level")
 STILL_VIEW, STILL_WALK = 0.5, 0.05                      # degrees between two looks, and a part of the stick's way
 
 
 def probe_name(note):
-    """The measurement a step's comment asks for, or None."""
+    """Return the measurement name, "program stops", or None if the comment requests neither.
+    The step driver handles "program stops" without starting a measurement."""
     m = PROBE_RE.search(note or "")
     return m.group(1) or m.group(2) if m else None
 
@@ -39,23 +45,27 @@ class Probe:
     advance the measurement. leave(NAME) clears completion or abandons an unfinished measurement of that
     name, so a later step can run it again.
 
+    A measurement is a generator. Each value it yields is a wait: a function without arguments that returns a true value
+    once the measurement can go on. ticks, seconds, until and until_seconds make such waits.
+
     ADD adds one line to the end of the script the game follows, ADDRESS gives a global's place by its name, SESSION the
-    session's in the memory given, and PUT writes bytes at an address. PAGE gives the results' page on top, MEMBERS who
-    is in the session (runner.session.read_members), FRONT the screen on top and its row in focus, and CLOCK the level's
-    tick at the moment it is asked. SHARED is what the copies of one game tell each other."""
+    session's in the memory given, and PUT writes bytes at an address. PAGE gives the results' page on top. MEMBERS gives
+    the machine and player counts and whether this copy hosts and leads the session (runner.session.read_members).
+    FRONT gives the screen on top and its row in focus, and CLOCK the level's tick at the moment it is asked.
+    SHARED is what the copies of one game tell each other."""
 
     def __init__(self, add, address, session, pad=0, put=None, page=None, members=None, shared=None, front=None,
                  clock=None):
         self.front, self.clock = front, clock or (lambda: self.tick)
         self.add, self.address, self.session, self.pad, self.put = add, address, session, pad, put
         self.members, self.shared = members, {} if shared is None else shared
-        self.page, self.seen, self.kept = page, GamesSeen(address), {}
+        self.page, self.seen, self.kept = page, GamesSeen(address, clock), {}
         self.name = self.steps = self.wait = None
         self.addresses, self.results, self.finished = {}, [], set()
         self.mem = self.tick = None
         self.now = 0.0
         self.others = None      # while a measurement plays: {another player's gamepad: its control as last read}
-        self.stirred, self.beside = set(), set()
+        self.stirred, self.watched_pads = set(), set()    # What the other players did and which pads we watched.
 
     @property
     def active(self):
@@ -75,8 +85,8 @@ class Probe:
         return False
 
     def leave(self, name):
-        """The step that asked for NAME was made: a later step that asks for the same is measured anew, and one not over
-        by now is given up."""
+        """Forget that NAME has finished, so that a later step that asks for the same is measured anew. Give the
+        measurement up if it is not over by now. The driver calls this once the step that asked for NAME was made."""
         self.finished.discard(name)
         if self.steps is not None and self.name == name:
             self.steps = self.wait = self.others = None
@@ -105,18 +115,31 @@ class Probe:
             self.addresses[name] = self.address(name)
         return self.addresses[name]
 
-    def control(self, pad=None):
-        """Return the local player's controls at the measured gamepad's slot or at slot PAD.
-        The result is (unit, yaw, pitch, forward movement, sideways movement, whether the view
-        can level itself). Yaw and pitch are in radians. Return None if the read fails."""
+    def control_record(self, pad=None):
+        """Read the control entry for the user signed in on PAD, or None if unavailable."""
+        pad = self.pad if pad is None else pad
+        slots = self.at(PLAYER_SLOTS)
+        if not slots or not 0 <= pad < PADS:
+            return None
+        slot = read_block(self.mem, slots + pad * SLOT_SIZE, SLOT_SESSION_USER + 4)
+        if not slot or not slot[SLOT_FLAGS] & SLOT_SIGNED_IN:
+            return None
+        user, = struct.unpack_from("<i", slot, SLOT_SESSION_USER)
+        if not 0 <= user < PADS:
+            return None
         base = read_word(self.mem, self.at(CONTROL))
-        raw = read_block(self.mem, base and base + CONTROL_FIRST + (self.pad if pad is None else pad) * CONTROL_SIZE,
-                    CONTROL_SIZE)
+        return read_block(self.mem, base and base + CONTROL_FIRST + user * CONTROL_SIZE, CONTROL_SIZE)
+
+    def control(self, pad=None):
+        """Return the controls of the user signed in on the measured gamepad or on PAD.
+        The result is (unit, yaw, pitch, forward movement, sideways movement, whether the view
+        can level itself). Yaw and pitch are in radians. Return None without a user or if the read fails."""
+        raw = self.control_record(pad)
         if raw is None:
             return None
         unit, = struct.unpack_from("<i", raw, CONTROL_UNIT)
         yaw, pitch, ahead, side = struct.unpack_from("<ffff", raw, CONTROL_ANGLES)
-        return unit, yaw, pitch, ahead, side, bool(raw[CONTROL_LEVELS])
+        return ControlState(unit, yaw, pitch, ahead, side, bool(raw[CONTROL_LEVELS]))
 
     def mapped(self, pad=None):
         return read_block(self.mem,
@@ -129,15 +152,17 @@ class Probe:
         back into the game looks where the game puts them.)"""
         for pad in range(PADS):
             now = pad != self.pad and self.control(pad)
-            if not now or now[0] == -1:
+            if not now or now.unit == -1:
                 self.others.pop(pad, None)
                 continue
-            self.beside.add(pad)
+            self.watched_pads.add(pad)
             before = self.others.get(pad)
-            if before and before[0] == now[0] and (abs(angle_between(before[1], now[1])) > STILL_VIEW or
-                                                   abs(angle_between(before[2], now[2])) > STILL_VIEW and not now[5]):
-                self.stirred.add("%d's view" % (pad + 1))
-            if abs(now[3]) > STILL_WALK or abs(now[4]) > STILL_WALK:
+            if before and before.unit == now.unit:
+                turned = abs(angle_between(before.yaw, now.yaw)) > STILL_VIEW
+                tilted = abs(angle_between(before.pitch, now.pitch)) > STILL_VIEW
+                if turned or tilted and not now.can_level:
+                    self.stirred.add("%d's view" % (pad + 1))
+            if abs(now.ahead) > STILL_WALK or abs(now.side) > STILL_WALK:
                 self.stirred.add("%d's walk" % (pad + 1))
             raw = self.mapped(pad)
             if raw and any(raw[:ACTION_COUNT]):
@@ -145,7 +170,8 @@ class Probe:
             self.others[pad] = now
 
     def ticks(self, count, each=None):
-        """A wait of COUNT game ticks, over early if the tick goes backward. EACH runs at every look."""
+        """A wait of COUNT game ticks, over early if the tick falls below the starting tick.
+        EACH runs at every check of the wait."""
         start = self.tick
 
         def over():
@@ -169,14 +195,21 @@ class Probe:
         late = self.ticks(most)
         return lambda: come() or late()
 
+    def until_seconds(self, come, seconds):
+        """Wait until COME succeeds or the first look past the deadline in real seconds."""
+        deadline = self.now + seconds
+        return lambda: come() or self.now > deadline
+
     def pitch(self):
         """How far up the view looks, in degrees."""
-        return angle_between(0.0, (self.control() or (0, 0.0, 0.0))[2])
+        control = self.control()
+        return angle_between(0.0, control.pitch) if control else 0.0
 
     def pad_line(self, text, pad=None):
         pad = self.pad if pad is None else pad
         self.add("+0 %s%s\n" % ("pad %d " % (pad + 1) if pad else "", text))
 
     def tag(self, index):
+        """Return the address of the data of the tag INDEX, or None if a read fails."""
         tags = read_word(self.mem, self.at(TAGS))
         return read_word(self.mem, tags + (index & 0xffff) * TAG_SIZE + TAG_DATA) if tags else None

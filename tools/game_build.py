@@ -21,11 +21,13 @@ from global_names import read_globals
 from inventory import read_rows
 from linkmap import LinkMap
 from pe import Pe
+from source_tree import FUNCTIONS_CSV, ROOT, retail_xbe_path, xdk_dir
 from standins import address_escape
-from xbe import FUNCTIONS_CSV, ROOT, Xbe, retail_xbe_path, xdk_dir
+from xbe import Xbe
 
-DESCRIPTION = """Game build: compile every source in src/ with the checker's flags and link
-them as one program, the way the game itself is built. The SDK's startup code
+DESCRIPTION = """Game build: compile the game sources with the checker's optimization
+flags and /DGAME_BUILD=1 and link them as one program. Include src/stubs/
+only with --stubs. The SDK's startup code
 (mainCRTStartup, then main) enters the game's own main function (0x12190), and
 the program links against the same SDK libraries as the checker, with no
 stand-ins and no unresolved-symbol override. What it reports is what a
@@ -62,9 +64,9 @@ def inline_helpers(names):
     alone, ignoring class qualifiers and parameter types."""
     wanted = set()
     for readable in names:
-        m = re.search(r'(\w+(?:::\w+)?)\(', readable)
+        m = re.search(r'(\w+)\(', readable)
         if m:
-            wanted.add(m.group(1).rpartition('::')[2])
+            wanted.add(m.group(1))
     emit = {}
     for k, marker in enumerate(build.marked_sources(ROOT)):
         if marker.name.rpartition('::')[2] in wanted:
@@ -86,9 +88,8 @@ class GameBuild:
         os.makedirs(self.copies, exist_ok=True)
         with open(os.path.join(ROOT, 'config', 'files.json'), encoding='utf-8') as f:
             self.config = json.load(f)
-        self.src = os.path.join(ROOT, 'src')
         self.newest_header = build.newest_header(build.header_paths(ROOT))
-        self.includes = ['/DGAME_BUILD=1', '/I', os.path.join(ROOT, 'include'), '/I', self.src]
+        self.includes = ['/DGAME_BUILD=1', *build.include_flags(ROOT)]
         self.failures = []
         self.objects = {}
         self.stub_objects = []
@@ -106,14 +107,13 @@ class GameBuild:
         with ThreadPoolExecutor(max(1, self.workers)) as pool:
             list(pool.map(run, jobs))
 
-    def source_job(self, name, emit_lines=None):
-        """Return (object path, compiler arguments) for a filename under src/.
+    def source_job(self, source, emit_lines=None):
+        """Return (object path, compiler arguments) for a source such as src/ai/ai.cpp.
         The arguments are None for an up-to-date object. With emit_lines,
         always compile a wrapper that includes the source and adds those lines."""
-        path = os.path.join(self.src, name)
+        path, stem = build.in_tree(ROOT, source), build.stem_of(source)
         with open(path, encoding='utf-8') as f:
-            flags = build.source_flags(build.file_flags(f.read(), name, self.config))
-        stem = os.path.splitext(name)[0]
+            flags = build.source_flags(build.file_flags(f.read(), os.path.basename(path), self.config))
         if not emit_lines:
             obj = os.path.join(self.obj_dir, f'{stem}.obj')
             if not build.stale(obj, [path], self.newest_header):
@@ -131,8 +131,8 @@ class GameBuild:
         src/stubs/ when requested. Always compile the generated main that
         connects the SDK startup code to program_run."""
         jobs = []
-        for name in build.source_names(ROOT):
-            self.objects[name], job = self.source_job(name)
+        for source in build.source_paths(ROOT):
+            self.objects[source], job = self.source_job(source)
             if job:
                 jobs.append(job)
         if stubs:
@@ -172,8 +172,7 @@ class GameBuild:
         Substitute wrapper objects for the affected sources and return the
         final link's exit code and unresolved symbols."""
         d3d = build.d3d_objects(ROOT, self.xdk)
-        if os.path.exists(self.exe):
-            os.remove(self.exe)
+        build.remove_if_present(self.exe)
         rc, missing = self.link(d3d)
         emit = inline_helpers(missing.values()) if missing else {}
         if not emit:
@@ -181,9 +180,8 @@ class GameBuild:
         print(f'keeping out-of-line copies of {sum(map(len, emit.values()))} inline helpers from {len(emit)} '
               'sources and linking again', flush=True)
         jobs = []
-        for path, lines in sorted(emit.items()):
-            name = path[len('src/'):]
-            self.objects[name], job = self.source_job(name, lines)
+        for source, lines in sorted(emit.items()):
+            self.objects[source], job = self.source_job(source, lines)
             jobs.append(job)
         self.compile_all(jobs)
         return self.link(d3d)

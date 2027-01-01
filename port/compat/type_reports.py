@@ -7,8 +7,11 @@
 The runtime (runtime/checks.h) reports failed assumptions and selected compiler checks as the game runs.
 For calls through a pointer of another type, report_calls looks up function names from the logged
 addresses and groups differences in calling convention, parameter count and widths.
-A match here does not prove the types differ only in name. Unlisted types count as four bytes
-and a caller may discard the result. --list shows every such call.
+If no difference is found, the types may still differ in more than their names. The check counts void
+as zero bytes and other types missing from WIDTHS in narrow_parameters.py as four bytes.
+It skips the result comparison when the pointer's return type is void.
+--list shows each logged call site and pointer type with the distinct function names,
+with or without a difference.
 Several logs have to be of one program. It needs nm and llvm-undname."""
 
 import argparse
@@ -23,7 +26,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import narrow_parameters  # noqa: E402
 
-# the lines the runtime writes
+# The lines the runtime writes. The report leaves out float conversions: look for them in the log itself.
+# FLOAT is for msvc_runtime_test.py.
 ASSUME = re.compile(r"port runtime: __assume\(0\) reached at (\S+):(\d+) \((\w+)\): ([^\n]*)")
 BOOL = re.compile(r"port runtime: bool read at (\S+):(\d+) holds 0x([0-9a-f]{2}): true on the console(, false)?")
 FLOAT = re.compile(r"port runtime: float to integer at (\S+):(\d+) of (\S+) to (\d+) bits: 0x([0-9a-f]+) in the console's "
@@ -105,7 +109,9 @@ def call_differences(function, pointer_text):
 
 
 def report_calls(log, functions, every):
-    """Group distinct calls by location, target and pointer type. Either type may be unreadable."""
+    """Yield a summary of the distinct calls. A call is its place, the function's address and the pointer's type.
+    Yield one row for each combination of differences at a place.
+    If every is set, also yield each place with each pointer type used there."""
     calls = sorted({(m.group(1), int(m.group(2)), int(m.group(3), 16), m.group(4)) for m in CALL.finditer(log)})
     functions.read_names(address for _, _, address, _ in calls)
     rows = collections.defaultdict(list)
@@ -122,13 +128,13 @@ def report_calls(log, functions, every):
             rows[where, line, "; ".join(differences)].append(function)
         else:
             no_detected_difference += 1
-    yield ("calls through a pointer of another type: %d pairs of place and function; %d differ in names only, %d not "
-           "named, %d differ in what is handed over (%d rows):"
+    yield ("calls through a pointer of another type: %d that differ in place, function address or pointer type; in %d the check "
+           "finds no difference, in %d it cannot read a type, %d differ in what is handed over (%d rows):"
            % (len(calls), no_detected_difference, unreadable_types, sum(map(len, rows.values())), len(rows)))
     for (where, line, what), called in sorted(rows.items()):
         yield "  %s:%d %s: %s%s" % (where, line, what, called[0], " and %d more" % (len(called) - 1) if called[1:] else "")
     if every:
-        yield "every place of such a call: %d" % len(by_site_and_type)
+        yield "every place of such a call with each pointer type used there: %d" % len(by_site_and_type)
         for (where, line, through), called in sorted(by_site_and_type.items()):
             yield "  %s:%d through %s: %s" % (where, line, through, "; ".join(sorted(called)))
 
@@ -136,7 +142,7 @@ def report_calls(log, functions, every):
 def report_bools(log):
     """Count distinct reports. One location can produce several values or test results."""
     reads = sorted({(m.group(1), int(m.group(2)), m.group(3), bool(m.group(4))) for m in BOOL.finditer(log)})
-    yield "bools read that hold neither 0 nor 1: %d places" % len(reads)
+    yield "bools read that hold neither 0 nor 1: %d that differ in place, value or result" % len(reads)
     for where, line, value, false_here in reads:
         yield "  %s:%d holds 0x%s: %s" % (where, line, value,
                                           "true on the console, false where clang tests the lowest bit alone" if false_here else

@@ -38,7 +38,7 @@ extern long refused;                  /* who finds no room anywhere */
 extern long airborne;                 /* who is in the air, on foot */
 extern bool scene;                    /* a scene plays */
 extern bool enemy_near;               /* an enemy is too near for somebody to come back */
-extern bool legendary;                /* nobody who fell comes back */
+extern bool legendary;                /* a death does not start the usual respawn countdown */
 
 extern long moved, turned;            /* masks of units moved and units turned to face a flag */
 extern real moved_to;                 /* x coordinate of the last successful move */
@@ -49,7 +49,8 @@ extern long spawn_tried;              /* mask of players who try to spawn a new 
 /* the four arguments that the next script call gets */
 extern script_value arguments[4];
 
-/* Each test defines campaign_test(). A failed check makes the program fail. */
+/* Each test defines campaign_test(). A failed check makes the program fail.
+   The failure message gives what was checked, the campaign limit (asked) and the number of players. */
 void campaign_test();
 void check(bool right, char const *what, long asked = 4, long players = 4);
 
@@ -70,7 +71,9 @@ void script_calls(s_hs_builtin_signature const &function);
 /* Ask the script to place the unit at a flag and bring its partner along if it has one.
    The flag stands at x = the flag's number. Either unit can fail to find room. */
 void script_places(long number, short flag);
-/* where a unit is */
+/* Send the first player to flag 8. The third cannot follow until the test clears refused. */
+void deny_third_player_room_to_follow();
+/* Return the x coordinate of the unit in this slot. */
 real place_of(long number);
 /* Return the player number at this zero-based position in a fresh script list, or -1 past the end. */
 long script_player(long place);

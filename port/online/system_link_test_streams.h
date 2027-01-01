@@ -1,10 +1,14 @@
-/* port: the message streams, for the whole-game tests in which copies join
-   (system_link_test.cpp, system_link_game_test_run.h): each stream that the game
-   hands out (m_active) names the message types by the address of
-   g_network_runtime_objects.collection, which network_message_stream_allocate
-   0x82150 stores in it. A map's load builds the streams anew, so a test looks at
-   them once they are made, before each frame's network update. The join and
-   game tests make one check of it at the end. */
+/* Checks that the whole-game join and game tests see at least one active
+   message stream and that every active stream points to the game's message
+   type table. network_message_stream_allocate at 0x82150 stores the address
+   of g_network_runtime_objects.known_message_types in each stream's codec_table.
+   Loading a map rebuilds the streams if the memory stage changes.
+   system_link_test.cpp starts to look at the streams marked m_active once the
+   network's memory is set up, system_link_game_test_run.h once the main menu
+   is loaded. Both look before each frame's network update.
+   The join test checks the totals at the end on the host. The client
+   checks them only if it starts the join.
+   The game test checks the running totals after the timed frames in each map. */
 #ifndef PORT_ONLINE_SYSTEM_LINK_TEST_STREAMS_H
 #define PORT_ONLINE_SYSTEM_LINK_TEST_STREAMS_H
 
@@ -25,11 +29,11 @@ static void look_at_streams(void)
 		if (!stream->m_active)
 			continue;
 		active++;
-		if (stream->codec_table != &g_network_runtime_objects.collection)
+		if (stream->codec_table != &g_network_runtime_objects.known_message_types)
 		{
 			if (!other && !streams_other_frames)
-				printf("%sstream %ld names the message types at %p, not g_network_runtime_objects.collection at %p\n",
-					who, i, stream->codec_table, (void *)&g_network_runtime_objects.collection);
+				printf("%sstream %ld names the message types at %p, not g_network_runtime_objects.known_message_types at %p\n",
+					who, i, stream->codec_table, (void *)&g_network_runtime_objects.known_message_types);
 			other++;
 		}
 	}
@@ -44,7 +48,7 @@ static void check_streams(void)
 	printf("%sthe streams: %ld active at most; %ld frame(s) found one naming other message types\n", who,
 		streams_active_most, streams_other_frames);
 	check(streams_active_most > 0 && streams_other_frames == 0,
-		"each stream network_message_stream_allocate 0x82150 hands out names the message types g_network_runtime_objects.collection by its address");
+		"each stream network_message_stream_allocate 0x82150 hands out names the message types g_network_runtime_objects.known_message_types by its address");
 }
 
 #endif

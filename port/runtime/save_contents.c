@@ -2,7 +2,8 @@
    Start at port_save_name for the display name and the test that hides
    unfinished saves. port_save_has_files checks for player data.
    port_save_is_bare decides whether cleanup can remove a folder left
-   by a program that stopped while making a save.
+   by a program that stopped while making a save. port_save_state looks
+   at the main file alone, to tell how far a rename has come.
    All files about the saves read a folder by port_folder_names. */
 
 #ifdef _WIN32
@@ -98,16 +99,19 @@ void port_save_say(const char *folder, const char *what)
 
 /* ---- the files ---- */
 
-/* what a file in a save's folder is. A profile's folder has the campaign too,
-   in a file of its own, and the console's menu has a picture of each variant,
-   which the game writes before the main data (saved_game_storage.cpp). What
-   is left is the save's own file: the profile, the game type, the playlist */
+/* What a file in a save's folder is, by its name.
+   NONE is a file without player data: a hidden one, one for the display name,
+   or the picture of a variant for the console's menu, which the game writes
+   before the main data (saved_game_storage.cpp). CAMPAIGN is the file for the
+   campaign in a profile's folder. OWN is the save's own file: the profile, the
+   game type, the playlist (port_save_is_own_file). UNKNOWN is one that the game
+   does not know and that may still be the player's. A side file is of the same
+   kind as the file it is for. */
 #define PORT_SAVE_PICTURE_FILE "SaveImage.xbx"
 
-enum port_save_entry { PORT_SAVE_ENTRY_NONE, PORT_SAVE_ENTRY_CAMPAIGN, PORT_SAVE_ENTRY_OWN };
+enum port_save_entry { PORT_SAVE_ENTRY_NONE, PORT_SAVE_ENTRY_CAMPAIGN, PORT_SAVE_ENTRY_OWN, PORT_SAVE_ENTRY_UNKNOWN };
 
-/* Whether a file's name begins with these words, in capitals too: an old disk or program may have made it so, and the
-   game opens it all the same. */
+/* Whether a file's name begins with these words, in capitals too. */
 static int port_name_begins(const char *name, const char *with)
 {
 	return strncasecmp(name, with, strlen(with)) == 0;
@@ -117,12 +121,20 @@ static enum port_save_entry port_save_entry_of(const char *name)
 {
 	if (name[0] == '.' || port_name_begins(name, "savename.") || port_name_begins(name, PORT_SAVE_PICTURE_FILE))
 		return PORT_SAVE_ENTRY_NONE;
-	return port_name_begins(name, PORT_SAVE_CAMPAIGN_FILE) ? PORT_SAVE_ENTRY_CAMPAIGN : PORT_SAVE_ENTRY_OWN;
+	if (port_save_is_file(name, PORT_SAVE_CAMPAIGN_FILE))
+		return PORT_SAVE_ENTRY_CAMPAIGN;
+	return port_save_is_own_file(name) ? PORT_SAVE_ENTRY_OWN : PORT_SAVE_ENTRY_UNKNOWN;
+}
+
+int port_save_file_is_unknown(const char *name)
+{
+	return port_save_entry_of(name) == PORT_SAVE_ENTRY_UNKNOWN;
 }
 
 /* Return 1 if the file may contain a nonzero byte. Treat an unreadable
    file as data. Return 0 only if the file is empty or every byte is zero.
-   A rename starts with a full-length file of zeros. */
+   A rename starts with a file of zeros the size of the main data,
+   without the signature. */
 static int port_file_may_have_nonzero_bytes(const char *path)
 {
 	char bytes[0x1000];
@@ -144,7 +156,7 @@ static int port_file_may_have_nonzero_bytes(const char *path)
    signature. Return 1 if both are available, 0 if the file is missing,
    too short or lacks a full signature, or -1 on a read or open error
    other than a missing file. */
-static int port_save_campaign_mark(const char *folder, long long *size, unsigned char mark[PORT_SAVE_SIGNATURE])
+int port_save_campaign_mark(const char *folder, long long *size, unsigned char mark[PORT_SAVE_SIGNATURE])
 {
 	/* (its second name first: a whole file that is still to take its own) */
 	static const char *const files[] = {PORT_SAVE_CAMPAIGN_FILE PORT_SAVE_WHOLE, PORT_SAVE_CAMPAIGN_FILE};
@@ -171,9 +183,11 @@ static int port_save_campaign_mark(const char *folder, long long *size, unsigned
 	return got < 0 ? -1 : got == PORT_SAVE_SIGNATURE;
 }
 
-/* Return 1 if another save has a campaign of the same size with the same
-   signature. A rename starts by copying the campaign. If either campaign
-   cannot be read, we cannot establish a match between them. */
+/* Return 1 if another folder under the same parent has a campaign of the
+   same size with the same signature. Skip names that start with a dot.
+   A rename reserves the main file
+   before copying the campaign. If either campaign cannot be read, we cannot
+   establish a match between them. */
 static int port_save_campaign_is_a_copy(const char *folder)
 {
 	const char *const own = strrchr(folder, '/') + 1, *name;
@@ -199,7 +213,9 @@ static int port_save_campaign_is_a_copy(const char *folder)
 
 /* Checks whether the save's folder holds player data, apart from its name and picture.
    A nonempty campaign outside a .port-new- file counts even on its own. Beside an empty or zero-filled main file,
-   it counts unless another save has a campaign of the same size with the same last 20 bytes.
+   it counts unless port_save_campaign_is_a_copy finds a match in another folder under the same parent.
+   A match requires more than 20 bytes, equal sizes and identical last 20 bytes.
+   Folder names that start with a dot are skipped.
    What cannot be read just now counts as player data. */
 int port_save_has_files(const char *folder)
 {
@@ -214,9 +230,10 @@ int port_save_has_files(const char *folder)
 		if (kind == PORT_SAVE_ENTRY_NONE)
 			continue;
 		snprintf(path, sizeof(path), "%s/%s", folder, name);
-		/* A first profile may still be waiting beside its empty file.
-		   A campaign alone can be a copy made during a rename. */
-		if (strstr(name, PORT_SAVE_SIDE))
+		/* A side file counts only if it is the main file's and may be whole:
+		   a first profile may still be waiting there beside its empty file.
+		   A campaign's side file can be a copy made during a rename. */
+		if (kind != PORT_SAVE_ENTRY_UNKNOWN && strstr(name, PORT_SAVE_SIDE))
 			found = kind == PORT_SAVE_ENTRY_OWN && port_save_file_signed(path) != 0;
 		else if (stat(path, &status) != 0)
 			found = 1;
@@ -226,7 +243,7 @@ int port_save_has_files(const char *folder)
 			campaign |= status.st_size > 0;
 		else
 		{
-			own = 1;
+			own |= kind == PORT_SAVE_ENTRY_OWN;
 			found = status.st_size > 0 && port_file_may_have_nonzero_bytes(path);
 		}
 	}
@@ -234,14 +251,16 @@ int port_save_has_files(const char *folder)
 	return found || (campaign && (!own || !port_save_campaign_is_a_copy(folder)));
 }
 
-/* Checks the save's main file for a valid signature or a file of zeros awaiting the final write of a rename. */
+/* Returns what the save's main file is (enum port_save_main in save_folders.h). Of several such files a signed one counts
+   first, then one that cannot be read just now, then a file of zeros, which awaits the final write of a rename or the rest
+   of a copy, and then a damaged one. */
 int port_save_state(const char *folder)
 {
 	char *const names = port_folder_names(folder);
 	const char *name;
-	int state = PORT_SAVE_MAIN_UNRECOGNIZED, unread = 0;
+	int state = PORT_SAVE_MAIN_MISSING, unread = 0;
 	if (!names)
-		return port_is_there(-1) < 0 ? PORT_SAVE_MAIN_UNREAD : PORT_SAVE_MAIN_UNRECOGNIZED;
+		return port_is_there(-1) < 0 ? PORT_SAVE_MAIN_UNREAD : PORT_SAVE_MAIN_MISSING;
 	for (name = names; state != PORT_SAVE_MAIN_SIGNED && *name; name = port_next_name(name))
 	{
 		char path[PORT_PATH_SIZE + 320];
@@ -260,6 +279,8 @@ int port_save_state(const char *folder)
 			unread = 1;
 		else if (status.st_size > 0 && !port_file_may_have_nonzero_bytes(path))
 			state = PORT_SAVE_MAIN_ZERO_FILLED;
+		else if (status.st_size > 0 && state == PORT_SAVE_MAIN_MISSING)
+			state = PORT_SAVE_MAIN_DAMAGED;
 	}
 	free(names);
 	return state != PORT_SAVE_MAIN_SIGNED && unread ? PORT_SAVE_MAIN_UNREAD : state;
@@ -307,56 +328,7 @@ int port_save_is_bare(const char *folder)
 	return bare && !port_save_has_files(folder);
 }
 
-/* ---- the saves that the game has ---- */
-
-/* the names of their folders, in the order in which the game was given them */
-static char (*port_known_saves)[PORT_SAVE_DIRECTORY_KEPT + 1];
-static size_t port_known_saves_count;
-
-/* Returns the save's place in that order, or the number of all where the game does not have it. */
-size_t port_save_known_place(const char *folder_name)
-{
-	size_t i;
-	for (i = 0; i < port_known_saves_count && strcmp(port_known_saves[i], folder_name) != 0; i++)
-		;
-	return i;
-}
-
-int port_save_known(const char *folder_name)
-{
-	return port_save_known_place(folder_name) < port_known_saves_count;
-}
-
-/* Puts a save at the end of the list, unless the game has it already.
-   Without the memory for one more, the save stays one that the game does not have. */
-void port_save_known_note(const char *folder_name)
-{
-	void *grown;
-	if (port_save_known(folder_name))
-		return;
-	grown = realloc(port_known_saves, (port_known_saves_count + 1) * sizeof(*port_known_saves));
-	if (!grown)
-		return;
-	port_known_saves = (char (*)[PORT_SAVE_DIRECTORY_KEPT + 1])grown;
-	snprintf(port_known_saves[port_known_saves_count++], sizeof(*port_known_saves), "%s", folder_name);
-}
-
-/* Takes a save off the list, and the order of the others stays. */
-void port_save_known_forget(const char *folder_name)
-{
-	const size_t place = port_save_known_place(folder_name);
-	if (place == port_known_saves_count)
-		return;
-	port_known_saves_count--;
-	memmove(port_known_saves + place, port_known_saves + place + 1, (port_known_saves_count - place) * sizeof(*port_known_saves));
-}
-
-void port_save_known_forget_all(void)
-{
-	port_known_saves_count = 0;
-}
-
-/* ---- a save that was being made ---- */
+/* ---- the age of a folder, and a save that was being made ---- */
 
 /* Returns how far the folder's last change is from now, in milliseconds.
    Its time may lie ahead of the PC's clock because a server has a clock
@@ -369,21 +341,11 @@ int64_t port_save_change_apart(const struct stat *status)
 	return apart < 0 ? -apart : apart;
 }
 
-/* The game creates an empty or zero-filled file before writing the save.
-   Hide an unfinished save once the folder's timestamp is at least 200 ms
-   from the current time. Until then another program may still be writing it.
-   Always allow a save that the game has. Cleanup has a separate, much
-   longer delay (PORT_SAVE_BARE_SECONDS). */
-#define PORT_SAVE_MAKING_MS 200
-
+/* Even a brand new folder can be all a killed program left. */
 static int port_save_half_made(const char *folder)
 {
 	const char *own = strrchr(folder, '/') + 1;
-	struct stat status;
-	if (!port_save_folder_named(own) || port_save_known(own))
-		return 0;
-	return stat(folder, &status) == 0 && port_save_change_apart(&status) >= PORT_SAVE_MAKING_MS &&
-		!port_save_has_files(folder);
+	return port_save_folder_named(own) && !port_save_known(own) && !port_save_has_files(folder);
 }
 
 /* ---- the name ---- */

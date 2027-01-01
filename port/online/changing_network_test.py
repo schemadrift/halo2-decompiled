@@ -3,7 +3,7 @@
 stranger and a flood of datagrams do to the native networking
 (changing_network_test.cpp, changing_network_test_host.c).
 
-    python3 port/online/changing_network_test.py                # every part, about half a minute
+    python3 port/online/changing_network_test.py                # every part, under a minute
     python3 port/online/changing_network_test.py --only gap,gone
     python3 port/online/changing_network_test.py --online DIR   # the folder's files from DIR
 
@@ -16,9 +16,9 @@ this machine and the host's network settings stay unchanged.
   tunnel-later starts a VPN after the game. moved changes the card's address.
   In slow-list the system takes three seconds to list its cards.
   none starts without a card, then adds IPv6 and finally IPv4.
-- gap cuts the network twice for 1.5 seconds. long-gap cuts it for 8 seconds.
-  gap-after-a-wait cuts it for 1.5 seconds after 12 seconds without a network
-  update. gone cuts it for 13 seconds.
+- gap cuts the network twice for 1.5 seconds. long-gap cuts it for 19 seconds.
+  gap-after-a-wait cuts it for 1.5 seconds after 27 seconds without a network
+  update. gone cuts it for 28 seconds.
 - taken occupies every set of ports until one comes free. robbed takes a
   port while the network is down.
 - doubles sends repeated datagrams, datagrams for another machine and
@@ -26,12 +26,15 @@ this machine and the host's network settings stay unchanged.
 - others checks who receives the PC's other address. nobody checks that
   the game sends no probes to a broadcast or loopback address.
 - flood sends 5,000 and 10,000 datagrams a second alongside a member's traffic.
-  drown floods all four ports at once. probes repeatedly asks for replies without session data.
+  probes repeatedly asks for replies without session data.
+- drown counts how many datagrams each of the four busy ports gives the
+  game in two frames, with a clock that advances as the game reads.
 
-The last three measure time and run one at a time. The others run alongside
+flood and probes measure time and run one at a time. The others run alongside
 them. Needs Linux with user namespaces, the ip command and the port's compiler.
 Output goes to build/port/changing-network/.
-Exit status 0 when no selected part fails. The two tunnel tests count
+Exit status 0 when no selected part fails, 1 when one does or the build
+fails, and 3 when this machine cannot run the test. The two tunnel tests count
 as passes if the system cannot open a tunnel."""
 import argparse
 import concurrent.futures
@@ -48,8 +51,8 @@ import test_settings  # noqa: E402  (port/test_settings.py)
 
 WAITING = ["cards", "tunnel", "tunnel-later", "cable", "late", "slow-list", "moved",
            "gap", "long-gap", "gap-after-a-wait", "gone", "none", "doubles",
-           "others", "nobody", "taken", "robbed"]
-MEASURING = ["flood", "drown", "probes"]
+           "others", "nobody", "taken", "robbed", "drown"]
+MEASURING = ["flood", "probes"]
 HOST_SIDE = build_test.PORT_HOST_SOURCES + ("changing_network_test_host.c",)
 PART_SECONDS = 120
 
@@ -58,15 +61,14 @@ def build(online, out):
     """Build the test in out and return its path. Take the networking
     sources from online and the changing_network test files from here."""
     probe = build_test.load_probe(ROOT)
-    like = argparse.Namespace(compiler="clang", target="msvc-elf", std="gnu++11", cc="fastcall", host_headers=False)
     os.makedirs(out, exist_ok=True)
 
     def source(name):
         return os.path.join(HERE if name.startswith("changing_network") else online, name)
 
     jobs = []
-    for name in ("online_offline.cpp",) + build_test.NATIVE_GAME_SIDE + ("changing_network_test.cpp",):
-        command = build_test.compile_command(probe, like, source(name))
+    for name in build_test.OFFLINE_GAME_SIDE + build_test.NATIVE_GAME_SIDE + ("changing_network_test.cpp",):
+        command = build_test.compile_command(probe, build_test.CLANG_TEST_OPTIONS, source(name))
         jobs.append((name, command[:-1] + ["-I" + online, build_test.NATIVE_FLAG, command[-1]]))
     for name in HOST_SIDE:
         jobs.append((name, build_test.RUNTIME_CC + [build_test.NATIVE_FLAG, "-I" + online, "-c", source(name)]))
@@ -88,7 +90,7 @@ def build(online, out):
         if code:
             sys.exit("cannot build " + made)
     program = os.path.join(out, "changing_network_test")
-    p = subprocess.run(["clang++", "--target=i686-linux-gnu", "-fuse-ld=bfd", "-no-pie", "-pthread"] +
+    p = subprocess.run(build_test.CLANG_LINK + ["-pthread", "-Wl,--wrap=" + build_test.TEST_CLOCK] +
                        [d[0] for d in done] + ["-o", program, "-lm", "-ldl"], capture_output=True, text=True)
     if p.returncode:
         sys.exit(p.stderr[-3000:])
@@ -96,8 +98,10 @@ def build(online, out):
 
 
 def run(program, part):
-    """One part in a network of its own: (its exit status, what it printed)."""
-    loopback = "ip link set lo up; " if part in MEASURING + ["doubles", "taken"] else ""
+    """Run one part in a network of its own. Return its exit status and what it printed.
+    The status is 3 when the part does not end within PART_SECONDS. The parts named here have
+    the loopback interface from the start. others, nobody and none bring it up themselves."""
+    loopback = "ip link set lo up; " if part in MEASURING + ["doubles", "taken", "drown"] else ""
     env = {k: v for k, v in test_settings.fresh().items() if k not in ("DISPLAY", "WAYLAND_DISPLAY")}
     try:
         p = subprocess.run(["unshare", "-Urn", "sh", "-c", loopback + 'exec "$@"', "sh", program, part], env=env,

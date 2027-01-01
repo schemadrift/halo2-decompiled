@@ -67,7 +67,10 @@ final class DiscImage implements GameFiles.Tree, Closeable {
         return new File(folder).getName();
     }
 
-    // A folder's ID is its path with a slash behind it, a file's its path.
+    // Lists what lies directly in a folder of the image.
+    // A file ID is its path. A folder ID is its path with a trailing slash. The ID of the whole image is empty.
+    // No time of a change is known here. Where the file begins stands in its place, and Copy compares it before it
+    // goes on with an earlier copy.
     public List<GameFiles.Entry> children(String folder) throws IOException {
         List<GameFiles.Entry> entries = new ArrayList<>();
         Set<String> folders = new HashSet<>();
@@ -75,12 +78,15 @@ final class DiscImage implements GameFiles.Tree, Closeable {
             String path = file.getKey();
             if (!path.startsWith(folder))
                 continue;
-            String name = path.substring(folder.length());
-            int slash = name.indexOf('/');
-            if (slash < 0)
+            int slash = path.indexOf('/', folder.length());
+            if (slash < 0) {
+                String name = path.substring(folder.length());
                 entries.add(new GameFiles.Entry(name, path, false, file.getValue().bytes, file.getValue().start));
-            else if (folders.add(name.substring(0, slash)))
-                entries.add(new GameFiles.Entry(name.substring(0, slash), folder + name.substring(0, slash + 1), true, 0, 0));
+            } else {
+                String child = path.substring(folder.length(), slash);
+                if (folders.add(child))
+                    entries.add(new GameFiles.Entry(child, path.substring(0, slash + 1), true, 0, 0));
+            }
         }
         return entries;
     }
@@ -107,12 +113,6 @@ final class DiscImage implements GameFiles.Tree, Closeable {
                 if (got > 0)
                     at += got;
                 return got;
-            }
-
-            public long skip(long count) {
-                long skipped = Math.max(0, Math.min(count, place.bytes - at));
-                at += skipped;
-                return skipped;
             }
         };
     }

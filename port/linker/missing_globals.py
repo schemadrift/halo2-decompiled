@@ -12,7 +12,7 @@ import struct
 
 from .common import ROOT, from_root, plural, run, stem_of
 from .compiler_errors import ERROR_RE
-from .names import MS_DATA_RE, SPECIAL_RE, c_name, name_parts
+from .names import MS_DATA_RE, SPECIAL_RE, c_name, name_parts, qualified_parts
 from .objects import (
     ELF_REL, ELF_RELA, ELF_SYMBOL_ENTRY, R_386_32, R_386_GOTOFF, SHT_NOBITS, SHT_REL, SHT_RELA, elf_section_table,
     elf_sections, read_elf_object, read_symbols
@@ -133,7 +133,7 @@ def global_sizes(compile_cmd, out, items, jobs):
     cands = dict((m, list(srcs)[:GLOBAL_TRIES]) for m, q, srcs in items)
     qualified = dict((m, q) for m, q, srcs in items)
 
-    def one(job):
+    def measure_file(job):
         src, names, k = job
         unit = udir / (stem_of(src) + ("" if k == 0 else ".%d" % (k + 1)) + ".cpp")
         return sizes_in(compile_cmd, src, unit, [(m, qualified[m]) for m in names])
@@ -149,7 +149,7 @@ def global_sizes(compile_cmd, out, items, jobs):
         if not by_file:
             break
         with concurrent.futures.ThreadPoolExecutor(max(1, jobs)) as ex:
-            for got in ex.map(one, [(f, ms, k) for f, ms in sorted(by_file.items())]):
+            for got in ex.map(measure_file, [(f, ms, k) for f, ms in sorted(by_file.items())]):
                 sizes.update(got)
     return sizes
 
@@ -200,7 +200,7 @@ def declared_at(link, ident, users, measured_in):
     if not users:
         return "", ""
     index = link.index
-    file, line = index.visible_decl(ident, measured_in or users[0], False)
+    file, line = index.visible_decl(ident, measured_in or users[0], is_def=False)
     if not line:
         site, decls = index.declared_port.get(ident), index.var_decls.get(ident)
         file, line = site.rsplit(":", 1) if site else decls[0][:2] if decls else ("", 0)
@@ -215,13 +215,14 @@ def declared_at(link, ident, users, measured_in):
 
 def stand_in_size(measured, top, users, tried):
     """Return the stand-in's size in bytes and an explanation of the estimate.
-    measured is the result from global_sizes or (None, None, None). Use the whole
-    variable's size when available. Otherwise cover the element at the highest
+    measured is one entry from global_sizes, (bytes, 'whole' or 'element', game file),
+    or (None, None, None) if the measurement fails. Use the whole variable's size
+    when available. Otherwise cover the element at the highest
     constant offset, or allow UNMEASURED_ACCESS_BYTES there if the element size
     is unknown. Both estimates reserve at least GLOBAL_FLOOR bytes.
     top is the highest constant offset or None. Treat a missing offset as zero.
-    users lists the game files that use the variable. tried counts the files
-    tried for a measurement. Both help explain the result."""
+    users lists the game files that use the variable. tried counts the candidate
+    files up to GLOBAL_TRIES. Both help explain a failed measurement."""
     size, how, by = measured
     highest = "highest constant offset %s, at least %d" % ("none" if top is None else top, GLOBAL_FLOOR)
     if how == "whole":
@@ -244,8 +245,10 @@ def stand_in_globals(link, missing):
         plain = link.plain.get(mangled, mangled)
         if SPECIAL_RE.match(plain) or "`" in plain:
             continue
-        qualified = name_parts(plain, mangled)[0] if mangled.startswith(("?", "_Z")) else c_name(mangled)
-        ident = qualified.split("::")[-1]
+        if mangled.startswith(("?", "_Z")):
+            qualified, ident, _ = name_parts(plain, mangled)
+        else:
+            qualified, ident, _ = qualified_parts(c_name(mangled))
         if MS_DATA_RE.match(mangled) or mangled.startswith("_Z") or ident in link.index.var_decls:
             users = sorted(link.file_of(o) for o in link.symbols.asked_by[mangled]
                            if o not in link.port_objects and link.file_of(o).endswith(".cpp"))
@@ -266,6 +269,6 @@ def stand_in_globals(link, missing):
         found.append((mangled, size))
         rows.append((groups.get(mangled, "unknown"), plain, mangled, size, how, *declared_at(link, ident, users, measured[2]),
                      len(users), ", ".join(users[:6])))
-    link.list("globals.tsv", ("group", "symbol", "mangled", "bytes", "sized by", "declared at", "declaration", "game files",
-                              "first files"), rows)
+    link.write_list("globals.tsv", ("group", "symbol", "mangled", "bytes", "sized by", "declared at", "declaration", "game files",
+                                    "first files"), rows)
     return found

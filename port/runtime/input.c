@@ -18,12 +18,13 @@
      used (the game keeps no memory units on the port: always none).
    - XInputOpen(XDEVICE_TYPE_GAMEPAD, port, XDEVICE_NO_SLOT, NULL) returns a
      handle or NULL; XInputGetCapabilities returns ERROR_SUCCESS with
-     SubType XINPUT_DEVSUBTYPE_GC_GAMEPAD (1). The game also accepts _ALT (2).
+     SubType XINPUT_DEVSUBTYPE_GC_GAMEPAD (1) or _ALT (2), which the game
+     only chooses pictures with (HALO2_PORT_GAMEPAD_KIND).
    - input_read_gamepads tests XInputGetState with SUCCEEDED, so a failure must
      have the top bit set: the port returns E_FAIL then.
    - input_send_rumble sends rumble again only when the request's status is
-     ERROR_SUCCESS and waits while it is ERROR_IO_PENDING; the port takes a
-     request at once and marks it ERROR_SUCCESS. */
+     ERROR_SUCCESS. It skips the gamepad while the status is ERROR_IO_PENDING.
+     The port takes a request at once and marks it ERROR_SUCCESS. */
 
 #ifdef _WIN32
 #include "host_windows.h" /* the same calls on Windows */
@@ -38,13 +39,15 @@
 #endif
 
 #include "runtime.h"
+#include "host_settings.h"
 #include "monotonic.h"
 #include "input_presses.h"
 #include "stick_reach.h"
 
 #ifdef __APPLE__
-/* port/macos/host/gamepad_mac.c: looks at the gamepads, once a frame, with
-   one plugged in or none */
+/* port/macos/host/gamepad_mac.c: polls gamepads on the main thread when
+   the backend starts and on each check for changes while it runs,
+   with one plugged in or none */
 void PORT_HOST_CALL port_mac_gamepads_poll(void);
 #endif
 
@@ -60,6 +63,7 @@ struct port_xdevice_type port_xdevice_voice_microphone = {0};
 struct port_xdevice_type port_xdevice_voice_headphone = {0};
 
 #define PORT_GAMEPAD_PORTS 4
+#define PORT_ERROR_NO_DEVICE PORT_ERROR_HOST(19) /* ENODEV */
 
 struct port_gamepad
 {
@@ -80,11 +84,12 @@ static struct
 	int there;
 	struct port_input_gamepad state;
 	struct port_input_presses presses;
-} port_gamepad_second[PORT_GAMEPAD_PORTS];
-/* the port whose keyboard lets a gamepad in when no other port is free
-   (port_gamepad_lend), or -1; and the one where a gamepad has come in that the
-   keyboard's source has not been told of yet, or -1: that gamepad may be gone
-   again, and another one there. Lock held */
+} port_gamepad_keyboard[PORT_GAMEPAD_PORTS];
+/* port_gamepad_lent is the port whose keyboard lets a gamepad in when no other
+   requested port is free (port_gamepad_lend), or -1. port_gamepad_let_in is the port
+   where a gamepad has come in that way, or -1. It stays set until the next
+   port_gamepad_lend tells the keyboard's source. By then that gamepad may be
+   gone again, and another one there. Lock held. */
 static int port_gamepad_lent = -1;
 static int port_gamepad_let_in = -1;
 static DWORD port_gamepad_insertions;
@@ -125,7 +130,7 @@ static void port_gamepad_connect_locked(int port)
 {
 	memset(&port_gamepads[port], 0, sizeof(port_gamepads[port]));
 	port_gamepads[port].connected = 1;
-	if (!port_gamepad_second[port].there)
+	if (!port_gamepad_keyboard[port].there)
 		port_gamepad_insertions |= 1u << port;
 }
 
@@ -151,7 +156,7 @@ void PORT_HOST_CALL port_gamepad_disconnect(int port)
 		port_gamepads[port].connected = 0;
 		/* a keyboard beside it goes too, until its next key: the player is
 		   not at it, and the game pauses and asks as it would have */
-		port_gamepad_second[port].there = 0;
+		port_gamepad_keyboard[port].there = 0;
 		port_gamepad_removals |= 1u << port;
 		port_gamepad_insertions &= ~(1u << port);
 	}
@@ -180,18 +185,19 @@ static int port_gamepad_take(unsigned ports)
 	}
 	/* If no requested port is free, try the keyboard's port if the mask
 	   allows it. Keep the keyboard's state and pending presses alongside
-	   the new gamepad. The game already has this port open. */
+	   the new gamepad. The keyboard's insertion already covers this port. */
 	if (result < 0 && port_gamepad_lent >= 0 && (ports & ~script_ports & (1u << port_gamepad_lent)))
 	{
 		result = port_gamepad_lent;
 		port_gamepad_lent = -1;
 		port_gamepad_let_in = result;
-		port_gamepad_second[result].there = 1;
-		port_gamepad_second[result].state = port_gamepads[result].state.Gamepad;
-		port_gamepad_second[result].presses = port_gamepads[result].presses;
+		port_gamepad_keyboard[result].there = 1;
+		port_gamepad_keyboard[result].state = port_gamepads[result].state.Gamepad;
+		port_gamepad_keyboard[result].presses = port_gamepads[result].presses;
 		port_gamepad_connect_locked(result);
-		/* the keyboard's port was none the player is away from; the new
-		   gamepad's is one, as long as the others' are */
+		/* The window leaves the keyboard's own port out of the ports the
+		   player is away from. While the player is away from any other
+		   port, the new gamepad's port is away too. */
 		if (port_gamepad_away_ports)
 			port_gamepad_away_ports |= 1u << result;
 	}
@@ -214,6 +220,9 @@ void PORT_HOST_CALL port_gamepad_device(int port)
 	if (port < 0 || port >= PORT_GAMEPAD_PORTS)
 		return;
 	pthread_mutex_lock(&port_input_lock);
+	struct port_input_presses *presses = &port_gamepads[port].presses;
+	if (!presses->last_read_ns)
+		presses->last_read_ns = presses->last_look_ns = port_monotonic_ns();
 	port_gamepads[port].is_real_gamepad = 1;
 	pthread_mutex_unlock(&port_input_lock);
 }
@@ -237,7 +246,7 @@ static void port_input_forget(void)
 		for (i = 0; i < PORT_INPUT_BUTTONS; i++)
 		{
 			port_gamepads[port].presses.button[i].waiting = 0;
-			port_gamepad_second[port].presses.button[i].waiting = 0;
+			port_gamepad_keyboard[port].presses.button[i].waiting = 0;
 		}
 	port_input_forgets++;
 }
@@ -277,14 +286,14 @@ unsigned PORT_HOST_CALL port_gamepad_forgotten(void)
 /* Clears queued presses on all ports after a long gap in this port's reads
    during a film. On the console the game missed presses made while a film
    hid a loading. Lock held, before a port's read. */
-static void port_input_film_read(int port)
+static void port_input_forget_after_gap(int port)
 {
-	uint64_t last = port_gamepads[port].presses.read;
-	if (port_gamepad_second[port].presses.read > last)
-		last = port_gamepad_second[port].presses.read;
+	uint64_t last = port_gamepads[port].presses.last_read_ns;
+	if (port_gamepad_keyboard[port].presses.last_read_ns > last)
+		last = port_gamepad_keyboard[port].presses.last_read_ns;
 	if (port_input_film_from > last)
 		last = port_input_film_from;
-	if (port_input_film && port_monotonic_ns() - last > PORT_INPUT_AWAY)
+	if (port_input_film && port_monotonic_ns() - last > PORT_INPUT_LONG_GAP_NS)
 		port_input_forget();
 }
 
@@ -293,14 +302,14 @@ int PORT_HOST_CALL port_gamepad_down(char *text, unsigned size)
 	static const char *const names[] = {"a", "b", "x", "y", "black", "white", "left trigger",
 		"right trigger", "up", "down", "left", "right", "start", "back", "left stick", "right stick"};
 	unsigned used = 0;
-	int port, i, count = 0;
+	int seat, i, count = 0;
 	if (size)
 		text[0] = 0;
 	pthread_mutex_lock(&port_input_lock);
-	for (port = 0; port < PORT_GAMEPAD_PORTS; port++)
+	for (seat = 0; seat < PORT_GAMEPAD_PORTS; seat++)
 		for (i = 0; i < (int)(sizeof(names) / sizeof(names[0])); i++)
 		{
-			const struct port_input_gamepad *given = port_input_given[port];
+			const struct port_input_gamepad *given = port_input_given[seat];
 			int value = i < PORT_ANALOG_COUNT ? given[0].bAnalogButtons[i] :
 				given[0].wButtons >> (i - PORT_ANALOG_COUNT) & 1;
 			if (i < PORT_ANALOG_COUNT && given[1].bAnalogButtons[i] > value)
@@ -310,7 +319,7 @@ int PORT_HOST_CALL port_gamepad_down(char *text, unsigned size)
 			if (used < size)
 				used += (unsigned)snprintf(text + used, size - used,
 					i < PORT_ANALOG_COUNT ? "%sgamepad %d: %s (%d)" : "%sgamepad %d: %s",
-					count ? ", " : "", port + 1, names[i], value);
+					count ? ", " : "", seat + 1, names[i], value);
 			count++;
 		}
 	pthread_mutex_unlock(&port_input_lock);
@@ -323,7 +332,10 @@ void PORT_HOST_CALL port_gamepad_set_state(int port, WORD buttons, const BYTE an
 	port_gamepad_set_state_at(port, 0, buttons, analog, left_x, left_y, right_x, right_y);
 }
 
-/* a gamepad's new state, a real one's sticks with the console's reach; lock held */
+/* Replaces a port's state (port_input_change) and counts the change. A real
+   gamepad's sticks first get the console's reach, but touch controls do not.
+   when is the time of the change in monotonic nanoseconds, or 0 for now.
+   Lock held. */
 static void port_gamepad_change(int port, uint64_t when, WORD buttons, const BYTE analog[PORT_ANALOG_COUNT],
 	short left_x, short left_y, short right_x, short right_y)
 {
@@ -334,6 +346,16 @@ static void port_gamepad_change(int port, uint64_t when, WORD buttons, const BYT
 	}
 	port_input_change(&port_gamepads[port].presses, port_gamepads[port].is_real_gamepad, when ? when : port_monotonic_ns(),
 		&port_gamepads[port].state.Gamepad, buttons, analog, left_x, left_y, right_x, right_y);
+	/* A release ends the hold from before focus returned, even if
+	   the player presses again before the next console sample. */
+	for (int i = 0; i < PORT_INPUT_BUTTONS; i++)
+	{
+		struct port_input_button *button = &port_gamepads[port].presses.button[i];
+		if (button->held_over && (i < PORT_ANALOG_COUNT ?
+			!port_input_analog_down(button, port_gamepads[port].state.Gamepad.bAnalogButtons[i]) :
+			!(buttons & (1u << (i - PORT_ANALOG_COUNT)))))
+			button->held_over = button->down = 0;
+	}
 	/* the first word counts the changes (the port's choice; the game does
 	   not read it) */
 	port_gamepads[port].state.port_change_count++;
@@ -357,7 +379,7 @@ int PORT_HOST_CALL port_gamepad_lend(int port, WORD buttons, const BYTE analog[P
 	if (port < 0 || port >= PORT_GAMEPAD_PORTS)
 		return 0;
 	pthread_mutex_lock(&port_input_lock);
-	beside = port_gamepad_second[port].there || port_gamepad_let_in == port;
+	beside = port_gamepad_keyboard[port].there || port_gamepad_let_in == port;
 	port_gamepad_let_in = -1;
 	if (!beside)
 	{
@@ -374,18 +396,21 @@ void PORT_HOST_CALL port_gamepad_beside(int port, WORD buttons, const BYTE analo
 	if (port < 0 || port >= PORT_GAMEPAD_PORTS)
 		return;
 	pthread_mutex_lock(&port_input_lock);
-	if (!port_gamepad_second[port].there)
+	if (!port_gamepad_keyboard[port].there)
 	{
 		/* no key of the time before counts */
-		memset(&port_gamepad_second[port], 0, sizeof(port_gamepad_second[port]));
-		port_gamepad_second[port].there = 1;
+		memset(&port_gamepad_keyboard[port], 0, sizeof(port_gamepad_keyboard[port]));
+		port_gamepad_keyboard[port].there = 1;
 		if (!port_gamepads[port].connected)
 		{
 			memset(&port_gamepads[port], 0, sizeof(port_gamepads[port]));
 			port_gamepad_insertions |= 1u << port;
 		}
 	}
-	port_input_change(&port_gamepad_second[port].presses, 0, 0, &port_gamepad_second[port].state, buttons, analog, left_x, left_y, right_x, right_y);
+	/* With a window callback, the window itself queues taps until the read. */
+	int at_read = port_gamepad_port_before_read[port] != NULL;
+	port_input_change(&port_gamepad_keyboard[port].presses, at_read, 0, &port_gamepad_keyboard[port].state,
+		buttons, analog, left_x, left_y, right_x, right_y);
 	port_gamepad_changes[port]++;
 	pthread_mutex_unlock(&port_input_lock);
 }
@@ -396,7 +421,7 @@ int PORT_HOST_CALL port_gamepad_beside_there(int port)
 	if (port < 0 || port >= PORT_GAMEPAD_PORTS)
 		return 0;
 	pthread_mutex_lock(&port_input_lock);
-	there = port_gamepad_second[port].there;
+	there = port_gamepad_keyboard[port].there;
 	pthread_mutex_unlock(&port_input_lock);
 	return there;
 }
@@ -409,22 +434,22 @@ static int port_stick_distance(short x, short y)
 
 /* a gamepad's state with the keyboard's: every button either holds, and of
    each stick the source that pushes it further; lock held */
-static void port_gamepad_join(struct port_input_gamepad *pad, const struct port_input_gamepad *second)
+static void port_gamepad_join(struct port_input_gamepad *pad, const struct port_input_gamepad *keyboard)
 {
 	int i;
-	pad->wButtons |= second->wButtons;
+	pad->wButtons |= keyboard->wButtons;
 	for (i = 0; i < PORT_ANALOG_COUNT; i++)
-		if (second->bAnalogButtons[i] > pad->bAnalogButtons[i])
-			pad->bAnalogButtons[i] = second->bAnalogButtons[i];
-	if (port_stick_distance(second->sThumbLX, second->sThumbLY) > port_stick_distance(pad->sThumbLX, pad->sThumbLY))
+		if (keyboard->bAnalogButtons[i] > pad->bAnalogButtons[i])
+			pad->bAnalogButtons[i] = keyboard->bAnalogButtons[i];
+	if (port_stick_distance(keyboard->sThumbLX, keyboard->sThumbLY) > port_stick_distance(pad->sThumbLX, pad->sThumbLY))
 	{
-		pad->sThumbLX = second->sThumbLX;
-		pad->sThumbLY = second->sThumbLY;
+		pad->sThumbLX = keyboard->sThumbLX;
+		pad->sThumbLY = keyboard->sThumbLY;
 	}
-	if (port_stick_distance(second->sThumbRX, second->sThumbRY) > port_stick_distance(pad->sThumbRX, pad->sThumbRY))
+	if (port_stick_distance(keyboard->sThumbRX, keyboard->sThumbRY) > port_stick_distance(pad->sThumbRX, pad->sThumbRY))
 	{
-		pad->sThumbRX = second->sThumbRX;
-		pad->sThumbRY = second->sThumbRY;
+		pad->sThumbRX = keyboard->sThumbRX;
+		pad->sThumbRY = keyboard->sThumbRY;
 	}
 }
 
@@ -446,7 +471,7 @@ int PORT_HOST_CALL port_gamepad_state_read(int port)
 		return 0;
 	pthread_mutex_lock(&port_input_lock);
 	read = port_gamepad_read_change[port] == port_gamepad_changes[port] && !port_input_waiting(&port_gamepads[port].presses) &&
-		!port_input_waiting(&port_gamepad_second[port].presses);
+		!port_input_waiting(&port_gamepad_keyboard[port].presses);
 	pthread_mutex_unlock(&port_input_lock);
 	return read;
 }
@@ -470,8 +495,23 @@ void PORT_HOST_CALL port_gamepad_rumble(int port, WORD *left, WORD *right)
 		return;
 	away = port_gamepad_is_away(port);
 	pthread_mutex_lock(&port_input_lock);
+	away |= !port_gamepads[port].connected;
 	*left = away ? 0 : port_gamepads[port].rumble_left;
 	*right = away ? 0 : port_gamepads[port].rumble_right;
+	pthread_mutex_unlock(&port_input_lock);
+}
+
+/* Drop the keyboard state a quiet frame handed over before focus was lost. */
+void PORT_HOST_CALL port_gamepad_release_keys(int port)
+{
+	pthread_mutex_lock(&port_input_lock);
+	if (port >= 0 && port == port_gamepad_lent)
+	{
+		memset(&port_gamepads[port].presses, 0, sizeof(port_gamepads[port].presses));
+		memset(&port_gamepads[port].state.Gamepad, 0, sizeof(port_gamepads[port].state.Gamepad));
+	}
+	else if (port >= 0 && port < PORT_GAMEPAD_PORTS && port_gamepad_keyboard[port].there)
+		port_gamepad_keyboard[port] = (__typeof__(port_gamepad_keyboard[port])){.there = 1};
 	pthread_mutex_unlock(&port_input_lock);
 }
 
@@ -480,7 +520,9 @@ void PORT_HOST_CALL port_gamepad_away(unsigned ports)
 	void (PORT_HOST_CALL *send)(void);
 	unsigned back;
 	int port, i;
-	ports &= (1u << PORT_GAMEPAD_PORTS) - 1;
+	/* Nobody is away from a script's gamepad. Its ports are asked for outside the lock, as in port_gamepad_is_away.
+	   That function leaves them out once more, since a followed script can take another port after this call. */
+	ports &= ((1u << PORT_GAMEPAD_PORTS) - 1) & ~port_gamepad_script_ports();
 	pthread_mutex_lock(&port_input_lock);
 	if (port_gamepad_away_ports == ports)
 	{
@@ -545,10 +587,10 @@ void PORT_HOST_CALL port_gamepad_stop_rumble(void)
 		send();
 }
 
-/* the way out: every motor stopped when the program ends through exit (a
+/* port_input_at_exit stops every motor when the program ends through exit. A
    host may leave a gamepad's motors running after the program that
-   started them has ended, where the console stops them with its power).
-   Registered by the first XInitDevices, so it runs before every exit-time
+   started them has ended, where the console stops them with its power.
+   The first XInitDevices registers it, so it runs before every exit-time
    function registered earlier: the port's end of a run (port/link/
    start.cpp's on_exit, registered before the game's main function runs)
    ends the process at once, and would otherwise come first.
@@ -590,13 +632,16 @@ static void port_input_register_exit(void)
    Either the keyboard or a gamepad can get the first port. A player who
    switches between them could lose the offer of that profile.
 
-   On the console the player chooses the port. Here the first press of Start
-   or A at the title chooses player one. If the keyboard or gamepad that
-   sends the press is in another seat, it trades places with the one in
-   the first seat. The new order stays in effect.
+   On the console the player chooses the port. Here a press of Start
+   or A outside a film can choose player one. If several presses are
+   waiting, the lowest seat number wins. If that seat is not the first
+   and the game knows the first gamepad, the two trade places.
+   If the first gamepad is gone, the player keeps the current seat.
+   The new order stays in effect.
 
-   Until then the game reads the others as still, since it must not see the
-   press where it came. Any other button chooses nothing (a click into the window
+   Until then the game reads the others as still while the first gamepad is
+   connected and no film is playing. It must not see the press where it came.
+   Any other button chooses nothing (a click into the window
    is one), nor does a press that ends a film. A gamepad script has its own order,
    and so has a program in which the keyboard has no port to itself. */
 
@@ -630,17 +675,21 @@ int PORT_HOST_CALL port_gamepad_seat(int port)
 	return seat;
 }
 
-int PORT_HOST_CALL port_gamepad_tilt(int port, int may_turn, int zoomed, float *right, float *down)
+#if defined(__ANDROID__) || defined(PORT_ANDROID_TEST)
+int PORT_HOST_CALL port_gamepad_tilt(int seat, int may_turn, int zoomed, float *right, float *down)
 {
 	*right = *down = 0;
-#if defined(__ANDROID__) || defined(PORT_ANDROID_TEST)
 	extern int port_android_tilt(int may_turn, int zoomed, float *right, float *down);
-	return port == port_gamepad_seat(0) && port_android_tilt(may_turn, zoomed, right, down);
-#else
-	(void)port, (void)may_turn, (void)zoomed;
-	return 0;
-#endif
+	return seat == port_gamepad_seat(0) && port_android_tilt(may_turn, zoomed, right, down);
 }
+#else
+int PORT_HOST_CALL port_gamepad_tilt(int seat, int may_turn, int zoomed, float *right, float *down)
+{
+	*right = *down = 0;
+	(void)seat, (void)may_turn, (void)zoomed;
+	return 0;
+}
+#endif
 
 /* the ports of a mask as the game knows them; lock held */
 static DWORD port_input_seats_of(DWORD ports)
@@ -671,7 +720,8 @@ static int port_input_opens(int port)
 }
 
 /* a gamepad as the game reads it before the first press: still. A press of
-   start or A waits for its place, and any other is over; lock held */
+   start or A waits for its place. Other queued presses are lost, but a
+   button still held can count on a later read. Lock held. */
 static void port_input_read_still(int port, XINPUT_STATE *state)
 {
 	struct port_input_presses *presses = &port_gamepads[port].presses;
@@ -681,7 +731,7 @@ static void port_input_read_still(int port, XINPUT_STATE *state)
 	for (i = 0; i < PORT_INPUT_BUTTONS; i++)
 		if (i != PORT_ANALOG_A && i != PORT_INPUT_START)
 			presses->button[i].waiting = 0;
-	presses->read = presses->look = port_monotonic_ns();
+	presses->last_read_ns = presses->last_look_ns = port_monotonic_ns();
 }
 
 /* brings a gamepad up to date, just before it is read: its port's own call
@@ -704,8 +754,9 @@ static void port_input_bring_up_to_date(int port)
 /* Swaps the first seat with the first other seat that has a pending
    Start or A press. The game must already know the first gamepad.
    Its own Start or A press takes priority and needs no swap.
-   With no other gamepad there is nothing to swap. A press that comes
-   after this check on another seat waits for the next frame. */
+   With no other gamepad there is nothing to swap. A later press on
+   another seat waits for the next check if the order is still undecided
+   and the first gamepad is still connected. */
 static void port_input_take_seat(void)
 {
 	int seat, unseated, others = 0;
@@ -716,8 +767,8 @@ static void port_input_take_seat(void)
 	pthread_mutex_unlock(&port_input_lock);
 	if (!unseated || !others)
 		return;
-	for (seat = 0; seat < PORT_GAMEPAD_PORTS; seat++)
-		port_input_bring_up_to_date(seat);
+	for (int port = 0; port < PORT_GAMEPAD_PORTS; port++)
+		port_input_bring_up_to_date(port);
 	pthread_mutex_lock(&port_input_lock);
 	if (port_input_is_known(port_input_seats[0]) && !port_input_opens(port_input_seats[0]))
 	{
@@ -736,11 +787,30 @@ static void port_input_take_seat(void)
 
 /* ---- the game's side ---- */
 
+/* Android and the Mac poll for changes here. The PC backends report
+   changes without a poll from the game. */
+#if defined(__ANDROID__) || defined(PORT_ANDROID_TEST)
+extern void port_android_pads(void);
+extern void port_android_changes(void);
+static void port_input_start(void) { port_android_pads(); }
+static void port_input_poll(void) { port_android_changes(); }
+#elif defined(_WIN32)
+static void port_input_start(void) { port_windows_gamepads_start(); }
+static void port_input_poll(void) {}
+#elif defined(__APPLE__)
+static void port_input_start(void) { port_evdev_start(); }
+static void port_input_poll(void) { port_mac_gamepads_poll(); }
+#else
+static void port_input_start(void) { port_evdev_start(); }
+static void port_input_poll(void) {}
+#endif
+
 /* Starts the gamepad script or the host's gamepad backend.
    A script chooses its own ports. Otherwise the Android, Windows, Linux
    or Mac backend finds the gamepads. The Mac supplies its own
    port_evdev_start (port/macos/host/gamepad_mac.c).
-   XGetDeviceChanges reports each gamepad as the backend finds it.
+   XGetDeviceChanges reports a new gamepad if it is still connected
+   and did not join a port already occupied by the keyboard.
 
    input_open_devices asks for four gamepads and voice devices. The slots
    are fixed, so the allocation requests need no work. The first call
@@ -758,14 +828,7 @@ void WINAPI port_XInitDevices(DWORD count, XDEVICE_PREALLOC_TYPE *types)
 		pthread_mutex_unlock(&port_input_lock);
 		return;
 	}
-#if defined(__ANDROID__) || defined(PORT_ANDROID_TEST)
-	extern void port_android_pads(void);
-	port_android_pads();
-#elif defined(_WIN32)
-	port_windows_gamepads_start();
-#else
-	port_evdev_start();
-#endif
+	port_input_start();
 }
 
 PORT_EXPORT(XGetDeviceChanges, "_XGetDeviceChanges@12");
@@ -776,13 +839,7 @@ BOOL WINAPI port_XGetDeviceChanges(struct port_xdevice_type *type, DWORD *insert
 	*removals = 0;
 	if (type != &port_xdevice_gamepad)
 		return FALSE;
-#ifdef __APPLE__
-	port_mac_gamepads_poll();
-#endif
-#if defined(__ANDROID__) || defined(PORT_ANDROID_TEST)
-	extern void port_android_changes(void);
-	port_android_changes();
-#endif
+	port_input_poll();
 	pthread_mutex_lock(&port_input_lock);
 	*insertions = port_input_seats_of(port_gamepad_insertions);
 	*removals = port_input_seats_of(port_gamepad_removals);
@@ -790,7 +847,7 @@ BOOL WINAPI port_XGetDeviceChanges(struct port_xdevice_type *type, DWORD *insert
 	port_gamepad_removals = 0;
 	changed = *insertions != 0 || *removals != 0;
 	pthread_mutex_unlock(&port_input_lock);
-	port_input_take_seat(); /* (the game asks once a picture, before its reads) */
+	port_input_take_seat(); /* (the game asks before its reads and separately before the intro) */
 	return changed;
 }
 
@@ -803,13 +860,14 @@ static int port_device_seat(HANDLE device)
 	return object ? (int)(uintptr_t)object - 1 : -1;
 }
 
-/* the gamepad the game reads there, or -1 */
+/* Returns the backend port that supplies the seat of a device handle, or -1
+   for an invalid handle. */
 static int port_device_port(HANDLE device)
 {
-	int port = port_device_seat(device);
+	const int seat = port_device_seat(device);
+	int port;
 	pthread_mutex_lock(&port_input_lock);
-	if (port >= 0)
-		port = port_input_seats[port];
+	port = seat >= 0 ? port_input_seats[seat] : seat; /* preserve the invalid handle result */
 	pthread_mutex_unlock(&port_input_lock);
 	return port;
 }
@@ -817,37 +875,45 @@ static int port_device_port(HANDLE device)
 /* With the input lock held, return true if either source supplies this backend port. */
 static int port_input_has_source(int port)
 {
-	return port_gamepads[port].connected || port_gamepad_second[port].there;
+	return port_gamepads[port].connected || port_gamepad_keyboard[port].there;
 }
 
 PORT_EXPORT(XInputOpen, "_XInputOpen@16");
-HANDLE WINAPI port_XInputOpen(struct port_xdevice_type *type, DWORD port, DWORD slot, void *parameters)
+HANDLE WINAPI port_XInputOpen(struct port_xdevice_type *type, DWORD seat, DWORD slot, void *parameters)
 {
 	const int fifty = port_video_fifty();
 	int connected;
 	(void)slot;
 	(void)parameters;
-	if (type != &port_xdevice_gamepad || port >= PORT_GAMEPAD_PORTS)
+	if (type != &port_xdevice_gamepad || seat >= PORT_GAMEPAD_PORTS)
 	{
 		port_set_error(PORT_ERROR_INVALID_PARAMETER);
 		return NULL;
 	}
 	pthread_mutex_lock(&port_input_lock);
-	port_input_picture = fifty ? PORT_INPUT_PICTURE_50 : PORT_INPUT_PICTURE_60;
-	connected = port_input_has_source(port_input_seats[port]);
+	port_input_picture_ns = fifty ? PORT_INPUT_PICTURE_50 : PORT_INPUT_PICTURE_60;
+	connected = port_input_has_source(port_input_seats[seat]);
 	pthread_mutex_unlock(&port_input_lock);
 	if (!connected)
 	{
-		port_set_error(PORT_ERROR_HOST(19)); /* ENODEV */
+		port_set_error(PORT_ERROR_NO_DEVICE);
 		return NULL;
 	}
-	return port_handle_new(PORT_HANDLE_DEVICE, (void *)(uintptr_t)(port + 1), NULL);
+	return port_handle_new(PORT_HANDLE_DEVICE, (void *)(uintptr_t)(seat + 1), NULL);
 }
 
 PORT_EXPORT(XInputClose, "_XInputClose@4");
 void WINAPI port_XInputClose(HANDLE device)
 {
 	port_handle_close_kind(device, PORT_HANDLE_DEVICE);
+}
+
+/* Which of the console's two gamepads the game's screens are to show: the big one, or the slim one if the player asks
+   for it. */
+static BYTE port_gamepad_kind(void)
+{
+	const char *kind = port_setting("HALO2_PORT_GAMEPAD_KIND");
+	return kind && !strcmp(kind, "slim") ? XINPUT_DEVSUBTYPE_GC_GAMEPAD_ALT : XINPUT_DEVSUBTYPE_GC_GAMEPAD;
 }
 
 PORT_EXPORT(XInputGetCapabilities, "_XInputGetCapabilities@8");
@@ -861,8 +927,8 @@ DWORD WINAPI port_XInputGetCapabilities(HANDLE device, XINPUT_CAPABILITIES *capa
 	connected = port_input_has_source(port);
 	pthread_mutex_unlock(&port_input_lock);
 	if (!connected)
-		return PORT_ERROR_HOST(19);
-	capabilities->SubType = XINPUT_DEVSUBTYPE_GC_GAMEPAD;
+		return PORT_ERROR_NO_DEVICE;
+	capabilities->SubType = port_gamepad_kind();
 	return ERROR_SUCCESS;
 }
 
@@ -875,7 +941,7 @@ DWORD WINAPI port_XInputGetState(HANDLE device, XINPUT_STATE *state)
 	if (port < 0)
 		return result;
 	pthread_mutex_lock(&port_input_lock);
-	port_input_film_read(port);
+	port_input_forget_after_gap(port);
 	pthread_mutex_unlock(&port_input_lock);
 	port_input_bring_up_to_date(port);
 	away = port_gamepad_is_away(port);
@@ -893,10 +959,11 @@ DWORD WINAPI port_XInputGetState(HANDLE device, XINPUT_STATE *state)
 		state->Gamepad = port_input_taken(&port_gamepads[port].presses, port_gamepads[port].is_real_gamepad,
 			&port_gamepads[port].state.Gamepad);
 		port_input_leave_out(&port_gamepads[port].presses, &state->Gamepad, away);
-		if (port_gamepad_second[port].there)
+		if (port_gamepad_keyboard[port].there)
 		{
-			const struct port_input_gamepad second = port_input_taken(&port_gamepad_second[port].presses, 0, &port_gamepad_second[port].state);
-			port_gamepad_join(&state->Gamepad, &second);
+			const struct port_input_gamepad keyboard = port_input_taken(&port_gamepad_keyboard[port].presses,
+				0, &port_gamepad_keyboard[port].state);
+			port_gamepad_join(&state->Gamepad, &keyboard);
 		}
 		port_input_given[seat][1] = port_input_given[seat][0];
 		port_input_given[seat][0] = state->Gamepad;
@@ -906,6 +973,19 @@ DWORD WINAPI port_XInputGetState(HANDLE device, XINPUT_STATE *state)
 	pthread_mutex_unlock(&port_input_lock);
 	return result;
 }
+
+/* Android needs the new speeds at once. Call the backend outside the lock. */
+#if defined(__ANDROID__) || defined(PORT_ANDROID_TEST)
+static void port_input_unlock_rumble(void)
+{
+	void (PORT_HOST_CALL *send)(void) = port_gamepad_send_rumble;
+	pthread_mutex_unlock(&port_input_lock);
+	if (send)
+		send();
+}
+#else
+static void port_input_unlock_rumble(void) { pthread_mutex_unlock(&port_input_lock); }
+#endif
 
 PORT_EXPORT(XInputSetState, "_XInputSetState@8");
 void WINAPI port_XInputSetState(HANDLE device, XINPUT_FEEDBACK *feedback)
@@ -921,13 +1001,6 @@ void WINAPI port_XInputSetState(HANDLE device, XINPUT_FEEDBACK *feedback)
 		port_gamepads[port].rumble_left = feedback->Rumble.wLeftMotorSpeed;
 		port_gamepads[port].rumble_right = feedback->Rumble.wRightMotorSpeed;
 	}
-#if defined(__ANDROID__) || defined(PORT_ANDROID_TEST)
-	void (PORT_HOST_CALL *send)(void) = port_gamepad_send_rumble;
-	pthread_mutex_unlock(&port_input_lock);
-	if (send)
-		send();
-#else
-	pthread_mutex_unlock(&port_input_lock);
-#endif
+	port_input_unlock_rumble();
 	feedback->Header.dwStatus = ERROR_SUCCESS;
 }

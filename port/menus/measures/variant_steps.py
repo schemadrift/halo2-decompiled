@@ -1,4 +1,6 @@
-"""Measure variant settings during editing and play, and check which changes the game keeps."""
+"""Measure variant settings during editing and play, and check which changes the game keeps.
+Start with variant_measurement, which makes the reading for {variant WHAT NAME}, and judge_variant, which judges it.
+WHAT is begins, kept, plays, places or puts. docs/measuring.md explains them ("A player's settings")."""
 from measures.level_things import level_census
 from measures.places import judge_map_places, watch_map_places
 from measures.variant import FIELDS, SHARED, VARIANT_AT, VARIANT_SIZE, values_of
@@ -8,7 +10,9 @@ from runner.screens import MANAGER
 
 
 def previous_settings(got, results):
-    """Return the last matching settings in this run, falling back to a saved run only for playback."""
+    """Return the settings to compare with GOT, or None if no matching settings are available.
+    Take the last matching reading in RESULTS for the same variant. Match "kept" with "begins"
+    and other readings with "kept" or "puts". Only "plays" can fall back to a saved run."""
     sources = ("begins",) if got["what"] == "kept" else ("kept", "puts")
     matches = [r for r in results if r.get("what") in sources and r.get("variant") == got["variant"]]
     if matches:
@@ -30,7 +34,8 @@ def judge_variant(got, results):
     """Return the checks for one variant measurement.
     Check map placements for places and each setting written by the runner for puts.
     A begins reading supplies the starting values and has no checks of its own.
-    Compare a saved variant with its starting settings and a running variant with the saved or written values.
+    Compare the edited variant before the save press with its starting settings.
+    Compare a running variant's menu settings with those read before the save press, after any runner writes.
     RESULTS supplies the other readings for the same variant."""
     if got["what"] == "places":
         return judge_map_places(got)
@@ -76,7 +81,7 @@ def put_setting(probe, at, setting, value):
 
 def variant_measurement(probe):
     """Record the edited or running variant without pressing buttons. A puts step writes and reads back
-    each hexadecimal setting-value pair. A places step watches the map instead."""
+    each hexadecimal setting-value pair. A places step also watches the map."""
     words = probe.name.split()
     _, what, variant_key = words[:3]
     yield lambda: True

@@ -4,7 +4,7 @@ Positive turns go left. Angles are in degrees except for the yaw stored in a sta
 import collections
 import math
 
-WATCH_UNIT = (0.9, 1.1)     # three floats whose length is always in here are a direction
+DIRECTION_LENGTH = (0.9, 1.1)     # three floats whose length is always in here are a direction
 
 
 def distance(a, b):
@@ -12,8 +12,9 @@ def distance(a, b):
 
 
 def is_direction(values):
-    vs = [v for v in values if isinstance(v, list) and len(v) == 3]
-    return bool(vs) and all(WATCH_UNIT[0] <= distance(v, (0, 0, 0)) <= WATCH_UNIT[1] for v in vs)
+    """Return True if there is at least one three-component list and all such lists have near-unit length."""
+    vectors = [v for v in values if isinstance(v, list) and len(v) == 3]
+    return bool(vectors) and all(DIRECTION_LENGTH[0] <= distance(v, (0, 0, 0)) <= DIRECTION_LENGTH[1] for v in vectors)
 
 
 def angles(v):
@@ -27,7 +28,7 @@ def turn(a, b):
     way round."""
     pa, ya = angles(a)
     pb, yb = angles(b)
-    return pb - pa, off(ya, yb)
+    return pb - pa, angle_change(ya, yb)
 
 
 def flat(a, b):
@@ -40,7 +41,7 @@ def bearing(a, b):
     return math.degrees(math.atan2(b[1] - a[1], b[0] - a[0]))
 
 
-def off(a, b):
+def angle_change(a, b):
     """B - A in degrees, the short way round."""
     return (b - a + 180.0) % 360.0 - 180.0
 
@@ -62,8 +63,8 @@ def volume_inside(point, position, forward, up, extents):
     return all(0.0 < l < e for l, e in zip(local, extents)), local
 
 
-def volume_centre(position, forward, up, extents):
-    """The middle of a volume's box (trigger_volume_list_objects's centre)."""
+def volume_center(position, forward, up, extents):
+    """The middle of a volume's box (trigger_volume_list_objects's center)."""
     left = cross(up, forward)
     return [position[i] + 0.5 * (extents[0] * forward[i] + extents[1] * left[i] + extents[2] * up[i])
             for i in range(3)]
@@ -78,12 +79,13 @@ def box_parts(box, lead="volume "):
     return None if None in parts else BoxParts(*parts)
 
 
-def box_centre(box):
-    return volume_centre(*box_parts(box))
+def box_center(box):
+    return volume_center(*box_parts(box))
 
 
 def rotate_from_node(matrix, vector):
-    """Rotate a vector into world coordinates using the node's forward, left and up axes."""
+    """Rotate a vector from a node's frame into world coordinates, by the node's forward, left and up axes.
+    A node is a part of an object's model with a place and axes of its own. from_node() has the layout of MATRIX."""
     return [matrix[1 + i] * vector[0] + matrix[4 + i] * vector[1] + matrix[7 + i] * vector[2] for i in range(3)]
 
 
@@ -100,8 +102,8 @@ def to_node(matrix, point):
 
 
 def frame_to_world(frame, place):
-    """A place of the player's start frame (x forward, y left, z up from the start's centre) as a point of the world. FRAME:
-    (the start's centre, its facing in radians)."""
+    """A place of the player's start frame (x forward, y left, z up from the start's center) as a point of the world. FRAME:
+    (the start's center, its facing in radians)."""
     c, yaw = frame
     return [c[0] + place[0] * math.cos(yaw) - place[1] * math.sin(yaw),
             c[1] + place[0] * math.sin(yaw) + place[1] * math.cos(yaw),

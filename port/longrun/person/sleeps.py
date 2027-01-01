@@ -1,4 +1,4 @@
-"""The PC sleeps while the game stands somewhere, and the sound card goes and comes back."""
+"""Simulate PC sleep and the loss and return of a sound card while the game runs."""
 
 from person import screens
 from rules.troubles import RATE, judge_card, judge_sleep
@@ -8,7 +8,7 @@ MAX_GAME_SECONDS_DURING_SLEEP = 8
 
 class Sleeps:
     def sleeps(self, kept):
-        """The PC asleep in the menus, in a loading screen, in a level and in a split screen game."""
+        """Simulate PC sleep in the menus, in a loading screen, in a level and in a split screen game."""
         yield from self.begin(kept)
         yield from self.wait(3)
         yield from self.sleep("main menu")
@@ -81,7 +81,8 @@ class Sleeps:
 
     def card_gone(self, seconds, speakers):
         """Remove the card for SECONDS and restore it with the SPEAKERS layout.
-        An empty string keeps the same layout."""
+        An empty string keeps the same layout. For the Linux program SPEAKERS is a channel map ("1,2,3,7,5,6").
+        For the Windows program it is the number of channels and their hexadecimal mask ("6:3f")."""
         usual = yield from self.ticks_a_second(4)
         before = self.game.sounds()[0]
         self.run.ask("%d %s\n" % (seconds * 1000, speakers))

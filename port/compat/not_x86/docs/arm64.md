@@ -3,9 +3,9 @@
 For the shared library on Android 11 and later see [the Android build,
 app calls and tests](../../../android/README.md).
 
-The game keeps four-byte addresses in its records and maps. It runs as 64-bit
-code with everything it can point to below 4 GB. As in alosec's Apple Silicon
-port, the C that talks to the system still uses native addresses.
+The game runs as 64-bit code with four-byte addresses. Linux and Android use the low 4 GB.
+[The Mac](../../../macos/README.md#how-it-works) adds a base address to reach a higher 4 GB range.
+The C code that talks to the system uses native addresses. The steps below describe Linux.
 
 `python3 port/probe.py --compiler clang --target arm64-32 --objects` starts
 with clang's intermediate code for 32-bit Windows on ARM to keep Microsoft's
@@ -23,14 +23,14 @@ optimiser.
 | What goes over | How |
 | --- | --- |
 | whole numbers, 64-bit numbers, floats, `bool`, `short` | as between two C functions: eight registers for numbers, eight for floats, then the stack. The side that receives a narrow one widens it itself |
-| but a float that a C++ function returns | as a `double`, on 32-bit ARM too, since [the console's roundings](../../docs/float_rounding.md) hand it back unrounded. C code that calls such a function declares a `double`. A C function returns the float it says |
+| but a float that a C++ function returns | as a `double`, on 32-bit ARM too. [The rounding rules](../../docs/float_rounding.md) decide whether to round it to float first. The C caller declares a `double`. A C function returns the float it declares |
 | a length passed as a native `size_t` | The game has a four-byte count. Before a direct call, `arm64.py` clears the upper half of each size register listed in `SIZE_REGISTERS`, including for tail calls. |
 | an address | zero above bit 31. The app checks native pointer returns and stores before the game takes the low word |
 | a function's address, either way | the same; both sides' code lies in the low image, placed there by Linux or by `loader.c` |
-| a record of up to four floats, by value or returned | as between two C functions |
-| another record by value | its words, 4 bytes each, one after another: the C side has to take them so |
-| another returned record | the game's side writes it where a first, ordinary argument points. (C's own rule has a register for that address, and up to 16 bytes come back in two) |
-| any number of values (`printf`) | one last address, of the values: 4 bytes each, 8 for a `double` or a 64-bit number. The C side's function has the name `port_values_NAME`; the C runtime has those that the game calls |
+| a record of up to four floats, or of up to four doubles, by value or returned | as between two C functions |
+| another record by value | its words, 4 bytes each, or 8 where a field needs an address that is a multiple of 8, one after another: the C side has to take them so |
+| another returned record | a plain record of up to 4 bytes comes back in a register. For any other, the game's side writes the record to the address that it gets as a first, ordinary argument. (C's own rule has a register for that address, and up to 16 bytes come back in two) |
+| any number of values (`printf`) | one last address, of the values: 4 bytes each, but 8 at a multiple of 8 for a `double` or a 64-bit number. The C side's function has the name `port_values_NAME`; the C runtime has those that the game calls |
 | a class's table of functions, the list of what runs before `main` | 4 bytes an entry. The C library reads that list with 8, so the program calls it itself (`low_memory.c`) |
 | exceptions, thread storage | the game has neither. The port's own thread variables stay on the C side |
 
@@ -38,7 +38,7 @@ The game's inline helpers (`xmmintrin.h`, `x86_in_c.h`) are part of its objects 
 nothing new; the vector calls become the processor's vector unit, which on 64-bit ARM
 keeps very small numbers.
 
-**What has to lie below 4 GB:** the program, the heap, every stack that game code runs on
+**Linux and Android** need room below 4 GB for the program, heap, every stack game code runs on
 (it hands out addresses of its own variables), and texts of the C library that the port
 passes on, including the environment. `low_memory.c` serves the tests and the full link.
 
@@ -69,8 +69,8 @@ address must fit in a game word. The programs check this on open. The app uses a
 Both widen signed file offsets on seek. A game argument list goes to the port's formatter.
 
 The link keeps the system's constructors separate. It puts the game's list in
-`game_starts`, changes the game's entry name and starts it on a low stack after
-running that list. In the two programs the heap grows from 0x20000000 towards 0x40000000. Stacks start
+`game_starts` and changes the game's entry name. At its start the program runs that list
+on a low stack, then the game. In the two programs the heap grows from 0x20000000 towards 0x40000000. Stacks start
 there and end before 0x50000000. The thread wrapper sets the stack before calling
 the system library. A game callback needs both low code and a stack like this.
 New anonymous allocations try below 2 GB first, then between 0x84000000 and
@@ -84,8 +84,8 @@ also use `qemu-aarch64`, `taskset`, the ARM64 headers and libraries under
 `/usr/lib/gcc-cross/aarch64-linux-gnu/13` (`KINDS` in `same_answers.py`).
 
 Run these commands from the repository's root. Choose a name for `TAG` and use
-it in both commands that take one. Skip the first command if you already have
-a PC link in `build/port/TAG`. It supplies the object order, the extra files for
+it in both commands that take one. Skip the first command only if the PC link in
+`build/port/TAG` is current and used `--game-opt 2`. It supplies the object order, the extra files for
 inline functions and the names to join. No PC program needs to run for the ARM link.
 
     python3 port/link.py --compiler clang --game-opt 2 --port-opt 3 --tag TAG
@@ -94,8 +94,9 @@ inline functions and the names to join. No PC program needs to run for the ARM l
     python3 port/compat/not_x86/link_arm.py --arm64 --pc TAG
     python3 port/compat/not_x86/family_test.py
 
-`--keep-game` on a later link reuses `arm64-game` after a change to host code
-alone. Rebuild the game after a change to a shared header. `--no-small-disk` skips
+`--keep-game` on a later link reuses the game's objects in `arm64-game` after a
+change to host code alone. If a file that they were made of has changed, the link
+refuses them: leave the option out then. `--no-small-disk` skips
 three cases that use a separate file system. `arm64_test.py` prints the checks
 passed at `-O0` and `-O2`. `arm_test.py` gives a count for the runtime.
 
@@ -108,21 +109,24 @@ The graphics tests include the random vertex programs from
 `port/graphics/host/program_test.c`. They use `HALO2_PORT_VERTEX_CODE=check`
 to compare each block with the loops and check that generated code ran.
 The drawing tests use four raster threads as in `port/graphics/test.py`.
-The `link` check starts the game for a minute on a fresh empty drive and saves the frame
-and its notes beside the log as `link-start.bmp` and `link-start.bmp.txt`.
+The `link` check starts the game on a fresh empty drive. It waits up to 1,200 seconds
+for frame 30 and the messages about missing map files. It saves the picture and its
+notes beside the log as `link-start.bmp` and `link-start.bmp.txt`.
 
 To try the plain program without game files or devices, leave the drive empty
 and run without sound or a window. Expect messages about missing files and the
 disc error picture in `build/port/arm64/run/frame.bmp`. The game keeps drawing
-it until `timeout` ends the run after 60 seconds. Status 124 is expected.
+it until `timeout` ends this manual run after 60 seconds. Status 124 is expected.
+The first line picks one CPU the current process is allowed to use.
 
+    cpu=$(python3 -c 'import os; print(min(os.sched_getaffinity(0)))')
     root="$PWD/build/port/arm64/run"
     mkdir -p "$root/d" "$root/input"
     env -i PATH="$PATH" HOME="$root" HALO2_PORT_ROOT="$root" \
         HALO2_PORT_DRIVE_D="$root/d" HALO2_PORT_INPUT_DIR="$root/input" \
         HALO2_PORT_FRAME_FILE="$root/frame.bmp" HALO2_PORT_WINDOW=0 \
         HALO2_PORT_GRAPHICS=software SDL_VIDEODRIVER=dummy \
-        timeout -k 3 60 qemu-aarch64 -L /usr/aarch64-linux-gnu build/port/arm64/game-arm.elf
+        timeout -k 3 60 taskset -c "$cpu" qemu-aarch64 -L /usr/aarch64-linux-gnu build/port/arm64/game-arm.elf
 
 ## A position-independent start on 64-bit Linux
 
@@ -141,7 +145,7 @@ data is another ELF, the link of the game and the port, with its relocations.
 `loader.c` first tries to reserve the whole image at the address of its first
 loadable segment. It tries a megabyte higher each time until the image would
 extend above 0x10000000, where the runtime's allocations begin.
-It never replaces a mapping. Both links allow 16 KB pages.
+It never replaces a mapping. The small program and the image in it both allow 16 KB pages.
 
 The loader copies the segments into zeroed memory, moves the four- and
 eight-byte addresses and the local address table, and looks up imports in

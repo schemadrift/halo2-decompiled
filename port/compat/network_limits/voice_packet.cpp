@@ -1,6 +1,7 @@
-// The voices of other players. The packet says how many talkers follow and does not have to hold them all.
+// Tests that the reader of voice packets stays inside a packet that promises more talkers than it holds.
+// A packet carries the voices of other players. It says how many talkers follow. A short packet can hold fewer.
 
-#include "../../../src/network_voice.cpp"
+#include "../../../src/sound/network_voice.cpp"
 #include "limits.h"
 
 static s_voice_channels channels;
@@ -20,7 +21,7 @@ static void port_test(void)
 
 	channels.initialized = true;
 	packet[k_voice_header_size + offsetof(s_voice_channel_header, entry_count)] = 1;
-	check_talkers(packet, 1, "a packet with one talker is read to its end");
-	check_talkers(packet, 2, "one that promises a second talker is not read on past its end");
-	check_talkers(packet, k_voice_player_slots - 1, "nor one that promises 15");
+	check_talkers(packet, 1, "the reader returns from a packet with one talker without a read past its end");
+	check_talkers(packet, 2, "and from one that promises a second talker");
+	check_talkers(packet, k_voice_player_slots - 1, "and from one that promises 15");
 }

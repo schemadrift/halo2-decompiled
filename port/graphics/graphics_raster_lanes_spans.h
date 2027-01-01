@@ -5,10 +5,21 @@
    PORT_W(still_run) draws whole groups of a single-color triangle.
    PORT_W(rest) handles pixels left over from a triangle. PORT_W(carry_out)
    shades pixels that wait for more triangles to fill a span.
+   The shading itself is in graphics_pixel_lanes.h and the files it includes:
+   PORT_W(span), PORT_W(shade), PORT_W(levels) and PORT_W(even_shade).
+   graphics_stages.h declares them for each form.
    This file is part of graphics_raster_lanes.h. */
 
-/* a span's inputs from the triangle's corners, a part a vector. SKIP:
-   the groups of parts to leave out, a bit a group */
+/* Compute a span's inputs from the triangle's corners, a part a vector.
+   IN holds the first color at 0 to 3, the second color at 4 to 7, the four
+   stages' coordinates at 8 to 23 and the fog factor at 24. The parts from 4
+   to 23 form groups of four: group 0 is the second color and group 1 + N the
+   coordinates of stage N. Group G begins at 4 + 4 * G.
+   Set bits 1 through 4 in SKIP for the texture coordinate groups to
+   leave out. Keep bit 0 clear. The perspective calculation handles the
+   second color separately and ignores that bit. Flat interpolation
+   fills all four parts of each included group. Perspective interpolation
+   skips third texture coordinates that the draw does not read. */
 PORT_W_INLINE void PORT_W(inputs_of)(struct port_raster_wide const *w, struct PORT_W(waiting) const *p, wide_vec in[25],
 	unsigned skip)
 {
@@ -96,7 +107,10 @@ static __attribute__((noinline)) unsigned long PORT_W(out)(struct port_raster_wi
 	return PORT_W(finish_shaded)(w, unchanged, p->column, p->row, p->depth, lanes, adjacent != 0, out);
 }
 
-/* a whole span whose columns are two apart */
+/* Shade a full span of even columns and return its pixel count for
+   the visibility test. Each lane supplies two columns in two rows.
+   Always call PORT_W(finish) because even an unchanged color must
+   reach the other three pixels. */
 static __attribute__((noinline)) unsigned long PORT_W(out_apart)(struct port_raster_wide const *w,
 	struct PORT_W(waiting) const *p)
 {
@@ -120,7 +134,8 @@ static void PORT_W(even_places)(void const *of, long column, long row, void *inp
 	PORT_W(inputs)(w, &at, (wide_vec *)inputs);
 }
 
-/* GROUPS of a pass that stay as they are: their pixels counted, and how many */
+/* Count the pixels of GROUPS whole groups of a pass that stay as they are,
+   as shaded and as blended, and return how many pixels they are. */
 PORT_W_INLINE unsigned long PORT_W(even_leave)(struct port_raster_wide const *w, unsigned groups)
 {
 	unsigned long const pixels = groups * (unsigned long)PORT_WIDE_LANES;
@@ -129,15 +144,18 @@ PORT_W_INLINE unsigned long PORT_W(even_leave)(struct port_raster_wide const *w,
 	return pixels;
 }
 
-/* a whole group of a triangle whose stages read by rows: the two
-   colors and the fog are weighed */
+/* Draw the whole group P of a triangle whose stages read by rows and return
+   the number of pixels that count for a visibility test. Only the two colors,
+   the fog and the coordinates that w->even names are weighed. A group that
+   PORT_W(even_shade) refuses goes through PORT_W(out). */
 static __attribute__((noinline)) unsigned long PORT_W(out_even)(struct port_raster_wide const *w,
 	struct PORT_W(waiting) const *p)
 {
 	wide_vec in[25], out[4];
 	if (w->even_dark == PORT_DARK_ALL)
 		return PORT_W(even_leave)(w, 1);
-	/* (and the coordinates of the stages a moved read needs) */
+	/* (w->even also holds the groups of coordinates that a dot-product read
+	   needs, a bit a group: PORT_W(even_begin)) */
 	PORT_W(inputs_of)(w, p, in, PORT_COORDINATE_GROUPS & ~w->even);
 	switch (PORT_W(even_shade)(w->plan, w->band, w->pixel, p->column[0], p->row[0], w->even_dark == PORT_DARK_SOME, in, out))
 	{
@@ -219,8 +237,14 @@ PORT_W_INLINE int PORT_W(source_only)(DWORD factor)
 		(factor >= D3DBLEND_CONSTANTCOLOR && factor <= D3DBLEND_INVCONSTANTALPHA);
 }
 
-/* the color of a triangle of one color, from its first whole group P, and
-   how its pixels are blended (port_raster_still_of), saved in NUMBERS */
+/* Shade the first whole group P of a triangle of one color
+   (port_raster_still_of) and save the color in STILL_OUT of NUMBERS.
+   STILL becomes PORT_STILL_BLEND_READY where PORT_W(still_run) can draw the
+   groups: no alpha, depth or stencil test, every byte written, and no blend
+   or a sum whose factors do not read the target. STILL_ADDS and STILL_KEEPS
+   then hold how the pixels are blended. Else STILL becomes
+   PORT_STILL_COLOR_READY and each group goes through PORT_W(out_still).
+   The function writes to NUMBERS despite the const qualifier. */
 static __attribute__((noinline)) void PORT_W(still_begin)(struct port_raster_wide const *numbers, struct PORT_W(waiting) const *p)
 {
 	struct port_raster_wide *w = (struct port_raster_wide *)numbers;
@@ -234,7 +258,7 @@ static __attribute__((noinline)) void PORT_W(still_begin)(struct port_raster_wid
 	pixel->counts->shaded = shaded;
 	for (c = 0; c < 4; c++)
 		w->still_out[c] = out[c][0];
-	w->still = 2;
+	w->still = PORT_STILL_COLOR_READY;
 	if (pixel->alpha_test || pixel->depth || pixel->stencil || w->mask != 0xffffffffu)
 		return;
 	if (pixel->blend && (pixel->operation != D3DBLENDOP_ADD || !PORT_W(source_only)(pixel->source_factor) ||
@@ -249,11 +273,13 @@ static __attribute__((noinline)) void PORT_W(still_begin)(struct port_raster_wid
 		w->still_adds[c] = adds[0];
 		w->still_keeps[c] = keeps[0];
 	}
-	w->still = 3;
+	w->still = PORT_STILL_BLEND_READY;
 }
 
-/* COUNT whole groups of a triangle of one color from COLUMN of ROW on,
-   their blend and bytes (PORT_W(finish)'s sums); the pixels written */
+/* Draw COUNT whole groups of a triangle of one color from COLUMN of ROW on
+   and return the number of pixels written. W's STILL must be
+   PORT_STILL_BLEND_READY (PORT_W(still_begin)). The blend and the bytes are
+   PORT_W(finish)'s sums. */
 static __attribute__((noinline)) unsigned long PORT_W(still_run)(struct port_raster_wide const *w, long column, long row,
 	unsigned long count)
 {
@@ -271,15 +297,15 @@ static __attribute__((noinline)) unsigned long PORT_W(still_run)(struct port_ras
 	PORT_TEST_STILL(&test_run_pixels, count * PORT_WIDE_LANES);
 	if (!blend)
 	{
-		wide_ivec word = { 0 };
-		for (c = 0; c < 4; c++)
-			word |= PORT_W(channel_bytes)(adds[c], c == 3 ? 24 : 16 - 8 * c);
+		wide_ivec word = PORT_W(pack_color)(adds);
 		for (; at < end; at += PORT_WIDE_LANES)
 			port_w_store(at, word);
 		return count * PORT_WIDE_LANES;
 	}
 	for (; at < end; at += PORT_WIDE_LANES)
 	{
+		/* Blend and pack one channel at a time to reduce spills from
+		   vector registers on 32-bit hosts drawing eight pixels as two fours. */
 		wide_ivec words = port_w_load(at), word = { 0 };
 		word |= PORT_W(channel_bytes)(PORT_W(clamp)(adds[0] + PORT_W(byte)(port_w_down(words, 16) & 0xff) * keeps[0]), 16);
 		word |= PORT_W(channel_bytes)(PORT_W(clamp)(adds[1] + PORT_W(byte)(port_w_down(words, 8) & 0xff) * keeps[1]), 8);
@@ -290,7 +316,9 @@ static __attribute__((noinline)) unsigned long PORT_W(still_run)(struct port_ras
 	return count * PORT_WIDE_LANES;
 }
 
-/* a whole group of a triangle of one color that needs the usual finish */
+/* Use the triangle's saved color for every lane of a full group.
+   Run the usual finish and return the number of pixels that count
+   toward visibility. */
 static __attribute__((noinline)) unsigned long PORT_W(out_still)(struct port_raster_wide const *w,
 	struct PORT_W(waiting) const *p)
 {
@@ -331,7 +359,9 @@ static __attribute__((noinline)) unsigned long PORT_W(carry_out)(struct port_ras
 		lanes, 0, out);
 }
 
-/* the numbers a waiting pixel of the draw keeps */
+/* List the numbers that a waiting pixel of the draw keeps in the carry's
+   USED, and their count in USED_COUNT. PORT_W(rest) calls this once, for the
+   draw's first waiting pixels in the band. */
 static __attribute__((noinline)) void PORT_W(carry_begin)(struct port_raster_wide const *w)
 {
 	struct port_raster_carry *carry = w->carry;
@@ -360,11 +390,28 @@ static __attribute__((noinline)) void PORT_W(carry_begin)(struct port_raster_wid
 	carry->used_count = (unsigned)count;
 }
 
+/* Return the vector that the waiting pixels keep under number WHICH (PORT_RASTER_CARRY_), a pixel in each lane: an input, a
+   level, the count or a step of a stage's several reads, or the column, the row or the depth. Whole numbers keep their bits. */
+PORT_W_INLINE wide_vec PORT_W(carry_value)(unsigned which, wide_vec const *in, wide_vec const *lods,
+	struct PORT_W(waiting) const *p)
+{
+	if (which < PORT_RASTER_CARRY_LEVELS)
+		return in[which];
+	if (which < PORT_RASTER_CARRY_COLUMN)
+		return lods[which - PORT_RASTER_CARRY_LEVELS];
+	if (which == PORT_RASTER_CARRY_COLUMN)
+		return *(wide_vec const *)p->column;
+	if (which == PORT_RASTER_CARRY_ROW)
+		return *(wide_vec const *)p->row;
+	return *(wide_vec const *)p->depth;
+}
+
 /* Add the triangle's remaining pixels in this band to the draw's waiting
    pixels. Return the number of pixels finished now. There are too few new
    pixels for a full span, so unused lanes take the first pixel's values.
-   If a level of detail is NaN or a stage uses an earlier stage's texel,
-   draw the new pixels in a span of their own. */
+   If a squared distance used to choose a level, a cube map direction or
+   its change is NaN, draw the new pixels in a span of their own. Do the
+   same if a stage uses an earlier stage's texel. */
 static __attribute__((noinline)) unsigned long PORT_W(rest)(struct port_raster_wide const *w, struct PORT_W(waiting) *p,
 	unsigned lanes)
 {
@@ -391,10 +438,7 @@ static __attribute__((noinline)) unsigned long PORT_W(rest)(struct port_raster_w
 	for (k = 0; k < carry->used_count; k++)
 	{
 		unsigned which = carry->used[k];
-		wide_vec v = which < PORT_RASTER_CARRY_LEVELS ? in[which] : which < PORT_RASTER_CARRY_COLUMN ?
-			lods[which - PORT_RASTER_CARRY_LEVELS] : which == PORT_RASTER_CARRY_COLUMN ? (wide_vec)column :
-			which == PORT_RASTER_CARRY_ROW ? (wide_vec)row : *(wide_vec *)p->depth;
-		port_w_store(carry->numbers[which] + from, v);
+		port_w_store(carry->numbers[which] + from, PORT_W(carry_value)(which, in, lods, p));
 	}
 	if (!from)
 	{
@@ -414,13 +458,17 @@ static __attribute__((noinline)) unsigned long PORT_W(rest)(struct port_raster_w
 	return carry->pending >= PORT_WIDE_LANES ? PORT_W(carry_out)(w) : 0;
 }
 
-/* a group's lanes BITS put behind the PENDING pixels waiting; the pixels
-   that wait now */
+/* Append the lanes selected by BITS to the PENDING pixels in P and
+   return the new number of waiting pixels. BITS must select at least
+   one lane. All lanes must have the same row because the function
+   copies ROW without rearranging its lanes.
+   The caller keeps PENDING below PORT_WIDE_LANES because the function
+   stores a whole vector after the waiting pixels. */
+#if PORT_WIDE_LANES == 8
 PORT_W_INLINE unsigned PORT_W(wait)(struct PORT_W(waiting) *p, unsigned pending, int bits, wide_ivec column, wide_ivec row,
 	wide_ivec depth, wide_vec const edge[3], int perspective)
 {
 	int i;
-#if PORT_WIDE_LANES == 8
 	__m256i left = PORT_M(cvtepu8_epi32)(_mm_loadl_epi64((__m128i const *)(void const *)port_wide_left[bits]));
 	PORT_M(storeu_si256)((__m256i *)(void *)(p->column + pending), PORT_M(permutevar8x32_epi32)((__m256i)column, left));
 	PORT_M(storeu_si256)((__m256i *)(void *)(p->row + pending), (__m256i)row);
@@ -429,11 +477,16 @@ PORT_W_INLINE unsigned PORT_W(wait)(struct PORT_W(waiting) *p, unsigned pending,
 		for (i = 0; i < 3; i++)
 			PORT_M(storeu_ps)(p->edge[i] + pending, PORT_M(permutevar8x32_ps)((__m256)edge[i], left));
 	return pending + (unsigned)__builtin_popcount((unsigned)bits);
+}
 #else
-	int __attribute__((aligned(16))) own[2][4];
+PORT_W_INLINE unsigned PORT_W(wait)(struct PORT_W(waiting) *p, unsigned pending, int bits, wide_ivec column, wide_ivec row,
+	wide_ivec depth, wide_vec const edge[3], int perspective)
+{
+	int i;
+	int __attribute__((aligned(16))) columns[4], depths[4];
 	float __attribute__((aligned(16))) own_edge[3][4];
-	*(wide_ivec *)own[0] = column;
-	*(wide_ivec *)own[1] = depth;
+	*(wide_ivec *)columns = column;
+	*(wide_ivec *)depths = depth;
 	if (perspective)
 		for (i = 0; i < 3; i++)
 			*(wide_vec *)own_edge[i] = edge[i];
@@ -442,13 +495,13 @@ PORT_W_INLINE unsigned PORT_W(wait)(struct PORT_W(waiting) *p, unsigned pending,
 	{
 		int lane = __builtin_ctz((unsigned)bits);
 		bits &= bits - 1;
-		p->column[pending] = own[0][lane];
-		p->depth[pending] = own[1][lane];
+		p->column[pending] = columns[lane];
+		p->depth[pending] = depths[lane];
 		if (perspective)
 			for (i = 0; i < 3; i++)
 				p->edge[i][pending] = own_edge[i][lane];
 		pending++;
 	} while (bits);
 	return pending;
-#endif
 }
+#endif

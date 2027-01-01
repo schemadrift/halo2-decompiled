@@ -1,15 +1,11 @@
 // Check how a path goes around an obstacle. Rounding a length too soon can change which corner the actor
 // chooses.
 
-#include "../../../src/path_obstacles_and_smoothing.cpp"
+#include "../../../src/ai/movement/path_obstacles_and_smoothing.cpp"
 #include <string.h>
 #include "check.h"
 
-/* Each row holds 15 inputs and 13 console results in the field order below.
-   The console takes the square root of the sum of the two squares before rounding that sum to float.
-   Some lengths use an unrounded y difference in one factor of the square. The corner choice also
-   depends on comparing unrounded path lengths. The port rounds these lengths and differences where the
-   source stores them, so some results are off by the steps in port_paths_off. */
+/* The inputs at the start of each row of port_paths, in the order of its numbers. */
 struct s_port_path_inputs
 {
 	point2f corners[2], center, previous;
@@ -18,10 +14,13 @@ struct s_port_path_inputs
 	real obstacle_scale;
 };
 
+/* How the results name the corner that the actor goes to. */
+static real const k_right_corner = 1.0f, k_left_corner = 2.0f;
+
 struct s_port_path_results
 {
 	point2f waypoint, left_point, right_point;
-	real preferred, mirrored;
+	real preferred, mirrored;                   /* k_right_corner or k_left_corner */
 	point2f right_direction, left_direction;
 	real tangent_length;
 };
@@ -30,6 +29,10 @@ enum { k_path_inputs = 15, k_path_results = 13 };
 static_assert(sizeof(s_port_path_inputs) == k_path_inputs * sizeof(real), "path inputs must be consecutive");
 static_assert(sizeof(s_port_path_results) == k_path_results * sizeof(real), "path results must be consecutive");
 
+/* Each row holds 15 inputs and 13 console results, as the bits of floats, in the field order of the two structs above.
+   The console takes the square root of the sum of the two squares before rounding that sum to float.
+   Some lengths use an unrounded y difference in one factor of the square. The corner choice also
+   depends on comparing unrounded path lengths. */
 static unsigned long const port_paths[][k_path_inputs + k_path_results] =
 {
 	{ 0xc0af67e9, 0xbe5bb4c1, 0xbf4beeb2, 0x3e1e756e, 0xc0dfe279, 0xbf892c4b, 0xbee45671, 0xc0d036ab,
@@ -54,7 +57,9 @@ static unsigned long const port_paths[][k_path_inputs + k_path_results] =
 	  0x3f7ff944, 0xbc6ae57a, 0x3f7f9270, 0x3d6cbf7e, 0x401666b5 }
 };
 
-/* How many steps of its last digit each result may be off. The fifth of the fourth row, 0.023, is the difference of two
+/* How many steps of its last digit each result may be off. The port rounds some of the lengths and differences that
+   the console keeps unrounded where the source stores them, and all of them without optimization. U marks the steps
+   of the unoptimized port alone. The fifth of the fourth row, 0.023, is the difference of two
    numbers near 1.5: one step of theirs is 64 of its own. */
 #define U PORT_UNOPTIMIZED
 static int const port_paths_off[][k_path_results] =
@@ -79,6 +84,18 @@ real vector2f_signed_angle_between(vector2f const *a, vector2f const *b) { retur
 
 static s_obstacle_list port_obstacles;
 
+/* Returns the corner to expect for the two mirrored paths, which are equally long. The argument is the console's corner.
+   The console and the optimized port keep the right path's differences unrounded, so either path can come out shorter.
+   An unoptimized port rounds both alike, so there the right one is never the shorter, and a tie goes to the left. */
+static real port_expected_mirrored(real console)
+{
+#ifdef __OPTIMIZE__
+	return console;
+#else
+	return k_left_corner;
+#endif
+}
+
 static void port_test(void)
 {
 	int const rows = NUMBEROF(port_paths);
@@ -98,20 +115,18 @@ static void port_test(void)
 		path_corner_get_tangent_point(&start, &end, path.tangent_scale * 0.25f, false, &result.left_point);
 		path_corner_get_tangent_point(&start, &end, 4.0f, true, &result.right_point);
 
-		/* Record 1 for right and 2 for left. First try five arbitrary points.
+		/* Which corner does the actor go to? First try five arbitrary points.
 		   Then use end and its reflection across the x axis as the two corners.
 		   The other three points lie on that axis, so the paths have equal lengths before
-		   rounding. Only the right path keeps its coordinate differences unrounded. */
+		   rounding. The console and the optimized port keep the coordinate differences
+		   unrounded only for the right path. The unoptimized port rounds them for both paths. */
 		result.preferred = path_is_right_corner_preferred(&start, &end, &path.center, &path.previous,
-			&path.current) ? 1.0f : 2.0f;
+			&path.current) ? k_right_corner : k_left_corner;
 		point2f origin = { start.x, 0.0f }, endpoint = { start.y, 0.0f };
 		point2f reflected = { end.x, 0.0f - end.y }, current_on_axis = { path.center.x, 0.0f };
 		result.mirrored = path_is_right_corner_preferred(&origin, &endpoint, &end, &reflected,
-			&current_on_axis) ? 1.0f : 2.0f;
-#ifndef __OPTIMIZE__
-		/* The mirrored ways are equally long. Here both are rounded alike, so the right one is never the shorter. */
-		expected.mirrored = 2.0f;
-#endif
+			&current_on_axis) ? k_right_corner : k_left_corner;
+		expected.mirrored = port_expected_mirrored(expected.mirrored);
 
 		/* Record both tangent directions and the tangent length for one circular obstacle. */
 		port_obstacles.count = 1;

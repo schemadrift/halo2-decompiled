@@ -1,5 +1,8 @@
 """Test how functions.discover finds function boundaries in x86 code.
 
+Start at FakeImage and test_call_and_padding for synthetic code or
+test_retail_known_functions for the full XBE check.
+
 Run pytest tests/test_functions.py. Most tests use synthetic instructions.
 The retail check uses RETAIL_XBE or orig/default.xbe and skips if absent.
 
@@ -196,8 +199,9 @@ def test_weak_start_at_padding_is_not_a_function():
 
 
 def test_weak_start_inside_an_earlier_weak_function_is_dropped():
-    # Both pointers in .data suggest function starts. The first points to
-    # 31 inc instructions and a ret at 0x1010. The second points inside that run.
+    # Both pointers in .data suggest function starts. At 0x1010 the first
+    # points to a run of 31 inc instructions followed by ret. The second
+    # points inside that run.
     code = pad(bytes.fromhex('c3'), 0x10) + bytes.fromhex('40' * 0x1f + 'c3')
     data = (0x1010).to_bytes(4, 'little') + (0x1020).to_bytes(4, 'little')
     found = discover(FakeImage(code, data=data))
@@ -231,8 +235,8 @@ def test_discover_takes_a_section_object_for_same_named_sections():
 
     image = TwoBink(bytes.fromhex('33c0c3') + bytes.fromhex('33dbc3'), entry=0x1000)
     first, second = image.sections
-    assert list(discover(image, text=first)) == [0x1000]
-    assert list(discover(image, seeds=[0x2000], text=second)) == [0x2000]
+    assert list(discover(image, section=first)) == [0x1000]
+    assert list(discover(image, seeds=[0x2000], section=second)) == [0x2000]
 
 
 def test_jump_back_after_an_instruction_ending_in_0xcc_stays_inside():
@@ -244,7 +248,7 @@ def test_jump_back_after_an_instruction_ending_in_0xcc_stays_inside():
         '40'                # 1008 inc eax
         '83f805'            # 1009 cmp eax, 5
         '7d05'              # 100c jge 1013
-        'e9f4ffffff'        # 100e jmp 1007 (the last byte of movss)
+        'e9f5ffffff'        # 100e jmp 1008 (inc eax, just after movss)
         '5d'                # 1013 pop ebp
         'c3')               # 1014 ret
     found = discover(FakeImage(code))
@@ -338,7 +342,9 @@ def test_call_that_never_returns_ends_the_caller_after_its_pops():
 
 
 def test_a_function_that_only_calls_one_that_never_returns_never_returns():
-    # retail 0x236917 calls 0x2238f4 and nothing else; its own callers end at the call too
+    # Retail 0x236917 calls only 0x2238f4, which never returns.
+    # Here 0x1010 calls the endless loop at 0x1020 and ends after its pop.
+    # Its caller at 0x1000 ends immediately after the call to 0x1010.
     code = pad(bytes.fromhex(
         'e80b000000'        # 1000 call 1010
         'b801000000c3'), 0x10) + pad(bytes.fromhex(  # 1005 mov eax, 1 ; ret

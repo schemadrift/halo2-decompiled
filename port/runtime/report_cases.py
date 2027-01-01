@@ -1,7 +1,7 @@
 """port/runtime/report_cases.py: what the file a player sends to a helper,
 report.txt, must never hold, and the lines it is held to on both systems
-(windows/report.c, tested by pc_check_test.py; linux/make-report.sh, tested by
-linux/report_checks.py).
+(windows/report.c, tested by pc_check_test.py; names_out in linux/check-pc.sh,
+which linux/make-report.sh starts, tested by linux/report_checks.py).
 
 NEVER is the list: each entry is a kind of thing, with lines a log might have
 that hold one, what the report must make of each line, and the words that may
@@ -12,6 +12,12 @@ kind has no test on one of the systems.
 
 KEPT is the other side: lines that must come through as they are, so that a
 rule that takes out too much is found too.
+
+Begin at lines(), which a test puts into a made-up log, and at problems(),
+which looks at the report made from it.
+
+without_a_step() has another subject: whether the lines of check-pc and of the
+map packs that say something is wrong also say what to do next.
 """
 
 import collections
@@ -27,13 +33,39 @@ PC = "QUILLBOX-7Z"
 GAME_BYTES = b"Vexbytes\x9c\x1f of a level that is nobody's" * 40
 GAME_BUILD = "77.66.55.vexbuild"      # what the head of one says of its build
 
-# The copy can be a whole drive or share. Neither is a folder to learn.
+# The copy can be a whole drive or share. The report does not take one of these
+# for the copy's folder: a path there is left out like any other. ROOTS are for
+# Windows, SHARE is for Linux.
 ROOTS = ("E:\\", "\\\\wrenbox\\games\\")
 SHARE = "//usr/share/"
+# the beginning of the log's line that says where the player's copy is
 COPY_LINE = "port runtime: your copy of the game: "
+# A second name for the account and for the PC, each with a letter outside ASCII.
+# The Linux test gives them to id and to /etc/hostname.
 ACCENT_USER, ACCENT_PC = "Zyx\u00d6lina", "QUILLB\u00d6X"
 FOLDER = "(a folder: the rest of this line is left out)"
 
+# Map pack lines also checked against the runtime by map_pack_checks.py and map_pack_form_checks.py.
+BAD_MAP = "a map file is incomplete or damaged. Copy the whole pack again."
+PATCH_SIZE = "patch.lvl has 185340 bytes (space for 1 record and 0 extra bytes)"
+FALLBACK = "no usable map record in patch_v3.lvl. Checking the other list. " + PATCH_SIZE + "."
+MATCHED_MAP = "file name and map number match (path at byte %d, map number at byte %d, offset %d)"
+PACK_FAULT = "port runtime: map packs: fault: pack 3: " + BAD_MAP
+PACK_FILES = "port runtime: map packs: pack 2: " + PATCH_SIZE + ", there is no patch_v3.lvl; 1 map file. The folder: "
+
+SHORT_HEADER = " has an incomplete map header. Copy it again. (Read 12 of 2048 bytes.)"
+
+# A kind of thing that the report must not hold. what: its name in a failure.
+# lines: pairs for both systems, a line of the log and what the report makes of
+# it. windows, linux: pairs for that system alone. secrets: the words that no
+# part of the report may hold, in small or capital letters. A secret can also be
+# a piece of a line: "quib," has its comma so that it does not find quibble,
+# which has to stay.
+#
+# The numbers in the answers, as in (address 3), count the different things of
+# one sort in the order of the lines. So a new line can move the numbers in the
+# lines after it.
+#
 # in every text: {own} the program's folder, {saves}, {copy} the player's copy
 # of the game, {home}, {s} what is between the parts of a path, {at} the sign
 # in a mailbox's address (so that this file holds none)
@@ -88,14 +120,9 @@ NEVER = [
         ("nothing in {home}, and no more", "nothing in (home), and no more"),
         ("[" + SHARE + "wrenbox]", "[" + FOLDER),
         ("//wrenbox/games", FOLDER),
-        ("port runtime: map packs: pack 2: patch.lvl has 185340 bytes (1 records and 0 bytes), there is no patch_v3.lvl; 1 map file. "
-         "The folder: {copy}{s}content{s}Bob's quarrel",
-         "port runtime: map packs: pack 2: patch.lvl has 185340 bytes (1 records and 0 bytes), there is no patch_v3.lvl; 1 map file. "
-         "The folder: (your copy of the game){s}" + FOLDER),
-        ("port runtime: map packs: fault: pack 3: the file of one of its maps is not whole. Copy the pack again. The folder: "
-         "{copy}{s}content{s}Bob's quarrel",
-         "port runtime: map packs: fault: pack 3: the file of one of its maps is not whole. Copy the pack again. The folder: "
-         "(your copy of the game){s}" + FOLDER),
+        (PACK_FILES + "{copy}{s}content{s}Bob's quarrel", PACK_FILES + "(your copy of the game){s}" + FOLDER),
+        (PACK_FAULT + " The folder: {copy}{s}content{s}Bob's quarrel",
+         PACK_FAULT + " The folder: (your copy of the game){s}" + FOLDER),
         ("port runtime: map packs: fault: the game does not read the folder content beside its program. Its place is beside the maps "
          "folder of your copy of the game: move it there. The folder: {copy}{s}content",
          "port runtime: map packs: fault: the game does not read the folder content beside its program. Its place is beside the maps "
@@ -147,7 +174,7 @@ NEVER = [
         ("sn\tVX93KQ9", "sn\t(number 6)"),
         ("'SN'\tVX93KQ9", "'SN'\t(number 6)"),
         ("s-1-5-21-1004336348-1177238915-682003330-1001", "(number 3)"),
-        ("the licence 00330-80000-00000-AAVX9 counts", "the licence (number 7) counts"),
+        ("the license 00330-80000-00000-AAVX9 counts", "the license (number 7) counts"),
         ("the card's maker says VX93KQ7M2T04, no more", "the card's maker says (number 8), no more"),
         ("a pad HID\\VID_045E&PID_028E&IG_00\\7&5AD1C0F&0&0000 came", "a pad HID\\VID_045E&PID_028E(number 9) came"),
         ("the device alsa_output.usb-Maker_Pods_VX93KQ-00.stereo is the one", "the device alsa_output.usb-(number 10) is the one"),
@@ -162,7 +189,8 @@ NEVER = [
          "port link: game data: (map file 2) is of another build of the game (left out): this program loads only the maps of build 02.09.27.09809"),
         ("port link: game data: 3 of the 9 map files (vexlevel two.map and others) are of another build of the game (" + GAME_BUILD + "): this program",
          "port link: game data: 3 of the 9 map files ((map file 3) and others) are of another build of the game (left out): this program"),
-        ("port link: game data: vexlevel two.map is cut short: it has only 12 bytes.", "port link: game data: (map file 3) is cut short: it has only 12 bytes."),
+        ("port link: game data: vexlevel two.map" + SHORT_HEADER,
+         "port link: game data: (map file 3)" + SHORT_HEADER),
         ("port link: game data: the font vexfont-12, which vextable.txt names, is missing from {copy}{s}maps{s}fonts: the game's text needs it.",
          "port link: game data: the font (its name is left out) is missing from (your copy of the game){s}maps{s}fonts: the game's text needs it."),
         ("port link: game data: the font vexfont-12 in {copy}{s}maps{s}fonts is not whole", "port link: game data: the font (its name is left out) in "
@@ -177,6 +205,11 @@ NEVER = [
          "stack words: 0x62786556 0x00401002 0x0019ff40",
          "port windows: thread 0x00000024 at 0x00401000 (image base 0x00400000); stack pointer 0x0019ff00, top 0x001a0000; "
          "stack words: 0x00401002 (2 that are no place in the program are left out)"),
+        # (Windows had put the program elsewhere in that run than its file says)
+        ("port windows: thread 0x00000028 at 0x00e51000 (image base 0x00e50000); stack pointer 0x0019ff00, top 0x001a0000; "
+         "stack words: 0x00e51002 0x00401002 0x62786556",
+         "port windows: thread 0x00000028 at 0x00e51000 (image base 0x00e50000); stack pointer 0x0019ff00, top 0x001a0000; "
+         "stack words: 0x00e51002 (2 that are no place in the program are left out)"),
     ], [], ("c0a80107", "56 65 78", "0x56", "56657862", "62786556", "vexlevel", "vexfilm", "vexfont", "vextable", "vexbytes", "vexbuild", "77.66.55")),
     Kind("other PCs on a home network", [
         ("wrenbox.fritz.box", "(address 13)"),
@@ -214,14 +247,24 @@ KEPT = [
     "port runtime: gamepads: a gamepad is plugged in (event17) that your account may not read, so the game cannot use it.",
     "port runtime: gamepads: a gamepad or joystick is plugged in (0079:0006) that numbers its buttons in a way of its own, so the game cannot use it as it is.",
     "port runtime: gamepads: HALO2_PORT_GAMEPAD_MAP has lines for another system alone. Copy the gamepad's line that has platform:Windows in it",
-    "port runtime: map packs: 4 found with 10 maps, 9 of them good. The menu hides 1 until the player has reached the campaign's last level. "
+    "port runtime: map packs: 4 found with 10 maps, 9 of them good. The menu hides 1 until the player has finished the campaign's last level. "
     "Something is wrong with 1 of the packs, and the menu says so.",
-    "port runtime: map packs: fault: pack 3: the file of one of its maps is not whole. Copy the pack again.",
-    "port runtime: map packs: pack 3, byte 741360: type 2, kind 1, sum right, map 4294967295. Its file has 83886080 bytes and is cut short: it "
-    "should have 83886081, more than the 83886080 this game takes, version 9 where this game takes 8, another build of the game, needs a "
-    "mainmenu.map 204 days newer than the one here, needs a shared.map 12 days older than the one here, needs single_player_shared.map, which "
-    "cannot be read. The menu lists it. No match on it can begin.",
-    "port runtime: map packs: pack 3, byte 185340: 185660 bytes are no record: type 4294967295, kind 1, sum right for 185660 bytes.",
+    PACK_FAULT,
+    "port runtime: map packs: pack 3, patch_v3.lvl: valid record (byte 741360, type 2, kind 1, map 4294967295). Map file 5. "
+    "File size 83886080 bytes (incomplete, expected 83886081). The map exceeds the limit of 83886080 bytes. "
+    "Map version 9 (expected 8). Made for a different build of the game. The required mainmenu.map is 204 days newer than your copy. "
+    "The required shared.map is 12 days older than your copy. Cannot read the required file single_player_shared.map. "
+    "The menu lists it. You cannot start a match on this map.",
+    "port runtime: map packs: pack 3, patch_v3.lvl: skipped data outside standard records (byte 185340, 185660 bytes). "
+    "Checksum matches (type 4294967295, kind 1, start byte 185340, length 185660 bytes).",
+    "port runtime: map packs: pack 4, patch_v3.lvl: skipped data outside standard records (byte 0, 926728 bytes). "
+    "Checksum matches without the header (type 3, kind 3, start byte 8, length 926720 bytes).",
+    "port runtime: map packs: pack 4: " + FALLBACK,
+    "port runtime: map packs: pack 4, patch_v3.lvl: first numbers: 3, 2217943569, 3, letters.",
+    "port runtime: map packs: pack 4, map file 2, patch_v3.lvl: " + MATCHED_MAP % (185356, 185612, 256) + ".",
+    "port runtime: map packs: pack 4, map file 2: no standard record lists this file. File size 52428800 bytes. Map version 8. "
+    "Game build matches. Shared files match. Cannot use the map file for the menu entry because the menu picture is missing or unreadable. "
+    "Used patch_v3.lvl for the menu entry (map 70002). The menu lists it.",
     "port link: game data: the map of a map pack is missing, and the game wanted to play it. The game's own words for it are a dirty or damaged disc.",
     "port link: game data: the map of a map pack was made for other shared map files than the ones in your maps folder.",
     "the last line: 8 threads, 30 frames",
@@ -232,23 +275,26 @@ LINUX_KEPT = ["port runtime: files: d:\\maps opened"]
 
 
 def cases(windows):
-    """[(a log's line, what the report makes of it)], in the order they are written"""
+    """Return [(a log's line, what the report makes of it)] for one system, in the order they are written: the lines of NEVER, then
+    those that are kept. KEPT's last line comes after all others: the tests' logs end with it, and with no final newline."""
     kept = KEPT[:-1] + (WINDOWS_KEPT if windows else LINUX_KEPT) + KEPT[-1:]
     return [pair for kind in NEVER for pair in kind.lines + (kind.windows if windows else kind.linux)] + [(line, line) for line in kept]
 
 
 def unproved():
-    """the kinds of the list that a system's lines do not test: each of its
-    words has to stand in one of its lines there, and in no answer"""
+    """Return what the list leaves untested, as texts. Each word of a kind has
+    to stand in a line of some kind, for either system, or in the game's
+    bytes, and in no answer. Each kind needs a line with one of its words on
+    each system."""
     wrong = []
     for windows in (True, False):
         for kind in NEVER:
             pairs = kind.lines + (kind.windows if windows else kind.linux)
             for word in kind.secrets:
-                everywhere = any(word.lower() in line.lower() for other in NEVER for line, _ in other.lines + other.windows + other.linux)
+                in_a_line = any(word.lower() in line.lower() for other in NEVER for line, _ in other.lines + other.windows + other.linux)
                 if any(word.lower() in want.lower() for _, want in cases(windows)):
                     wrong.append("%s: an answer has %r" % (kind.what, word))
-                if not everywhere and word.lower() not in repr(GAME_BYTES).lower():
+                if not in_a_line and word.lower() not in repr(GAME_BYTES).lower():
                     wrong.append("%s: no line has %r" % (kind.what, word))
             if not any(word.lower() in line.lower() for word in kind.secrets for line, _ in pairs):
                 wrong.append("%s: no line for %s" % (kind.what, "Windows" if windows else "Linux"))
@@ -256,17 +302,21 @@ def unproved():
 
 
 def root_lines(root):
-    """The first line teaches the filter where the copy was."""
+    """Return two lines of a log for a copy at root: the line that tells the
+    report where the copy was, and a path below it."""
     return COPY_LINE + root + "\r\n" + root + "wrenbox\\notes.txt\r\n"
 
 
 def long_version(version):
-    """A name across the size limit on version.txt."""
+    """Return version followed by a person's name that spans the end of
+    the 2000 bytes check-pc.sh reads of version.txt."""
     return version.ljust(1996) + "Quarrenby\n"
 
 
 def put_game(copy):
-    """the made-up copy's files; what of them may be in no report"""
+    """Write the made-up copy's files. Return what of them may be in no report:
+    each file's checksum (cksum), the same in hexadecimal, and the first 16
+    digits of its MD5, SHA-1 and SHA-256."""
     secrets = []
     (copy / "maps" / "fonts").mkdir(parents=True, exist_ok=True)
     for i, name in enumerate(("maps/mainmenu.map", "maps/vexlevel one.map", "maps/fonts/vexfont-12", "default.xbe")):
@@ -278,12 +328,15 @@ def put_game(copy):
 
 
 def lines(windows, places):
-    """cases() with the names of PLACES in them: own, saves, copy, home"""
+    """Return [(a line for the made-up log, what the report must make of it)] for one system: cases() with the folders filled in.
+    places has the path of each folder by its name: own, saves, copy and home."""
     parts = {"s": "\\" if windows else "/", "at": "@"}
     fill = lambda text: re.sub(r"\{(own|saves|copy|home|s|at)\}", lambda m: parts.get(m.group(1)) or places[m.group(1)], text)
     pairs = []
     for line, want in cases(windows):
-        # The first label wins, but home's rule still ends the line.
+        # When the program's folder is the home too, the report calls it the
+        # port's folder. The rest of the line is still left out, as for any
+        # path below the home.
         if places["own"] == places["home"]:
             want = want.replace("(home)", "(the port's folder)")
             if "{own}{s}" in line:
@@ -299,8 +352,9 @@ NEXT_STEP = r"\b([Cc]opy|[Uu]npack|[Ii]nstall|[Aa]llow|Write|[Ee]nd (?:it|such|t
 
 
 def without_a_step(texts):
-    """those of the checks' lines that say nothing of what to do. (What is said of a map pack the game's program gives them:
-    map_pack_checks.py holds its words to this)"""
+    """Return a message for each of texts that does not say what the player can do: it has no word of NEXT_STEP. A line that begins
+    with "Map packs: " is left out, since its words come from the game's program. map_pack_checks.py tests those words with this
+    function."""
     return ["a line does not say what to do next: %s" % text for text in texts
             if not re.search(NEXT_STEP, text) and not text.startswith("Map packs: ")]
 
@@ -311,12 +365,17 @@ def section(text, title):
     return m.group(1) if m else None
 
 
-def problems(text, windows, places, more_secrets=(), log="The last game"):
-    """what is wrong with a report whose last log had the lines above"""
+def problems(text, windows, places, more_secrets=()):
+    """Return what is wrong with a report, as texts: an empty list when nothing
+    is. The log it was made from had lines(windows, places). The part "The last
+    game" must have their answers in the same order. Without that part nothing
+    else is looked at. No part may hold a secret of NEVER or one of
+    more_secrets, and the five parts named below must be there. What unproved()
+    finds is in the list too."""
     wrong = unproved()
-    part = section(text, log)
+    part = section(text, "The last game")
     if part is None:
-        return ["the report has no part \"%s\"" % log]
+        return ["the report has no part \"The last game\""]
     got = part.splitlines()
     at = 0
     for line, want in lines(windows, places):
@@ -338,12 +397,14 @@ def problems(text, windows, places, more_secrets=(), log="The last game"):
 
 
 def same_texts(header, script):
-    """whether the two systems have the same head of the file and the same list
-    of plain words. header: windows/report.h's text, script: check-pc.sh's"""
+    """Return what differs between the two systems, as texts: an empty list when
+    nothing does. Compared are the first lines of the report and the plain
+    words, the names of users and PCs that a report leaves as they are.
+    header: windows/report.h's text, script: check-pc.sh's"""
     wrong = []
     c_text = lambda name: "".join(re.findall(r'"((?:[^"\\]|\\.)*)"', re.search(r"#define %s \\\n((?:\t.*\n)+)" % name, header).group(1)))
     head = c_text("REPORT_HEAD").replace("\\n", "\n")
-    if 'put_file "' + head not in script:
+    if 'print_line "' + head not in script:
         wrong.append("the head of the file is not the same on both systems")
     words = re.search(r'^plain_words="((?:[^"\\]|\\\n)*)"', script, re.M)
     if not words or words.group(1).replace("\\\n", "").split() != c_text("REPORT_PLAIN_WORDS").split():

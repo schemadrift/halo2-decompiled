@@ -1,7 +1,10 @@
 """port/winplay/options.py: run.py's options, what they are when a run asks for nothing else, and which of them go together.
 
 parser() makes them, in groups; check() puts a run's options right (whole paths, lists taken apart, the way files read, what
-the answers read joined to the watched values) or refuses them with the reason."""
+the answers read joined to the watched values) or refuses them with the reason.
+
+An answer is a part of the player (player/) that does what a level asks for: the look tests, the control, the way into the
+trigger volume, and one answer for every later level."""
 
 import argparse
 import os
@@ -28,7 +31,8 @@ from winplay.title_times import TITLE_MARGIN
 
 WATCH_SYNTAX = "NAME[+OFFSET|->OFFSET|@OFFSET|#OFFSET|%OFFSET|!OFFSET...][:KIND]"
 NAME_RE = re.compile(r"^[\w.-]+$")
-TIME_LIMIT_SECONDS = 1_000_000  # exclusive upper bound for script times and sampling intervals
+SECONDS_BOUND = 1_000_000       # exclusive upper bound for script delay, hold, --then-at and --scripts
+                                # Also applies to --watch-every when there are watch specs.
 ANSWER_WATCH_EVERY = 0.5        # seconds between two reads for the answers, unless --watch-every differs from its default
 ANSWER_FRAME_EVERY = 60.0       # and between two kept frames, when none is asked for
 PLAN_SOURCE = os.path.join(ROOT, "port", "online", "menu_fight.py")
@@ -243,9 +247,9 @@ def check_numbers(args):
             args.script_delay = float(args.script_delay)
         except ValueError:
             args.script_delay = -1.0
-        if not 0 <= args.script_delay < TIME_LIMIT_SECONDS:
+        if not 0 <= args.script_delay < SECONDS_BOUND:
             refuse("--script-delay is auto, or 0 or more seconds")
-    if not 0 <= args.script_hold < TIME_LIMIT_SECONDS:
+    if not 0 <= args.script_hold < SECONDS_BOUND:
         refuse("--script-hold is 0 or more seconds")
     if args.seconds < 1:
         refuse("the time limit is a second or more (the program ends itself at it)")
@@ -291,7 +295,7 @@ def check_scripts(args, play):
         args.then_steps, problems = play.read_script(args.then)
         if problems or not args.then_steps:
             refuse("%s: %s" % (os.path.relpath(args.then, ROOT), line_problems(problems) or "no steps"))
-        if args.then_at is not None and not 0 <= args.then_at < TIME_LIMIT_SECONDS:
+        if args.then_at is not None and not 0 <= args.then_at < SECONDS_BOUND:
             refuse("--then-at is 0 or more seconds")
     elif args.then_at is not None or args.then_repeat:
         refuse("--then-at and --then-repeat need --then")
@@ -330,13 +334,13 @@ def needs(args):
 
 
 def check_ranges(args):
-    """The numbers of the answers' options."""
+    """Refuse --level-cell, --level-fine or --scripts when its number is out of range."""
     for good, words in (
             (args.level_cell == 0 or 0.25 <= args.level_cell <= 8,
              "--level-cell is 0 (no search) or a cell's width from 0.25 to 8"),
             (args.level_fine == 0 or 0.2 <= args.level_fine <= 2,
              "--level-fine is 0 (no finer search) or a cell's width from 0.2 to 2"),
-            (not args.scripts or 0.2 <= args.scripts < TIME_LIMIT_SECONDS, "--scripts is 0.2 seconds or more")):
+            (not args.scripts or 0.2 <= args.scripts < SECONDS_BOUND, "--scripts is 0.2 seconds or more")):
         if not good:
             refuse(words)
 
@@ -403,12 +407,13 @@ def check_watch(args):
     if bad:
         refuse("--watch %s: a spec is %s (KIND: %s) or one of: %s" % (
             ", ".join(bad), WATCH_SYNTAX, ", ".join(sorted(WATCH_KINDS)), ", ".join(sorted(WATCH_ALIASES))))
-    if not 0.1 <= args.watch_every < TIME_LIMIT_SECONDS:
+    if not 0.1 <= args.watch_every < SECONDS_BOUND:
         refuse("--watch-every is 0.1 seconds or more")
 
 
 def check(args, play):
-    """The options put right for a run, or refused with the reason; the first script's (path or None, steps)."""
+    """Put the options in ARGS right for a run, or refuse them with the reason. Return the first script's (path or None, steps).
+    PLAY is port/play/run.py as a module (paths.load_play)."""
     check_files(args)
     check_numbers(args)
     script = check_scripts(args, play)

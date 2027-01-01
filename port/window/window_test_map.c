@@ -1,5 +1,5 @@
 /* port/window/window_test_map.c tests how window_map.c reads a player's
-   key map. The test supplies both settings and checks the resulting map
+   key map. The test supplies the settings and checks the resulting map
    and log messages. It also checks which input names the reader accepts
    and which input each name selects.
 
@@ -24,18 +24,11 @@
 #endif
 #define F11 68
 
-/* Key directions in the order of PORT_WINDOW_HALVES in window_parts.h. */
-enum
-{
-	LEFT_STICK_RIGHT = PORT_WINDOW_HALVES, LEFT_STICK_LEFT, LEFT_STICK_DOWN, LEFT_STICK_UP,
-	RIGHT_STICK_RIGHT, RIGHT_STICK_LEFT, RIGHT_STICK_DOWN, RIGHT_STICK_UP
-};
-
 static int failed;
-static const char *setting, *file_setting;
+static const char *setting, *file_setting, *menu_setting;
 static char said[8000];
 static int notes;
-static struct port_window_map default_map, map;
+static struct port_window_map default_map, map, menu;
 
 static void check(int good, const char *what)
 {
@@ -45,7 +38,8 @@ static void check(int good, const char *what)
 
 const char *port_window_setting(const char *name)
 {
-	return strcmp(name, "HALO2_PORT_WINDOW_MAP") == 0 ? setting :
+	return strcmp(name, "HALO2_PORT_WINDOW_MENU_MAP") == 0 ? menu_setting :
+		strcmp(name, "HALO2_PORT_WINDOW_MAP") == 0 ? setting :
 		strcmp(name, "HALO2_PORT_WINDOW_MAP_FILE") == 0 ? file_setting : NULL;
 }
 
@@ -59,7 +53,10 @@ void port_window_note(const char *text)
 	snprintf(said + strlen(said), sizeof(said) - strlen(said), "%s\n", text);
 }
 
-/* the map of a start with these two settings (null: not set) */
+/* Read the map as the window does when it opens, with these two settings
+   (NULL: not set). file is the path in HALO2_PORT_WINDOW_MAP_FILE and line
+   is the text of HALO2_PORT_WINDOW_MAP. The result is in map, the messages
+   are in said and their number is in notes. */
 static void start(const char *file, const char *line)
 {
 	file_setting = file;
@@ -67,7 +64,7 @@ static void start(const char *file, const char *line)
 	notes = 0;
 	said[0] = 0;
 	memset(&map, 0, sizeof(map));
-	port_window_map_read(&map, F11);
+	port_window_map_read(&map, &menu, F11);
 }
 
 static int keys(const struct port_window_map *of, int element)
@@ -89,19 +86,24 @@ static int has(const struct port_window_map *of, int element, const struct port_
 
 /* Return true if the button has exactly the listed inputs. Separate the
    names with spaces. Each name must select a different input. */
-static int just(int element, const char *names)
+static int just_in(const struct port_window_map *of, int element, const char *names)
 {
 	int count = 0;
 	while (*names)
 	{
 		struct port_window_input input = {0};
 		const size_t length = strcspn(names, " ");
-		if (!port_window_input_named(names, length, &input) || !has(&map, element, &input))
+		if (!port_window_input_named(names, length, &input) || !has(of, element, &input))
 			return 0;
 		names += length + (names[length] == ' ');
 		count++;
 	}
-	return keys(&map, element) == count;
+	return keys(of, element) == count;
+}
+
+static int just(int element, const char *names)
+{
+	return just_in(&map, element, names);
 }
 
 /* whether every button but these (-1 for none) has the keys of the port's own map */
@@ -146,14 +148,17 @@ static void names(void)
 	check(good, "a key by its name has its number, and what is no name is none");
 }
 
-/* Both spellings of the setting must replace the same three bindings. */
+/* Return true if the left trigger, white and the right stick's button have
+   just the keys that changes gives them. Both spellings of the setting must
+   replace the same three bindings. */
 static int has_three_replacements(void)
 {
 	return just(PORT_WINDOW_LEFT_TRIGGER, "f") && just(PORT_WINDOW_WHITE, "v") &&
 		just(PORT_WINDOW_RIGHT_THUMB, "mouseright");
 }
 
-/* Check the remaining buttons separately so a failure identifies which part changed. */
+/* Return true if every button but those three has the keys of the default map.
+   This is separate so a failure identifies which part changed. */
 static int other_bindings_unchanged(void)
 {
 	return rest(PORT_WINDOW_LEFT_TRIGGER, PORT_WINDOW_WHITE, PORT_WINDOW_RIGHT_THUMB);
@@ -161,6 +166,9 @@ static int other_bindings_unchanged(void)
 
 static void changes(void)
 {
+	/* Mouse motion controls both directions of the axis. */
+	enum { RIGHT_STICK_VERTICAL = PORT_WINDOW_RIGHT_STICK + 1 };
+
 	start(NULL, NULL);
 	default_map = map;
 	check(default_map.count == 34 && strcmp(default_map.name, "default") == 0 && !notes,
@@ -180,17 +188,18 @@ static void changes(void)
 		"a button can have several keys, and one key two buttons, where the line says so");
 
 	start(NULL, "leftstickup:up,leftstickdown:down,leftstickleft:left,leftstickright:right");
-	check(just(LEFT_STICK_UP, "up") && just(LEFT_STICK_DOWN, "down") && just(LEFT_STICK_LEFT, "left") &&
-		just(LEFT_STICK_RIGHT, "right"), "the left stick in plain words: up is up");
+	check(just(PORT_WINDOW_LEFT_STICK_UP, "up") && just(PORT_WINDOW_LEFT_STICK_DOWN, "down") &&
+		just(PORT_WINDOW_LEFT_STICK_LEFT, "left") && just(PORT_WINDOW_LEFT_STICK_RIGHT, "right"),
+		"the left stick in plain words: up is up");
 	check(notes == 1 && strstr(said, "map: no key is left for dpup, dpdown, dpleft, dpright, since"),
 		"one line names the buttons that have no key any more");
 
 	start(NULL, "b:k,white:l");
-	check(just(PORT_WINDOW_B, "k") && !keys(&map, RIGHT_STICK_DOWN) && !notes,
+	check(just(PORT_WINDOW_B, "k") && !keys(&map, PORT_WINDOW_RIGHT_STICK_DOWN) && !notes,
 		"a key of the right stick given away is nothing to tell: the mouse moves that stick");
 
 	start(NULL, "righty:mousey~");
-	check(!notes && keys(&map, PORT_WINDOW_RIGHT_STICK + 1) == 1 && rest(PORT_WINDOW_RIGHT_STICK + 1, -1, -1),
+	check(!notes && keys(&map, RIGHT_STICK_VERTICAL) == 1 && rest(RIGHT_STICK_VERTICAL, -1, -1),
 		"the mouse's motion turned round takes the place of the motion");
 }
 
@@ -221,8 +230,9 @@ static void write_wide_file(const char *name, const char *text, int high_first)
 	fclose(file);
 }
 
-/* the word none: a button that is to be out of reach */
-static void no_key(const char *name)
+/* Check the word none, for a button that is to be out of reach. The test
+   overwrites and removes the map file. */
+static void no_key(const char *file)
 {
 	start(NULL, "back:none");
 	check(!keys(&map, PORT_WINDOW_BACK) && rest(PORT_WINDOW_BACK, -1, -1) && !notes &&
@@ -235,8 +245,8 @@ static void no_key(const char *name)
 		"beside other changes, in capital letters and for the walk key: the key that is free now can be another button's");
 
 	start(NULL, "rightx:none, rightstickup:none");
-	check(!keys(&map, PORT_WINDOW_RIGHT_STICK) && !keys(&map, RIGHT_STICK_UP) &&
-		rest(PORT_WINDOW_RIGHT_STICK, RIGHT_STICK_UP, -1) && !notes,
+	check(!keys(&map, PORT_WINDOW_RIGHT_STICK) && !keys(&map, PORT_WINDOW_RIGHT_STICK_UP) &&
+		rest(PORT_WINDOW_RIGHT_STICK, PORT_WINDOW_RIGHT_STICK_UP, -1) && !notes,
 		"the mouse taken off a stick's way across, and the key off one of its sides");
 
 	start(NULL, "back:none, dpup:q, b:up");
@@ -247,12 +257,12 @@ static void no_key(const char *name)
 	check(notes == 1 && strstr(said, "map: no key is left for a, since"),
 		"a button that lost its keys to another is told all the same, and the one with none is not");
 
-	write_file(name, "back:none\nback:t\nstart:none\n");
-	start(name, NULL);
+	write_file(file, "back:none\nback:t\nstart:none\n");
+	start(file, NULL);
 	check(just(PORT_WINDOW_BACK, "t") && !keys(&map, PORT_WINDOW_START) &&
 		rest(PORT_WINDOW_BACK, PORT_WINDOW_START, -1) && !notes,
 		"a later line gives the button a key again");
-	remove(name);
+	remove(file);
 
 	start(NULL, "keyboard,Mine,a:k,b:none");
 	check(just(PORT_WINDOW_A, "k") && map.count == 1 && strcmp(map.name, "Mine") == 0 && !notes,
@@ -278,11 +288,14 @@ static void slip(const char *part, const char *right)
 static void slips(void)
 {
 	slip("lefttriger:f", "is no button of the gamepad. The buttons are a, b, x, y, black, white, lefttrigger, ");
-	slip("white:mousright", "is no key. The keys are a to z, 0 to 9, f1 to f12, mouseleft, ");
+	slip("leftwepon:f", "leftweapon");
+	slip("zoom:mousey", "the mouse's motion moves a stick alone");
+	slip("white:mousright", "The name after the colon is not a valid key. "
+		"The keys are a to z, 0 to 9, f1 to f12, mouseleft, ");
 	slip("white:shift", "lshift, rshift, ");
 	slip("white:nokey", "and none for no key\n");
 	slip("none:v", "is no button of the gamepad. ");
-	slip("white:", "is no key. ");
+	slip("white:", "The name after the colon is not a valid key. ");
 	slip("white", "it has no colon. Write button:key, as in a:space");
 	slip(":v", "is no button of the gamepad. ");
 	slip("f:lefttrigger", "write lefttrigger:f\n");
@@ -292,7 +305,7 @@ static void slips(void)
 	slip("start:f11", "f11 switches the full screen. HALO2_PORT_WINDOW_FULLSCREEN_KEY gives that another key");
 }
 
-static void lines(const char *name)
+static void lines(const char *file)
 {
 	start(NULL, "keyboard,Mine,a:k,b : l,guide:h,");
 	check(just(PORT_WINDOW_A, "k") && just(PORT_WINDOW_B, "l") && map.count == 2 && strcmp(map.name, "Mine") == 0,
@@ -312,9 +325,9 @@ static void lines(const char *name)
 	start(NULL, "03000000de2800000112000001000000,Some pad,a:b0,b:b1");
 	check(rest(-1, -1, -1) && notes == 1, "a gamepad's line is none for the keyboard");
 
-	write_file(name, "\xef\xbb\xbf# my keys\r\n03000000de2800000112000001000000,Some pad,a:b0,b:b1,\r\n\r\n"
+	write_file(file, "\xef\xbb\xbf# my keys\r\n03000000de2800000112000001000000,Some pad,a:b0,b:b1,\r\n\r\n"
 		"lefttrigger:f\r\nwhite:v\r\n");
-	start(name, NULL);
+	start(file, NULL);
 	check(just(PORT_WINDOW_LEFT_TRIGGER, "f") && just(PORT_WINDOW_WHITE, "v") &&
 		rest(PORT_WINDOW_LEFT_TRIGGER, PORT_WINDOW_WHITE, -1),
 		"a file with a change on each line, beside a remark and a gamepad's line");
@@ -322,34 +335,35 @@ static void lines(const char *name)
 		"(between the two, white had none, and that is all that is said)");
 	for (int high_first = 0; high_first < 2; high_first++)
 	{
-		write_wide_file(name, "# my keys\r\nlefttrigger:f, white:v\r\nback:none\r\n", high_first);
-		start(name, NULL);
+		write_wide_file(file, "# my keys\r\nlefttrigger:f, white:v\r\nback:none\r\n", high_first);
+		start(file, NULL);
 		check(just(PORT_WINDOW_LEFT_TRIGGER, "f") && just(PORT_WINDOW_WHITE, "v") && !keys(&map, PORT_WINDOW_BACK) &&
 			rest(PORT_WINDOW_LEFT_TRIGGER, PORT_WINDOW_WHITE, PORT_WINDOW_BACK) && !notes,
 			high_first ? "and with the two halves of a letter the other way round" :
 			"a file saved as UTF-16, as some editors of Windows do");
 	}
-	write_file(name, "keyboard,first,a:space,\nkeyboard,Mine,a:k,b:l\n");
-	start(name, "a:j");
+	write_file(file, "keyboard,first,a:space,\nkeyboard,Mine,a:k,b:l\n");
+	start(file, "a:j");
 	check(just(PORT_WINDOW_A, "j") && just(PORT_WINDOW_B, "l") && map.count == 2 &&
 		strcmp(map.name, "Mine, changed") == 0 && !notes,
 		"the last whole map of a file rules, and the setting's change is made to that");
-	write_file(name, "# nothing yet\n");
-	start(name, NULL);
+	write_file(file, "# nothing yet\n");
+	start(file, NULL);
 	check(rest(-1, -1, -1) && notes == 1 && strstr(said, "has no line for the keyboard on this system"),
 		"a file with no line: the log says so, and the port's own map stands");
-	remove(name);
-	start(name, "a:k");
+	remove(file);
+	start(file, "a:k");
 	check(just(PORT_WINDOW_A, "k") && notes == 1 && strstr(said, "cannot be read"),
 		"a file that is not there: the setting's line still counts");
 }
 
-/* Bind the requested number of distinct keys to A in one line. */
-static void start_with_numbered_keys(int count)
+/* Request the given number of distinct keys for A in one line. The keys count
+   up from key300, so the 129th is key428, one more than a map holds. */
+static void start_with_numbered_keys(const char *prefix, int count)
 {
 	static char line[4000];
 	int i;
-	line[0] = 0;
+	snprintf(line, sizeof(line), "%s", prefix);
 	for (i = 0; i < count; i++)
 		snprintf(line + strlen(line), sizeof(line) - strlen(line), "a:key%d,", 300 + i);
 	start(NULL, line);
@@ -358,25 +372,122 @@ static void start_with_numbered_keys(int count)
 /* more pairs than a map has room for, in one line and beside the keys that stay */
 static void full(void)
 {
-	start_with_numbered_keys(PORT_WINDOW_BINDINGS + 1);
+	start_with_numbered_keys("", PORT_WINDOW_BINDINGS + 1);
 	check(notes == 2 && strstr(said, "map: \"a:key428\" is left out: a map holds 128 pairs at most") &&
 		map.count == PORT_WINDOW_BINDINGS, "a line of more pairs than a map holds: the last one is told");
 
-	start_with_numbered_keys(100);
+	start_with_numbered_keys("", 100);
 	check(notes == 1 && strstr(said, "map: \"a\" is left out in part: a map holds 128 pairs at most") &&
 		map.count == PORT_WINDOW_BINDINGS,
 		"a hundred keys for one button beside the port's own map: the log names the button that did not get them all");
+
+	start_with_numbered_keys("keyboard,full,", PORT_WINDOW_BINDINGS);
+	check(keys(&menu, PORT_WINDOW_A) == PORT_WINDOW_BINDINGS && notes == 1 &&
+		strstr(said, "no room for all the usual menu keys"),
+		"a full play map keeps every assigned key and warns once about missing menu defaults");
+}
+
+static int default_menu_matches(void)
+{
+	return menu.count == 19 &&
+		just_in(&menu, PORT_WINDOW_DPAD_UP, "w up") && just_in(&menu, PORT_WINDOW_DPAD_DOWN, "s down") &&
+		just_in(&menu, PORT_WINDOW_DPAD_LEFT, "a left") && just_in(&menu, PORT_WINDOW_DPAD_RIGHT, "d right") &&
+		just_in(&menu, PORT_WINDOW_A, "space enter mouseleft") && just_in(&menu, PORT_WINDOW_B, "escape backspace b") &&
+		just_in(&menu, PORT_WINDOW_Y, "tab y") && just_in(&menu, PORT_WINDOW_X, "x") &&
+		just_in(&menu, PORT_WINDOW_WHITE, "q") && just_in(&menu, PORT_WINDOW_BLACK, "e");
+}
+
+static void menus(const char *file)
+{
+	start(NULL, NULL);
+	check(default_menu_matches() && !notes, "every menu key and no play bindings");
+
+	start(NULL, "a:none");
+	check(!keys(&map, PORT_WINDOW_A) && default_menu_matches() && !notes,
+		"removing a play button leaves its menu defaults available");
+
+	start(NULL, "a:f");
+	check(just(PORT_WINDOW_A, "f"), "only F jumps");
+	check(just_in(&menu, PORT_WINDOW_A, "space enter mouseleft f"), "F still chooses beside the three menu keys");
+
+	write_file(file, "keyboard,old,a:k,b:e\n");
+	start(file, "a:q");
+	remove(file);
+	check(just_in(&menu, PORT_WINDOW_A, "space enter mouseleft q") && just_in(&menu, PORT_WINDOW_B, "escape backspace b e") &&
+		!keys(&menu, PORT_WINDOW_WHITE) && !keys(&menu, PORT_WINDOW_BLACK), "the player's last use of each key wins");
+
+	menu_setting = "a:k, white:shift, b:f";
+	start(NULL, "a:f, y:r");
+	check(just(PORT_WINDOW_A, "f") && just(PORT_WINDOW_Y, "r"), "the menu line leaves play alone");
+	check(just_in(&menu, PORT_WINDOW_A, "k") && just_in(&menu, PORT_WINDOW_B, "f") &&
+		just_in(&menu, PORT_WINDOW_Y, "tab y") && just_in(&menu, PORT_WINDOW_WHITE, "q"),
+		"a separate menu line changes just its own buttons");
+	check(strstr(said, "map: \"white:shift\" is left out: ") && strstr(said, "lshift, rshift"),
+		"a bad menu key is named with the keys that work");
+
+	menu_setting = "keyboard,short,a:j,b:none";
+	start(NULL, NULL);
+	check(menu.count == 1 && just_in(&menu, PORT_WINDOW_A, "j") && !notes,
+		"a whole menu map replaces all the menu keys");
+	menu_setting = NULL;
+}
+
+static void actions(void)
+{
+	static const char line[] = "zoom:w,grenade:g,leftweapon:w,boost:f,brake:q,handbrake:j,secondary:r,trick:wheelup";
+	start(NULL, line);
+	check(just(PORT_WINDOW_FIRST_ACTION + PORT_WINDOW_ZOOM, "w") &&
+		just(PORT_WINDOW_FIRST_ACTION + PORT_WINDOW_LEFT_WEAPON, "w") && !keys(&map, PORT_WINDOW_LEFT_STICK_UP),
+		"two actions share W and take it from the stick");
+	check(default_menu_matches(), "actions leave the usual menu keys alone");
+	menu_setting = "zoon:w";
+	start(NULL, NULL);
+	check(notes == 1 && strstr(said, "zoon:w") && !strstr(said, "zoom"),
+		"a misspelt menu button gets only names valid in menus");
+	menu_setting = line;
+	start(NULL, NULL);
+	check(default_menu_matches(), "rejected actions leave every menu binding in place");
+	check(notes == PORT_WINDOW_ACTION_COUNT &&
+		strstr(said, "map: \"zoom:w\" is left out: ") && strstr(said, "HALO2_PORT_WINDOW_MENU_MAP"),
+		"the menu line refuses and names each action");
+	menu_setting = NULL;
+}
+
+/* every input's name, as the settings window writes it, is read as that input */
+static void input_names(void)
+{
+	static const unsigned short codes[][2] = {[PORT_WINDOW_KEY] = {0, PORT_WINDOW_KEYS}, [PORT_WINDOW_BUTTON] = {1, 6},
+		[PORT_WINDOW_WHEEL] = {PORT_WINDOW_WHEEL_UP, PORT_WINDOW_WHEEL_DOWN + 1}, [PORT_WINDOW_MOTION] = {0, 2}};
+	unsigned kind, code, wrong = 0;
+	int reversed;
+	char name[32];
+	for (kind = 0; kind <= PORT_WINDOW_MOTION; kind++)
+		for (code = codes[kind][0]; code < codes[kind][1]; code++)
+			for (reversed = 0; reversed <= (kind == PORT_WINDOW_MOTION); reversed++)
+			{
+				const struct port_window_input input = {(unsigned char)kind, (unsigned char)reversed, (unsigned short)code};
+				struct port_window_input read;
+				port_window_input_name(&input, name, sizeof(name));
+				wrong += !port_window_input_named(name, strlen(name), &read) || read.kind != kind || read.code != code ||
+					read.reversed != reversed;
+			}
+	check(!wrong, "every input has a name that is read as that input");
+	port_window_input_name(&(const struct port_window_input){PORT_WINDOW_KEY, 0, F11}, name, sizeof(name));
+	check(strcmp(name, "f11") == 0, "the name of F11 is f11");
 }
 
 int main(int argc, char **argv)
 {
 	const char *file = argc > 1 ? argv[1] : "window_test_map.txt";
 	names();
+	input_names();
 	changes();
 	no_key(file);
 	slips();
 	lines(file);
 	full();
+	menus(file);
+	actions();
 	printf("done %d\n", failed);
 	return failed != 0;
 }

@@ -9,6 +9,7 @@ players on 2 to 16 copies of the game, and somebody who leaves.
     python3 port/online/full_house_test.py --drive-d DIR --reuse --scene lobby         # the host leaves in the lobby
     python3 port/online/full_house_test.py --drive-d DIR --reuse --scene sleeps        # a client's PC sleeps for a minute in the game
     python3 port/online/full_house_test.py --drive-d DIR --reuse --players 1 --scene boot --map-seconds 90    # a client kills its own team
+    python3 port/online/full_house_test.py --drive-d DIR --reuse --scene host-leaves --map-seconds 60 --moves client,client2
     python3 port/online/full_house_test.py --drive-d DIR --reuse --copies 3 --players 2 --time-limit 60 --finds --map every
     python3 port/online/full_house_test.py --drive-d DIR --reuse --copies 16 --players 1
     python3 port/online/full_house_test.py --drive-d DIR --reuse --copies 2 --players 1
@@ -24,10 +25,14 @@ players on 2 to 16 copies of the game, and somebody who leaves.
     python3 port/online/full_house_test.py --drive-d DIR --reuse --copies 3 --players 1 --scene joins \
         --map-seconds 180 --delay 150 --loss 10      # no game: each client joins the lobby and leaves it, again and again
 
+Start at main. It builds the program and starts this script again in a private network. There play starts the copies
+(Copy), follows them to their end and judges them. same_games compares what the copies of one session wrote.
+
 The program is full_house_test.cpp (its first comment says what each copy does). The copies run as
 poor_network_test.py's do, each in a network of its own with that file's relay between them. It passes when every check of
 every copy passes, no copy's transport stopped, and every copy that saw the game to its end shows the same results.
-docs/tests.md, "The full house test", has each option and, below them, what is compared.
+Only the last client's transport may stop and start again, in --scene sleeps and with --new-address.
+--help has every option. docs/tests.md, "The full house test", explains most of them and, below them, what is compared.
 
 A copy draws nothing, so four of them take less than one processor. Needs Linux with user namespaces, the ip and nsenter
 commands, and the game's maps. HALO2_PORT_XBE names the player's executable, as for the other whole-game runs. Output:
@@ -51,14 +56,20 @@ import poor_network_test as poor                  # noqa: E402
 import private_network                             # noqa: E402
 import whole_game                                  # noqa: E402
 
+# in the order of the KIND_ numbers of full_house_test_objective.h: the program gets a kind's place here
 KINDS = ("slayer", "ball", "juggernaut", "hill", "flag", "bomb", "territories")
 BY_TEAMS = KINDS[4:]
 WITH_THINGS = ("ball", "flag", "bomb")
-ROUNDS = 4                                        # a ready-made variant is cut to three rounds; their overtime comes on top
+# A ready-made variant that goes to three or four wins is cut to so many rounds (start_the_game). Their overtime comes on top.
+ROUNDS = 4
 BOARD = ("all", "roofs")
 WAYS = {"start": 0, "blow": 100, "grenade": 101, "beside": 102, "scope": 103, "needles": 104, "charged": 105,
         "pair": 106, "second": 107, "stick": 108}                # what the meetings of --hits are fought with, by full_house_test_hits.h's numbers
+# in the order of the SCENE_ numbers of full_house_test.cpp: the program gets a scene's place here
 SCENES = ("whole", "client-leaves", "host-leaves", "lobby", "joins", "sleeps", "boot")
+FIRST_PLACE, PLACES = poor.FIRST_PLACE, 48        # the last numbers of the PCs' addresses: the first, and how many there are
+NEXT_PLACE = 16                                   # from a PC's address to its next one: no other PC has had that, up to 16 copies
+MOVE_SECONDS = 20                                 # --moves: from one change of addresses to the next
 START_SECONDS = 300                               # from the start to the map, at most
 END_SECONDS = 420                                 # from the end of the first play in the map to the end
 GAMES = 16                                        # one after another, at most
@@ -66,7 +77,8 @@ ANOTHER_SECONDS = 150                             # the lobby, the map's loading
 
 
 def windows_names(asked, names):
-    """The copies --windows names, or None when it names no copy."""
+    """The copies that --windows names, in the order of NAMES. The list is empty without --windows.
+    None when a word of it is neither a copy's name nor a number of the last clients."""
     chosen = set()
     for word in asked.split(",") if asked else ():
         if word.isdigit() and 0 < int(word) < len(names):
@@ -78,7 +90,7 @@ def windows_names(asked, names):
     return [name for name in names if name in chosen]
 
 
-def hide_windows(prefix):
+def take_display_away(prefix):
     """Gives the programs of a copied Wine prefix Wine's driver without a
     display: they can open a window, and nobody sees it."""
     with open(os.path.join(prefix, "user.reg"), "r+", encoding="utf-8", errors="surrogateescape", newline="") as f:
@@ -87,8 +99,9 @@ def hide_windows(prefix):
 
 
 def wine_layer(base, folder):
-    """A Wine prefix for one copy, over the one copy of the user's. In a
-    mount namespace of the test's own, so the mounts go with it."""
+    """Mounts a Wine prefix for one copy of the game and returns its path. It is
+    a layer in FOLDER over BASE, the copied prefix of the user that all Windows
+    copies share. In a mount namespace of the test's own, so the mounts go with it."""
     for part in ("own", "work", "prefix"):
         os.makedirs(os.path.join(folder, part))
     subprocess.run(["mount", "-t", "overlay", "overlay", "-o", "userxattr,lowerdir=%s,upperdir=%s,workdir=%s" % (
@@ -118,7 +131,11 @@ def without(drive, lacks, folder):
 
 
 def same_games(args, exchange, names):
-    """Whether the copies of one session agree about all its games."""
+    """Whether the copies of one session agree about all its games, by the lists that they wrote into EXCHANGE
+    (full_house_compare.py). NAMES: the session's copies, the host first.
+    Left out are a host that left and a copy that was booted. In the boot scene exactly one copy has to be booted. The joins
+    scene has no game to compare. How far each client had the players of a whole game from where the host had them is told
+    and not judged."""
     good, first = True, os.path.join(exchange, "host-samples")
     for name in names[1:]:
         mine = os.path.join(exchange, name + "-samples")
@@ -160,8 +177,9 @@ def same_games(args, exchange, names):
 
 
 def settings(args, name, number, each, folder, on_windows):
-    """A copy's settings but for what a Windows copy needs. NUMBER: its place among
-    all copies; EACH: the copies of a session."""
+    """Gives the environment that a copy starts with, but for what a Windows copy needs.
+    With --lacks it also makes the last client's folder without the first map.
+    NUMBER: its place among all copies; EACH: the copies of a session."""
     numbers = {"MEMBERS": each, "CLIENT": number % each, "LOCAL": args.players, "HOUSES": args.houses, "SCENE": SCENES.index(args.scene),
                "MAP_SECONDS": args.map_seconds, "TIME_LIMIT": args.time_limit if args.scene == "whole" else 0, "REST": args.rest * 1000,
                "SWITCH": args.switch, "BOARD": BOARD.index(args.board) + 1 if args.board else 0, "HITS": args.hits is not None,
@@ -188,7 +206,7 @@ def settings(args, name, number, each, folder, on_windows):
     if args.voice:
         env["PORT_ONLINE_HEADSET"] = "0"
     if args.vpn and number % each:
-        env["PORT_ONLINE_BROADCAST"] = poor.ADDRESS % (11 + number - number % each)
+        env["PORT_ONLINE_BROADCAST"] = poor.ADDRESS % (FIRST_PLACE + number - number % each)      # its session's host
     if name in args.mouse:
         env.update(HALO2_PORT_WINDOW="1", HALO2_PORT_WINDOW_MOUSE_AIM="1", HALO2_PORT_WINDOW_PLAYER="first")
         if not on_windows:
@@ -202,22 +220,24 @@ class Copy:
     def __init__(self, args, work, name, number, each, holder, on_windows):
         self.name, self.number, self.each, self.holder, self.on_windows = name, number, each, holder, on_windows
         self.folder = os.path.join(work, name)
+        self.place = FIRST_PLACE + number         # the last number of its PC's address
         self.memory = 0                           # the most it held, in MB
         self.wine_folder = None
 
     def start(self, args, programs, exchange, seconds, wine):
-        """EXCHANGE: its session's folder; SECONDS: the run's, by which a Windows copy
-        ends itself; WINE: whole_game.wine_command's."""
+        """Starts its program in its PC's network, in a folder of its own, and keeps it in self.process.
+        A Windows copy gets its Wine prefix first.
+        EXCHANGE: its session's folder; SECONDS: the run's, by which a Windows copy
+        ends itself; WINE: Wine's command and what the child does before it (the first two
+        results of whole_game.wine_command), or None when no copy runs under Wine."""
         os.makedirs(self.folder)
         env, program = settings(args, self.name, self.number, self.each, self.folder, self.on_windows), [programs.get("posix")]
         if self.on_windows:
             self.wine_folder = wine_layer(args.wine_base, os.path.join(os.path.dirname(self.folder), "wine", self.name))
             program, exchange = [wine[0], programs["windows"]], whole_game.windows_path(exchange)
-            for key in ("HALO2_PORT_ROOT", "HALO2_PORT_DRIVE_D", "HALO2_PORT_XBE"):
-                if key in env:
-                    env[key] = whole_game.windows_path(env[key])
-            env.update(WINEDEBUG="-all", WINEPREFIX=self.wine_folder, HALO2_PORT_WINDOWS_SECONDS=str(seconds))
-        words = ["client" if self.number % self.each else "host", exchange, "0", args.map]
+            whole_game.settings_for_windows(env, seconds)
+            env["WINEPREFIX"] = self.wine_folder
+        words = ["client" if self.number % self.each else "host", exchange, whole_game.MAP_ID, args.map]
         self.process = whole_game.start_copy(private_network.enter(self.holder) + program + words, self.folder, env,
                                              wine[1] if self.on_windows else None)
 
@@ -232,18 +252,24 @@ class Copy:
         except (OSError, AttributeError):
             pass
 
+    def lose_network(self):
+        private_network.sh("ip link set card0 down; ip addr flush dev card0", self.holder)
+
+    def get_network(self):
+        private_network.sh("ip addr add %s/26 brd 203.0.113.63 dev card0; ip link set card0 up" % (poor.ADDRESS % self.place), self.holder)
+
     def sleep(self, seconds):
         """Its PC sleeps: its program stands still and its card is down, then both go
         on, the card first."""
         self.process.send_signal(signal.SIGSTOP)
-        private_network.sh("ip link set card0 down; ip addr flush dev card0", self.holder)
+        self.lose_network()
         time.sleep(seconds)
-        private_network.sh("ip addr add %s/26 brd 203.0.113.63 dev card0; ip link set card0 up" % (poor.ADDRESS % (11 + self.number)), self.holder)
+        self.get_network()
         self.process.send_signal(signal.SIGCONT)
 
     def judge(self, may_restart):
         """Tells how it ended and what it said of the game: whether every check passed
-        and its transport never stopped (MAY_RESTART: its PC slept, so it may have)."""
+        and its transport never stopped (MAY_RESTART: its PC lost its network, so it may have)."""
         if self.process.poll() is None and self.on_windows:
             code = whole_game.wait_windows(self.process, whole_game.WINDOWS_GRACE_SECONDS)
         else:
@@ -251,19 +277,17 @@ class Copy:
                 self.process.terminate()
             code = self.process.wait()
         words = self.text()
-        starts, stops = (words.count("port online: call %s " % call) for call in ("XOnlineStartup", "XOnlineCleanup"))
-        lines = words.splitlines()
-        checks, failed = [l for l in lines if l.endswith("checks pass")], [l for l in lines if l.startswith("FAIL")]
+        checks, failed, starts, stops = whole_game.ending_of(words)
         if may_restart and starts > 1:
             print("  %s: its transport stopped and started again %d time(s)" % (self.name, stops))
             starts, stops = 1, 0
         steady = starts == 1 and stops == 0
         print("  %s: %s%s; %d MB at most" % (
-            self.name, checks[-1].split(") ", 1)[-1] if checks else "no end, exit %s: %s" % (code, words.strip()[-600:]),
+            self.name, checks.split(") ", 1)[-1] if checks else "no end, exit %s: %s" % (code, words.strip()[-600:]),
             "" if steady else "; the transport started %d time(s) and stopped %d" % (starts, stops), self.memory))
         for line in failed:
             print("    " + line)
-        for line in lines:
+        for line in words.splitlines():
             if re.search(TOLD, line):
                 print("    " + line.split(") ", 1)[-1])
         return bool(checks) and code == 0 and steady
@@ -278,23 +302,57 @@ class Copy:
             subprocess.run(["umount", self.wine_folder], check=False)
 
 
-# what is shown of a copy's output, besides its failures
+# what is shown of a copy's output, besides its failures. Of the tries to join, only those
+# that did not end with 2, which is a join that held
 TOLD = (r"\) played for |noticed after|\) the kind of game|\) the objective: |\) slept for |after waking: |\) voice in the |"
         r"\) muting with guests|\) voice turn |\) joins: |\) try \d+ .* ended with (?!2 )")
 
 
+def change_addresses(copies):
+    """Takes the network of all these copies' PCs away and gives it back after three seconds, with the next address for each
+    PC (NEXT_PLACE). So it is when PCs go from the cable to the wireless network, or when their router gives them other
+    addresses."""
+    for copy in copies:
+        copy.lose_network()
+    time.sleep(3)
+    for copy in copies:
+        copy.place = FIRST_PLACE + (copy.place - FIRST_PLACE + NEXT_PLACE) % PLACES
+        copy.get_network()
+
+
+def happenings(args, copies, exchange):
+    """What happens to the copies' PCs, in turn. For each, two functions: whether it is time for it, from the time when all
+    were in the map (None: not yet); and what happens."""
+    last = copies[-1]
+
+    def told(sign):
+        return lambda in_map: os.path.exists(os.path.join(exchange, sign))
+
+    def moves(turn):
+        return (lambda in_map: in_map and time.time() - in_map > MOVE_SECONDS * (turn + 0.5),
+                lambda: change_addresses([copy for copy in copies if args.moves.count(copy.name) > turn]))
+
+    if args.scene == "sleeps":
+        return [(told(last.name + "-tired"), lambda: last.sleep(args.sleep))]
+    if args.new_address:
+        return [(told("host-one-less"), lambda: change_addresses([last]))]
+    return [moves(turn) for turn in range(times_moved(args))]
+
+
 def follow(args, copies, exchange, limit):
-    """Until every copy has ended, or LIMIT: the time when all were in the map, or None."""
-    in_map, slept = None, args.scene != "sleeps"
+    """Waits until every copy has ended, or until time.monotonic() comes to LIMIT. Gives the
+    time.time() when all were in the map, or None. In the lobby scene the host does not count:
+    it leaves before. Meanwhile it notes the memory of each copy and does to the copies' PCs
+    what is due (happenings)."""
+    in_map, to_come = None, happenings(args, copies, exchange)
     while any(copy.process.poll() is None for copy in copies) and time.monotonic() < limit:
         for copy in copies:
             copy.look()
         if in_map is None and all("into the map: there" in copy.text() for copy in copies
                                   if not (args.scene == "lobby" and copy.name == "host")):
             in_map = time.time()
-        if not slept and os.path.exists(os.path.join(exchange, copies[-1].name + "-tired")):
-            slept = True
-            copies[-1].sleep(args.sleep)
+        if to_come and to_come[0][0](in_map):
+            to_come.pop(0)[1]()
         time.sleep(0.5)
     return in_map
 
@@ -318,6 +376,7 @@ def heard_somebody(args, copies, each):
 def own_ports(copies):
     """--one-pc: tells which ports each copy took; whether no two took the same."""
     others = [re.search(r"this copy takes (\d+) to", copy.text()) for copy in copies]
+    # a copy that says nothing has the usual ports, from 31000 on
     first = [m.group(1) if m else "31000" for m in others]
     print("  one PC: the copies took the ports from " + ", ".join(first))
     return len(set(first)) == len(copies)
@@ -327,26 +386,28 @@ def play(args, programs, work, names, holders, between):
     """Plays the games on the networks that HOLDERS hold and judges them: the
     exit status. BETWEEN: the relay's process (poor_network_test.network)."""
     each = len(names) // args.houses
-    # one folder for each session's copies, which take their roles by the first names
+    # One folder for each session. In each the copies' files have the first names (host, client and so on):
+    # a program takes its name from its place in its session, not from its name here.
     exchanges = [os.path.join(work, "exchange%s" % (house or "")) for house in range(args.houses)]
     for folder in exchanges:
         os.makedirs(folder)
-    on_windows = windows_names(args.windows, names)
-    wine = whole_game.wine_command()[:2] if on_windows else None
+    windows_copies = windows_names(args.windows, names)
+    wine = whole_game.wine_command()[:2] if windows_copies else None
     played = args.time_limit if args.scene == "whole" else args.map_seconds
     # a ready-made variant may be played in rounds, each with its own time
     seconds = START_SECONDS + END_SECONDS + (len(args.kinds) - 1) * ANOTHER_SECONDS + sum(
         played * (ROUNDS if ":" in kind else 1) for kind in args.kinds)
-    copies = [Copy(args, work, name, number, each, holders["host" if args.one_pc else name], name in on_windows)
+    copies = [Copy(args, work, name, number, each, holders["host" if args.one_pc else name], name in windows_copies)
               for number, name in enumerate(names)]
     for copy in copies:
         copy.start(args, programs, exchanges[copy.number // each], seconds, wine)
     in_map = follow(args, copies, exchanges[0], time.monotonic() + seconds)
     print("%d copies with %d player(s) each, scene %s%s%s; load %.0f" % (
-        len(names), args.players, args.scene, ", " + args.type if args.type != "slayer" else "", ", Windows: " + ", ".join(on_windows) if on_windows else "", os.getloadavg()[0]))
+        len(names), args.players, args.scene, ", " + args.type if args.type != "slayer" else "",
+        ", Windows: " + ", ".join(windows_copies) if windows_copies else "", os.getloadavg()[0]))
     good = in_map is not None or args.scene == "joins"
     for copy in copies:
-        good = copy.judge(may_restart=args.scene == "sleeps" and copy is copies[-1]) and good
+        good = copy.judge(may_restart=(args.scene == "sleeps" or args.new_address) and copy is copies[-1]) and good
     if args.voice and args.scene != "joins":
         good = heard_somebody(args, copies, each) and good
     for copy in copies:
@@ -357,6 +418,7 @@ def play(args, programs, work, names, holders, between):
     if args.one_pc:
         good = own_ports(copies) and good
     elif in_map:
+        # from 2 s after all were in the map to 2 s before the end of the play, or of its first ten minutes
         for name in names:
             print("  %s sent in the map: %s" % (name, poor.SENT % poor.sent(relayed, name, int(in_map) + 2, int(in_map) + min(played, 600) - 2)))
     for house, exchange in enumerate(exchanges):
@@ -386,6 +448,9 @@ def options():
     ap.add_argument("--houses", type=int, default=1, metavar="N", help="so many sessions on the one network at once, each with "
                     "as many of the copies and a game of its own (default: 1)")
     ap.add_argument("--players", type=int, default=4, choices=(1, 2, 3, 4), help="the players of each copy, 16 in all at most (default: 4)")
+    ap.add_argument("--new-address", action="store_true", help="--scene client-leaves: its PC has another address when it comes back")
+    ap.add_argument("--moves", default="", metavar="COPY,COPY", help="in the first game the PCs of these copies get other addresses, all "
+                    "at the same moment, and once more %d seconds later for each time that a copy is named again" % MOVE_SECONDS)
     ap.add_argument("--sleep", type=float, default=60, metavar="S", help="--scene sleeps: how long the PC sleeps (default: 60)")
     ap.add_argument("--time-limit", type=int, default=180, metavar="S", help="the game's own end, for --scene whole (default: 180)")
     ap.add_argument("--map-seconds", type=int, default=30, metavar="S", help="the play before somebody leaves, or how long --scene joins goes on (default: 30)")
@@ -431,18 +496,25 @@ def options():
     return ap, ap.parse_args()
 
 
+def times_moved(args):
+    """--moves: how often the copy that is named most often gets another address."""
+    return max(map(args.moves.count, args.moves), default=0)
+
+
 def check_options(ap, args):
     """Refuses options that do not go together, and works out what follows from
-    them: the kind of each game, how each is fought, and the map's name as the copies take it."""
+    them: the kind of each game (args.kinds), how each is fought (args.ways), and the map's name as the copies take it.
+    It also changes options in place: args.slow becomes {copy: its milliseconds, as text}, args.mouse and
+    args.moves become lists of copies, and args.spread is a quarter of the delay where none is given."""
     names = poor.NAMES[:args.copies]
     if args.copies % args.houses or args.copies // args.houses < 2 or args.copies // args.houses * args.players > 16:
         ap.error("a session takes 2 copies at least and 16 players at most, and --houses as many copies each")
     if args.houses > 1 and (args.scene != "whole" or args.one_pc):
         ap.error("--houses goes with whole games, and a PC for each copy")
-    on_windows = windows_names(args.windows, names)
-    if on_windows is None:
+    windows_copies = windows_names(args.windows, names)
+    if windows_copies is None:
         ap.error("--windows takes host, client, client2 and so on, or how many of the last clients")
-    if args.scene == "sleeps" and names[-1] in on_windows:
+    if args.scene == "sleeps" and names[-1] in windows_copies:
         ap.error("--scene sleeps stops the last client's program, and no Windows copy is ever stopped")
     if set(args.far.split(",") if args.far else ()) - set(names):
         ap.error("--far takes host, client, client2 and so on")
@@ -472,6 +544,13 @@ def check_options(ap, args):
         ap.error("--vpn goes with a PC for each copy, and nobody asleep")
     if args.one_pc and (args.copies > 4 or args.scene == "sleeps"):
         ap.error("--one-pc takes four copies at most, and the PC stays awake")
+    if args.new_address and (args.scene != "client-leaves" or args.vpn or args.one_pc):
+        ap.error("--new-address goes with --scene client-leaves, and a PC on one network for each copy")
+    args.moves = args.moves.split(",") if args.moves else []
+    if args.moves and (args.scene not in ("whole", "host-leaves") or args.vpn or args.one_pc or args.houses > 1 or set(args.moves) - set(names)):
+        ap.error("--moves takes host, client, client2 and so on, in one session with a PC on one network for each, which is whole or loses its host")
+    if args.moves and (args.time_limit if args.scene == "whole" else args.map_seconds) < MOVE_SECONDS * (times_moved(args) + 1):
+        ap.error("--moves takes a game of %d seconds or more" % (MOVE_SECONDS * (times_moved(args) + 1)))
     if args.spread is None:
         args.spread = args.delay / 4
     if not args.drive_d or not os.path.isdir(os.path.join(args.drive_d, "maps")):
@@ -488,22 +567,22 @@ def check_options(ap, args):
     if any(not re.fullmatch("(%s)(:[1-9][0-9]?)?" % "|".join(KINDS), kind) for kind in kinds) or games > GAMES or games > 1 and args.scene != "whole":
         ap.error("--type takes one of %s, or one of them and :N; --then and --map up to %d games, after a whole one" % (", ".join(KINDS), GAMES))
     if len(maps) > 1 or args.scene == "boot" or any(compare.kind_of(kind) in BY_TEAMS or ":" in kind for kind in kinds):
-        args.map = "tables/" + args.map if args.map else "tables"      # they say how many teams a map takes
+        args.map = "tables/" + args.map if args.map else "tables"      # the program finds the map in the game's level tables, which say how many teams it takes
     args.map = args.map or there[0]
 
 
 def build(args, work):
     """The programs that the copies need, by the system; None when one is not built."""
-    programs, on_windows = {}, windows_names(args.windows, poor.NAMES[:args.copies])
-    if on_windows:
+    programs, windows_copies = {}, windows_names(args.windows, poor.NAMES[:args.copies])
+    if windows_copies:
         wine, _, why_not = whole_game.wine_command()
         if not wine:
             sys.exit("full house test: Wine cannot be used: %s" % why_not)
         home.copy_wine_folder(args.wine_base)
-        hide_windows(args.wine_base)
+        take_display_away(args.wine_base)
         programs["windows"] = whole_game.build_quietly(args, os.path.join(work, "program-windows"), "full house test",
                                                        "full_house_test.cpp", windows=True)
-    if len(on_windows) < args.copies:
+    if len(windows_copies) < args.copies:
         programs["posix"] = whole_game.build_quietly(args, os.path.join(work, "program"), "full house test", "full_house_test.cpp")
     return None if None in programs.values() else programs
 

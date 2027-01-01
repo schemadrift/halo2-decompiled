@@ -10,7 +10,7 @@
      requests to start another program or open the dashboard.
    - port_XLoadSection handles requests for loadable sections.
    - port_XSaveFloatingPointStateForDpc saves the floating-point state
-     that the game restores after a callback.
+     that the callback restores before it returns.
 
    Saved games are in save_folders.c, their signatures in save_signatures.c
    and map packs in map_packs.c.
@@ -42,7 +42,7 @@
 
 #ifdef __linux__
 #include "host_faults.h" /* port_host_end_limit */
-/* null in a program without sse_fixup.c (the ARM hosts') */
+/* null in a program without sse_fixup.c or arm_faults.c (the phone's app) */
 #pragma weak port_host_end_limit
 #endif
 
@@ -85,12 +85,34 @@ static DWORD port_language_wanted(const char *list)
 	return 0;
 }
 
-/* The language: $HALO2_PORT_LANGUAGE (1-9), else the host's locale, else English
-   (1). Where no variable names a locale, on Windows and on a Mac's desktop, it is
-   the language the system itself is set to. Except on Windows $LANGUAGE goes
-   before the locale, as for the desktop's own programs: the list of the languages
-   the player wants, for a locale that only says how dates and numbers look.
-   Beside the C locale it says nothing */
+#if defined(_WIN32) || defined(__APPLE__)
+static const char *port_default_locale(void) { return port_host_language(); }
+#else
+static const char *port_default_locale(void) { return NULL; }
+#endif
+
+#ifdef _WIN32
+static DWORD port_language_override(const char *locale) { (void)locale; return 0; }
+#else
+static DWORD port_language_override(const char *locale)
+{
+	const char *wanted;
+	if (!locale || !*locale || !strcmp(locale, "POSIX") || (locale[0] == 'C' && (!locale[1] || locale[1] == '.')))
+		return 0;
+	wanted = getenv("LANGUAGE");
+	return wanted ? port_language_wanted(wanted) : 0;
+}
+#endif
+
+/* Return the game's language number. Use $HALO2_PORT_LANGUAGE if it is
+   between 1 and 9. Otherwise take the first nonempty locale from LC_ALL,
+   LC_MESSAGES and LANG. On Windows and Mac, use the system language if
+   none of these names a locale.
+   Outside Windows, try the player's LANGUAGE list before the locale.
+   Desktop programs do this because the locale may only describe how to
+   display dates and numbers. Ignore LANGUAGE if the locale is missing,
+   is POSIX or C, or starts with "C.".
+   Fall back to English (1) if no language is recognized. */
 PORT_EXPORT(XGetLanguage, "_XGetLanguage@0");
 DWORD WINAPI port_XGetLanguage(void)
 {
@@ -103,18 +125,11 @@ DWORD WINAPI port_XGetLanguage(void)
 		locale = getenv("LC_MESSAGES");
 	if (!locale || !*locale)
 		locale = getenv("LANG");
-#if defined(_WIN32) || defined(__APPLE__)
 	if (!locale || !*locale)
-		locale = port_host_language();
-#endif
-#ifndef _WIN32
-	if (locale && *locale && strcmp(locale, "POSIX") != 0 && !(locale[0] == 'C' && (!locale[1] || locale[1] == '.')))
-	{
-		const char *wanted = getenv("LANGUAGE");
-		if (wanted && (language = port_language_wanted(wanted)) != 0)
-			return language;
-	}
-#endif
+		locale = port_default_locale();
+	language = port_language_override(locale);
+	if (language)
+		return language;
 	language = locale ? port_language_wanted(locale) : 0;
 	return language ? language : 1;
 }
@@ -147,22 +162,23 @@ int port_video_fifty(void)
 }
 
 /* how many players one screen's campaign takes: the original's two, or three or four
-   where $HALO2_PORT_CAMPAIGN_PLAYERS asks for them (include/campaign_players.h) */
+   where $HALO2_PORT_CAMPAIGN_PLAYERS asks for them (include/players/campaign_players.h) */
 long PORT_HOST_CALL port_campaign_players(void)
 {
 	const unsigned long players = port_setting_number("HALO2_PORT_CAMPAIGN_PLAYERS", 2);
 	return players == 3 || players == 4 ? (long)players : 2;
 }
 
-/* whether every window of a split screen has one player's detail
-   (include/split_screen_detail.h). Two of the game's files ask, each once */
+/* whether every window of a split screen has one player's material detail
+   (include/rendering/split_screen_detail.h). Two of the game's files ask, each once */
 long PORT_HOST_CALL port_split_screen_full_detail(void)
 {
 	return port_setting_on("HALO2_PORT_SPLIT_SCREEN_DETAIL");
 }
 
-/* a line of the log for what the game has to say, once for each text (include/game_notes.h).
-   A text is known by its place, and past so many of them nothing more is said */
+/* a line of the log for what the game has to say, once for each text (include/base/game_notes.h).
+   The address of a text identifies it, so the caller passes a string literal.
+   After 64 texts nothing more is said */
 void PORT_HOST_CALL port_game_note(const char *text)
 {
 	static const char *said[64];
@@ -214,7 +230,7 @@ DWORD WINAPI port_XGetLaunchInfo(DWORD *type, LAUNCH_DATA *data)
 }
 
 /* the dashboard's page that a launch's reason stands for, by xbox_open_system_menu's
-   table (include/dialog_callbacks.h has the pages) */
+   table (include/menus_and_screens/dialog_callbacks.h has the pages) */
 static const char *port_dashboard_page(unsigned long reason)
 {
 	switch (reason)
@@ -272,9 +288,10 @@ static void port_dashboard_say(const LD_LAUNCH_DASHBOARD *dashboard)
    this as a normal exit on the host.
 
    The log says so, with the page and the first words of the launch data (zeros
-   after a demo or downloader launch). So a run's log tells this end from others,
-   and why the game asked for it: a "no" to the legal text or changed settings
-   (disc_error_overlay.cpp), too little room for saves, the network problems
+   after a demo or downloader launch). So a run's log tells this end from others.
+   The main menu request looks the same after a "no" to the legal text
+   (main_menu.cpp) and a button press on the disc error screen (disc_error_overlay.cpp).
+   Other pages indicate trouble saving or too little room for saves, the network problems
    dialog's troubleshooter or the online menu (dialog_callbacks.cpp), or the new
    account sign up (online_account_picker.cpp). */
 PORT_EXPORT(XLaunchNewImage, "_XLaunchNewImage@8");
@@ -295,7 +312,7 @@ void WINAPI port_XLaunchNewImage(const char *path, PLAUNCH_DATA data)
 	port_dashboard_say(dashboard);
 	fflush(NULL);
 #ifdef __linux__
-	/* after the message, which stays until the player has read it */
+	/* Limit the exit to 15 seconds. This comes after the message, which stays until the player has read it. */
 	if (port_host_end_limit)
 		port_host_end_limit(0);
 #endif

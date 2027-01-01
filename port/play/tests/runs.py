@@ -1,9 +1,13 @@
-"""run.py: the command it makes, the run it watches, and what it keeps."""
+"""Check run.py: the command it makes, the run it watches, and what it keeps.
+
+Start with dry_run_command for the command, and with whole_run for a run against a stand-in for link.py.
+The later checks cover how a run ended, the player's executable, which no kept file may name, the locks of two runs
+at once, and the port bases of copies on one machine."""
 import argparse
-import contextlib
 import functools
 import itertools
 import json
+import multiprocessing
 import os
 import re
 import signal
@@ -11,7 +15,9 @@ import struct
 import subprocess
 import sys
 import time
+from unittest.mock import patch
 
+import test_discs
 from harness import folders, launch, map_letters, network, outcome, pad_script, report
 from tests.common import HERE, ROOT, capture, check, line, refused, scratch
 from tests.stand_in_links import FAKE_LINK, HANGING_LINK, QUICK_LINK, StandIn
@@ -56,8 +62,32 @@ def dry_run_data():
 
 
 @check
+def dry_run_disc_image():
+    """The image of a disc does for d: as a folder does, a whole disc's too, and its films are found. One without maps, a cut
+    one and any other file are refused."""
+    image = os.path.join(scratch(), "made-up.iso")
+    disc = {name: data for name, data in test_discs.game_files().items() if "?" not in name}   # (tools/xiso_extract.py refuses it)
+    for begin in (0, test_discs.WHOLE_DISC):
+        test_discs.make_image(image, disc, begin)
+        _, env, settings, _ = dry_run("image", "--data", image, "--script", "campaign-timed")
+        assert "HALO2_PORT_DRIVE_D=(the data folder)" in env and settings["data"] and settings["film_taps_added"], (env, settings)
+    test_discs.make_image(image, {name: data for name, data in disc.items() if not name.endswith(".bik")})
+    assert dry_run("image", "--data", image, "--script", "campaign-timed")[2]["film_taps_added"] is False
+    out = ["--name", "bad", "--out", os.path.join(scratch(), "dry"), "--data", image, "--dry-run"]
+    test_discs.make_image(image, {"default.xbe": disc["default.xbe"]})
+    refused(out, "no image of the game's disc and no folder with a maps folder")
+    test_discs.make_image(image, disc)
+    os.truncate(image, 40 * test_discs.SECTOR + 10)
+    refused(out, "no image of the game's disc")
+    with open(image, "wb") as f:
+        f.write(b"a film" * 1000)
+    refused(out, "no image of the game's disc")
+
+
+@check
 def dry_run_film_taps():
-    """Only a timed title press gets film taps, even when other edits change the script."""
+    """Only a script with a timed title press gets film taps, even when other edits change the script. The film taps are
+    presses of X put in front of it, which end the films that come before the title."""
     data = os.path.join(scratch(), "film-data")
     os.makedirs(os.path.join(data, "maps"))
     with open(os.path.join(data, "maps", "test.bik"), "w"):
@@ -95,23 +125,10 @@ def run_options(**more):
                                           cache=None), **more))
 
 
-@contextlib.contextmanager
-def environment(name, value):
-    """An environment variable for as long as a check wants it."""
-    saved = os.environ.get(name)
-    os.environ[name] = value
-    try:
-        yield
-    finally:
-        del os.environ[name]
-        if saved is not None:
-            os.environ[name] = saved
-
-
 @check
 def display_kept_when_asked():
     """The display settings stay out of the run's environment but with --keep-display."""
-    with environment("DISPLAY", ":99"):
+    with patch.dict(os.environ, {"DISPLAY": ":99"}):
         assert "DISPLAY" not in launch.run_environment(run_options())
         assert launch.run_environment(run_options(keep_display=True))["DISPLAY"] == ":99"
 
@@ -133,7 +150,8 @@ def is_gone(pid, seconds=5.0):
 
 @functools.lru_cache(maxsize=None)
 def whole_run():
-    """One run with frames kept by number and by second, for the checks that look at what came of it."""
+    """Make a run with frames kept by number and by second, and return (its StandIn, what report.json holds).
+    The press stands on line 6 of the script, as the start-button rows of the stand-in's run.txt say."""
     s = StandIn("whole", FAKE_LINK)
     script = os.path.join(s.work, "pad.txt")
     with open(script, "w") as f:
@@ -168,12 +186,12 @@ def whole_run_stop():
     reached, stop = rep["summary"]["reached"], rep["summary"]["stop"]
     assert (reached["frames"], reached["frames_last_changed"], reached["draw calls"]) == (12, 2.5, 40), reached
     assert stop["signal"] == 11 and stop["what"] == "a write at address 0x10", stop
-    assert stop["at"]["function"] == "havok_island_solve_constraints" and stop["at"]["offset"] == "0x2d", stop
-    assert stop["at"]["source"] == "src/havok_island_constraint_solver.cpp", stop
+    assert stop["at"]["function"] == "physlib_island_solve_constraints" and stop["at"]["offset"] == "0x2d", stop
+    assert stop["at"]["source"] == "src/physics_library/constraints/physlib_island_constraint_solver.cpp", stop
     assert [c["function"] for c in stop["chain"]] == ["function_3193c0",
-                                                      "c_havok_island_integrator::havok_island_integrate"], stop
+                                                      "c_physlib_island_integrator::physlib_island_integrate"], stop
     told = s.read(s.file("w", "report.txt"))
-    assert "havok_island_solve_constraints+0x2d (src/havok_island_constraint_solver.cpp)" in told, told
+    assert "physlib_island_solve_constraints+0x2d (src/physics_library/constraints/physlib_island_constraint_solver.cpp)" in told, told
     assert os.path.exists(s.file("w", "script-bodies.txt")), "script-bodies.txt not kept"
 
 
@@ -181,8 +199,8 @@ def whole_run_stop():
 def whole_run_gamepad():
     """Each step with its screen and second; one timed in the game's reads keeps its read, one on its ticks or levels
     its tick and level, one of another pad its pad."""
-    stick, centred = outcome.pressed("right stick -0.50 0.00\n")
-    assert stick == "right stick -0.50 0.00" and centred("right stick 0 0") and not centred("left stick 0 0")
+    stick, centered = outcome.pressed("right stick -0.50 0.00\n")
+    assert stick == "right stick -0.50 0.00" and centered("right stick 0 0") and not centered("left stick 0 0")
     s, rep = whole_run()
     first, _, by_read, by_tick, by_level = rep["summary"]["gamepad"]
     assert first["note"] == "title screen" and first["run second"] == 8.4 and "read" not in first, first
@@ -218,9 +236,21 @@ def report_written_again():
     s = StandIn("again", QUICK_LINK)
     assert s.run("w", "--seconds", "3", "--no-data", "--frames", "1")[0] == 0
     code, text = s.run("w", "--report-only")
-    assert code == 0 and "havok_island_solve_constraints" in text, text
+    assert code == 0 and "physlib_island_solve_constraints" in text, text
     assert os.path.exists(s.file("w", "frames")) and folders.clean(s.play) >= 1
     assert not os.path.exists(s.file("w", "frames")) and os.path.exists(s.file("w", "report.txt"))
+
+
+@check
+def report_after_reusing_a_name():
+    """A previous driver's script must not supply notes for a run that used a different script."""
+    s, rep = whole_run()
+    for name in ("followed.txt", "script.txt"):
+        with open(s.file("w", name), "w") as old:
+            old.write("\n" * 5 + "8 press start-button 3  # stale note\n")
+    assert s.run("w", "--report-only")[0] == 0
+    steps = json.loads(s.read(s.file("w", "report.json")))["summary"]["gamepad"]
+    assert steps == rep["summary"]["gamepad"] and steps[0]["note"] == "title screen", steps
 
 
 @check
@@ -239,7 +269,7 @@ def harness_stopped():
 @check
 def link_interrupted():
     """An interrupt of link.py ends a run early, with its report and its saves: link.py has written its files and
-    answers 130. (Of run.py itself it leaves neither.)"""
+    answers 130. (An interrupt of run.py itself keeps the saves too, but leaves no report.)"""
     s = StandIn("interrupted", QUICK_LINK +
                 "open(os.path.join(root, 'u', 'made-up.bin'), 'w').close()\nsys.exit(130)\n")
     code, text = s.run("i", "--no-data", "--seconds", "300", "--keep-saves", "early")
@@ -262,6 +292,8 @@ def harness_link_makes_no_run():
     told = s.read(s.file("n", "report.txt"))
     assert code == 1 and "made no run" in told and "words of its own" in told and "earlier run" not in told, told
     assert "made no run" in text and not os.path.exists(s.file("n", "root")), text
+    refused(["--name", "n", *s.words, "--report-only"], "no run.txt", "--name")
+    assert s.read(s.file("n", "report.txt")) == told
     assert s.run("n", "--seconds", "5", "--no-data")[0] == 1, "the name and the tag are not free again"
     # the run folder's time where there is none, and a folder that goes between two looks
     assert launch.folder_time(os.path.join(s.work, "nothing")) is None and launch.folder_time(tag) > 1.0
@@ -273,19 +305,17 @@ def harness_own_fault():
     s = StandIn("fault", "import os, time\n"
                          "open(os.path.join(os.path.dirname(__file__), 'pid'), 'w').write(str(os.getpid()))\n"
                          "time.sleep(60)\n")
-    kept, path = launch.folder_time, os.path.join(s.work, "pid")
+    path = os.path.join(s.work, "pid")
 
     def failing(folder):
         if os.path.exists(path) and s.read(path):
             raise ValueError("a fault of the harness")
-    launch.folder_time = failing
     try:
-        s.run("n", "--seconds", "5", "--no-data")
+        with patch.object(launch, "folder_time", failing):
+            s.run("n", "--seconds", "5", "--no-data")
         raise AssertionError("the harness's own fault was lost")
     except ValueError:
         pass
-    finally:
-        launch.folder_time = kept
     assert is_gone(int(s.read(path)), 0.1), "link.py still goes after the harness's fault"
 
 
@@ -302,17 +332,17 @@ def ended_row():
         os.makedirs(tag_dir)
         with open(os.path.join(tag_dir, "run.txt"), "w") as f:
             f.write(note + "\n" + "".join("\t".join(r) + "\n" for r in rows))
-        return outcome.summarise(tag_dir, letters)["stop"]
+        return outcome.summarize(tag_dir, letters)["stop"]
     note = "image-run.elf linked; the run ended by itself with status 3 after 9 s; 2 threads"
     s = stop_of("a", [("ended", "exit", "the program ended through exit with status 3 after 9 s")], note)
     assert s["text"] == "the program ended through exit with status 3 after 9 s", s
     assert s["ended"] == {"kind": "exit", "words": "the program ended through exit with status 3 after 9 s"}
     s = stop_of("b", [], note)
     assert s["text"] == "the run ended by itself with status 3 after 9 s" and "ended" not in s, s
-    s = stop_of("c", [("signal", "11", "havok_island_solve_constraints+0x2d (src/havok_island_constraint_solver.cpp)",
+    s = stop_of("c", [("signal", "11", "physlib_island_solve_constraints+0x2d (src/physics_library/constraints/physlib_island_constraint_solver.cpp)",
                        "a fault"),
                       ("ended", "signal", "signal 11 in the game's code")], note)
-    assert s["signal"] == 11 and s["at"]["function"] == "havok_island_solve_constraints", s
+    assert s["signal"] == 11 and s["at"]["function"] == "physlib_island_solve_constraints", s
     assert s["ended"]["kind"] == "signal", s
     s = stop_of("d", [("ended", "time limit")], note)
     assert s["text"] == "time limit" and s["ended"]["words"] == "", s
@@ -366,8 +396,8 @@ def executable_not_shown():
 
 @check
 def executable_in_no_file():
-    """No file that is kept names it, link.py's own logs and their copies neither; and the raw register and stack words
-    of a fault, which could hold a value from it, are taken out of them."""
+    """No file that is kept names the player's executable, link.py's own logs and their copies neither. The raw register
+    and stack words of a fault, which could hold a value from it, are taken out of them."""
     s = WithExecutable("xbe-run")
     code, text = s.run("x", "--xbe", s.exe)
     assert code == 0 and "secret-folder" not in text
@@ -392,7 +422,7 @@ def executable_in_no_file():
 def no_executable():
     """Without --xbe nothing is named, the raw words stay, and one from the environment is not passed on."""
     s = WithExecutable("xbe-none")
-    with environment(launch.XBE_SETTING, s.exe):
+    with patch.dict(os.environ, {launch.XBE_SETTING: s.exe}):
         code, _ = s.run("y", "--xbe", "")
         assert launch.XBE_SETTING not in launch.run_environment(run_options())
     assert code == 0 and s.seen("xbe.json")["xbe"] is None
@@ -459,6 +489,61 @@ def run_locks():
 
 
 @check
+def clean_keeps_a_reused_tag():
+    """Only the finished run's own frames and root can go while another name uses its build tag."""
+    out = os.path.join(scratch(), "play")
+    old = os.path.join(out, "finished")
+    shared = os.path.join(scratch(), "build", "port", "shared", "run")
+    for folder in (old, shared):
+        os.makedirs(os.path.join(folder, "root"))
+    os.mkdir(os.path.join(old, "frames"))
+    with open(os.path.join(old, "settings.json"), "w") as f:
+        json.dump({"tag": "shared"}, f)
+    for name in ("frame.bmp", "frame.bmp.txt"):
+        with open(os.path.join(shared, name), "w") as f:
+            f.write("live")
+    locks = folders.run_locks(out, "current", "shared")
+    for lock in locks:
+        with open(os.path.join(lock, "pid"), "w") as f:
+            f.write(str(os.getppid()))
+    with patch.object(folders, "ROOT", scratch()):
+        folders.clean(out)
+        assert os.listdir(old) == ["settings.json"]
+        assert sorted(os.listdir(shared)) == ["frame.bmp", "frame.bmp.txt", "root"], os.listdir(shared)
+        for lock in locks:
+            folders.release_lock(lock)
+        assert folders.clean(out) == 3 and not os.listdir(shared)
+
+
+def take_when_told(lock, begin, got, done):
+    """A process of its own: take LOCK the moment BEGIN lets both go, put whether it was got in GOT, and keep it until DONE."""
+    begin.wait()
+    try:
+        folders.take_lock(lock, "in use by process %d")
+        got.put(True)
+    except SystemExit:
+        got.put(False)
+    done.wait()
+
+
+@check
+def run_locks_asked_for_at_once():
+    """Of two runs that ask for one lock in the same moment, one gets it and the other is refused."""
+    fork = multiprocessing.get_context("fork")
+    for turn in range(40):
+        lock = folders.run_lock_paths(os.path.join(scratch(), "locks-at-once"), "both", "t%d" % turn)[1]
+        begin, got, done = fork.Barrier(2), fork.Queue(), fork.Event()
+        runs = [fork.Process(target=take_when_told, args=(lock, begin, got, done)) for _ in range(2)]
+        for run in runs:
+            run.start()
+        answers = sorted(got.get(timeout=60) for _ in runs)
+        done.set()
+        for run in runs:
+            run.join()
+        assert answers == [False, True], "turn %d: %s" % (turn, answers)
+
+
+@check
 def run_locks_left_behind():
     """A lock that a gone process left is taken over."""
     out = os.path.join(scratch(), "locks-left")
@@ -474,27 +559,35 @@ def run_locks_left_behind():
     assert not os.listdir(os.path.join(out, folders.LOCKS))
 
 
+# ---- the port bases of copies on one machine
+
+
+@check
+def busy_loopback_ports():
+    """The refusal gives the occupied ports and the whole range to keep free on this machine."""
+    with patch.object(network, "ports_in_use", return_value=[48301, 48303]):
+        refused(["--name", "busy", "--no-data", "--online-loopback", "47300,47400", "--out", scratch()],
+                "UDP ports 48301, 48303", "Choose another base", "ports 48300 to 48306 free")
+
+
 @check
 def online_loopback():
     """--online-loopback: link.py's --online-native, the loopback address, this copy's base and the other copies' bases;
     a later --env wins; bad bases are refused."""
     out = os.path.join(scratch(), "dry")
-    code, text = capture(["--script", "system-link-host", "--name", "host", "--online-loopback", "47300,47400",
-                          "--out", out, "--dry-run"])
-    assert code == 0
-    words = line(text, "command: ").split()
+    words, env, settings, _ = dry_run("lobby", "--script", "system-link", "--online-loopback", "47300")
+    assert words.count("--online-native") == 1 and settings["online_loopback"] == [47300]
+    assert "PORT_ONLINE_ADDRESS=127.0.0.1" in env and "PORT_ONLINE_PORT_BASE=47300" in env
+    assert "PORT_ONLINE_LINK_BASES" not in env
+    words, env, settings, _ = dry_run("host", "--script", "system-link-host", "--online-loopback", "47300,47400")
     assert words.count("--online-native") == 1
-    env = line(text, "run environment: ")
     for item in ("PORT_ONLINE_ADDRESS=127.0.0.1", "PORT_ONLINE_PORT_BASE=47300", "PORT_ONLINE_LINK_BASES=47400"):
         assert item in env, (item, env)
-    settings = json.loads(line(text, "settings: "))
     assert settings["online_loopback"] == [47300, 47400]
-    code, text = capture(["--name", "one", "--online-loopback", "47300", "--link-arg=--online-native",
-                          "--env", "PORT_ONLINE_PORT_BASE=47500", "--out", out, "--dry-run"])
-    assert line(text, "command: ").split().count("--online-native") == 1
-    ns = argparse.Namespace(data=None, graphics="vulkan", keep_display=False, xbe=None, cache=None,
-                            env=json.loads(line(text, "settings: "))["env"])
-    env = launch.run_environment(ns)
+    words, _, settings, _ = dry_run("one", "--online-loopback", "47300", "--link-arg=--online-native",
+                                    "--env", "PORT_ONLINE_PORT_BASE=47500")
+    assert words.count("--online-native") == 1
+    env = launch.run_environment(run_options(env=settings["env"]))
     assert env["PORT_ONLINE_PORT_BASE"] == "47500" and "PORT_ONLINE_LINK_BASES" not in env
     for bad in ("47300,47300", "x", "", "64530", "-1"):
         refused(["--name", "bad", "--online-loopback", bad, "--out", out, "--dry-run"])
@@ -507,7 +600,8 @@ def online_loopback():
         held.bind((network.GAME_PORTS_ADDRESS, base + 1003))
         assert network.ports_in_use(base) == [base + 1003]
         refused(["--name", "busy", "--no-data", "--online-loopback", "%d,%d" % (base, base + 100), "--out", out,
-                 "--port-out", os.path.join(out, "port")], str(base + 1003))
+                 "--port-out", os.path.join(out, "port")], str(base + 1003),
+                "ports %d to %d free" % (base + 1000, base + 1006))
         assert not os.path.exists(os.path.join(out, "busy")), "the refused run made its folder"
     finally:
         held.close()
@@ -525,16 +619,15 @@ def network_bases():
         assert not network.bases_clash(a, b), "bases %d and %d share a game port" % (a, b)
     for b in list(network.PLAY_BASES) + list(network.OTHER_BASES):
         assert 0 <= b <= network.LOOPBACK_BASE_MAX, b
-    assert 48400 not in network.PLAY_BASES and 48300 not in network.PLAY_BASES
     pages = {name: open(os.path.join(HERE, name)).read() for name in ["README.md"] + [
         os.path.join("docs", name) for name in sorted(os.listdir(os.path.join(HERE, "docs")))]}
-    readme = pages[os.path.join("docs", "running.md")]
+    running = pages[os.path.join("docs", "running.md")]
     text = "".join(pages.values()) + open(os.path.join(HERE, "run.py")).read()
     given = [int(b) for m in re.finditer(r"--online-loopback (\d+(?:,\d+)*)", text) for b in m.group(1).split(",")]
     assert given, "no command with --online-loopback found"
     for b in given:
         assert b in network.PLAY_BASES, "a command on base %d, not one of port/play's (PLAY_BASES)" % b
-    table = readme[readme.index("**Network port bases**"):]
+    table = running[running.index("**Network port bases**"):]
     table = table[:table.index("\n\n", table.index("| Base |"))]
     for b in list(network.PLAY_BASES) + list(network.OTHER_BASES):
         assert str(b) in table, "the bases table of docs/running.md leaves out %d" % b

@@ -1,7 +1,7 @@
-"""port/winplay/watched.py: save --watch samples and summarise them for the run report.
+"""port/winplay/watched.py: save --watch samples and summarize them for the run report.
 
 Treat triples as directions if their lengths stay close to one, otherwise as points.
-Report angles for directions and paths and jumps for points. With --then, also summarise movement
+Report angles for directions and paths and jumps for points. With --then, also summarize movement
 for steps of the second script with completed spans of at least one second across rounds.
 """
 
@@ -36,6 +36,7 @@ def watch_cell(value):
 
 def write_watch_table(path, specs, samples):
     """Write each sample's run time and values to the table.
+    specs holds the Watcher's parsed specs, each a tuple that begins with the spec's text.
     Keep millisecond precision so --report-only assigns samples to the same steps as the original report."""
     with open(path, "w") as f:
         f.write("seconds\t" + "\t".join(s[0] for s in specs) + "\n")
@@ -44,7 +45,7 @@ def write_watch_table(path, specs, samples):
 
 
 def read_watch_table(path):
-    """A finished run's table: ([spec], [(second, [value or None])])."""
+    """Return ([spec text], [(second, [value or None])]) from a finished run's table."""
     def value(cell):
         if cell == "-":
             return None
@@ -93,7 +94,9 @@ def then_steps(copy):
 # ---- the summary
 
 def watch_summary(specs, samples, spans, unread=0, where=None):
-    """Summarise the samples by watch spec and by step of the second script."""
+    """Summarize the samples by watch spec and by step of the second script.
+    specs holds the texts of the specs. unread counts the reads made before the image's process was found,
+    and where is the result of Watcher.where()."""
     def is_vector(v):
         return isinstance(v, list)
 
@@ -122,7 +125,7 @@ def measure_movement(points):
 
 
 def spec_row(spec, values, reads):
-    """What the VALUES [(second, value)] of one spec did."""
+    """Summarize one spec's (second, value) pairs. Its unread count includes omitted idle vectors."""
     row = {"spec": spec, "read": len(values), "unread": reads - len(values)}
     if not values:
         return row

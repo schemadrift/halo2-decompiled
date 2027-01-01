@@ -4,6 +4,7 @@ The game time falls when the level goes back to its checkpoint, and so it does w
 count of trigger volumes tells the two apart. After a set back every answer begins again from the first look test."""
 
 from winplay.player.common import REVERT_BACK, VOLUME_COUNT_SPEC
+from winplay.player.pushes import release_sticks
 
 REVERT_SPECS = ("g_game_time_globals->0x8:i32", VOLUME_COUNT_SPEC)
 REVERT_MOST = 8                 # the set backs answered in a run
@@ -64,13 +65,12 @@ class Reverts:
         return True
 
     def begin_again(self, pad, now, second, began, high, low):
-        """Every answer begins again; the game's look and turn rates, learnt, are kept."""
+        """Every answer begins again; the game's look and turn rates, learned, are kept."""
         self.reverts.append({"run second": round(began, 1), "game time from": high, "game time to": low,
                              "judged at": round(second, 1), "volume count": self.level_count, "phase": self.phase,
                              "look answers": self.answers, "device": self.device.state if self.device else None,
                              "volume": self.volume.state if self.volume else None})
-        self._step(pad, now, [("stick", ["left", "0", "0"]), ("stick", ["right", "0", "0"])],
-                   "a revert: the sticks let go, the look tests again")
+        self._step(pad, now, release_sticks(), "a revert: the sticks let go, the look tests again")
         self.rows.append({"run second": round(began, 1), "phase": "revert", "answered": None,
                           "what": "the game time went back from tick %d to %d in the tests' level (%d trigger volumes), in the "
                                   "%s phase: a revert; the look tests again" % (high, low, self.level_count, self.phase)})

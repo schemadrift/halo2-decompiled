@@ -7,7 +7,10 @@
 #ifndef PORT_GAMEPAD_MAPS_H
 #define PORT_GAMEPAD_MAPS_H
 
+#include "same_word.h"
+
 #define PORT_MAP_IDS_MAX 64
+#define PORT_MAP_FILE_MAX_BYTES (16 * 1024 * 1024)
 
 /* The controller identifier (GUID) starts each map line, two hex digits per byte and a comma.
    After the bus and name checksum it holds either a name including its final zero or
@@ -59,11 +62,6 @@ static inline const char *port_map_field(const char *text, const char *end, cons
 	return comma;
 }
 
-static inline int port_same_word(const char *text, size_t length, const char *word)
-{
-	return strlen(word) == length && memcmp(text, word, length) == 0;
-}
-
 /* Return 1 if a mapping's hint condition holds. The field has the form
    hint:[!]NAME:=DEFAULT. Read NAME from the environment as the library
    does. An unset or empty variable uses the numeric default, which is
@@ -112,7 +110,8 @@ static inline int port_map_condition(const char *value, size_t length)
 static inline size_t port_map_plain(char *text, size_t length)
 {
 	const unsigned char *from = (const unsigned char *)text;
-	size_t i, big;
+	size_t i;
+	int big_endian;
 	if (length >= 3 && from[0] == 0xef && from[1] == 0xbb && from[2] == 0xbf)
 	{
 		memmove(text, text + 3, length - 3);
@@ -120,22 +119,32 @@ static inline size_t port_map_plain(char *text, size_t length)
 	}
 	if (length < 2 || !((from[0] == 0xff && from[1] == 0xfe) || (from[0] == 0xfe && from[1] == 0xff)))
 		return length;
-	big = from[0] == 0xfe;
+	big_endian = from[0] == 0xfe;
 	for (i = 1; 2 * i + 1 < length; i++)
-		text[i - 1] = (char)(from[2 * i + !big] || from[2 * i + big] >= 0x80 ? '?' : from[2 * i + big]);
+	{
+		const unsigned char high = from[2 * i + !big_endian];
+		const unsigned char low = from[2 * i + big_endian];
+		text[i - 1] = (char)(high || low >= 0x80 ? '?' : low);
+	}
 	return i - 1;
 }
 
 /* Reads and closes a controller map file and returns its null-terminated
    text for the caller to free. Returns NULL for an empty or oversized file
-   or a failure before the read. */
+   or a failure before the read. A short read returns the text converted
+   from the bytes it gets. */
 static inline char *port_map_file_text(FILE *file)
 {
 	char *text = NULL;
-	long length;
-	if (fseek(file, 0, SEEK_END) == 0 && (length = ftell(file)) > 0 && length <= 16 * 1024 * 1024 &&
-		fseek(file, 0, SEEK_SET) == 0 && (text = (char *)malloc((size_t)length + 1)) != NULL)
-		text[port_map_plain(text, fread(text, 1, (size_t)length, file))] = 0;
+	const long length = fseek(file, 0, SEEK_END) == 0 ? ftell(file) : -1;
+	if (length > 0 && length <= PORT_MAP_FILE_MAX_BYTES && fseek(file, 0, SEEK_SET) == 0)
+		text = (char *)malloc((size_t)length + 1);
+	if (text)
+	{
+		const size_t count = fread(text, 1, (size_t)length, file);
+		const size_t plain_length = port_map_plain(text, count);
+		text[plain_length] = 0;
+	}
 	fclose(file);
 	return text;
 }
@@ -185,9 +194,10 @@ static enum port_map_kind port_map_line(const char **line, const char *end, cons
 		if (port_same_word(key, key_length, "hint") && !port_map_condition(value, value_length))
 			return PORT_MAP_NOT_NOW;
 	}
-	/* A nonzero byte 14 marks a different way of numbering the controls.
-	   Windows rejects it here. Linux compares this byte with the device's
-	   GUID in port_evdev_find_map. */
+	/* In a GUID with vendor and product IDs, a nonzero byte 14 marks a
+	   different way of numbering the controls. In a GUID based on a name,
+	   this byte can be part of the name. Windows rejects a nonzero byte 14
+	   here. Linux compares it with the device's GUID in port_evdev_find_map. */
 	return guid[PORT_GUID_DRIVER] && strcmp(system, "Windows") == 0 ? PORT_MAP_OTHER_WAY : PORT_MAP_GOOD;
 }
 
@@ -215,17 +225,18 @@ static inline void port_map_tell(const char *name, const char *text, size_t leng
 		fprintf(stderr, "port runtime: gamepads: %s has lines alone that number the buttons in another way than this game reads "
 			"them. Copy the gamepad's line whose first word ends in 0000\n", name);
 	else
-		fprintf(stderr, "port runtime: gamepads: %s has no line that can be read. Copy the gamepad's line whole: its first word "
-			"has 32 digits and letters from a to f, and a comma behind it\n", name);
+		fprintf(stderr, "port runtime: gamepads: %s has no line that can be read. Copy the whole line for your gamepad. "
+			"The first field has 32 hexadecimal digits followed by a comma.\n", name);
 }
 
-/* a list of vendor/product pairs (0x045e/0x028e, ...); the count, or -1
-   when the variable is not set */
+/* Reads a list of vendor/product pairs (0x045e/0x028e, ...) from the environment variable NAME into IDS, which has room for
+   PORT_MAP_IDS_MAX: the vendor in the upper 16 bits, the product in the lower. Skips an empty place in the list. Returns the
+   count, or -1 when the variable is not set or is empty. (A start script may clear a variable by leaving it empty.) */
 static inline int port_map_ids(const char *name, unsigned int *ids)
 {
 	const char *text = getenv(name);
 	int count = 0;
-	if (!text)
+	if (!text || !*text)
 		return -1;
 	while (*text && count < PORT_MAP_IDS_MAX)
 	{
@@ -238,7 +249,7 @@ static inline int port_map_ids(const char *name, unsigned int *ids)
 			if (after != start)
 				ids[count++] = (unsigned int)((vendor & 0xffff) << 16 | (product & 0xffff));
 		}
-		text = after != text ? after : text + 1;
+		text = after;
 		while (*text && *text != ',')
 			text++;
 		if (*text == ',')

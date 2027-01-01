@@ -7,10 +7,12 @@ reads.
     python3 port/probe.py --compiler clang --objects            # makes objects, and lists what they need from outside
 
 Nothing is linked and nothing is run. Each file has a log in build/port/TAG/, beside results.json (every file's status
-and first error) and summary.txt (what is printed). The files that fail are grouped by the kind of their first error:
+and, for failures, the first error with a file and line number) and summary.txt (what is printed). If a failure has
+no such error, the probe records the last nonblank line or "(no message)" and uses the group "other".
+Otherwise it groups failures by that error:
 
   inline assembly  an __asm block or line
-  jump past an initialisation
+  jump past an initialization
                    a goto or a case that passes a variable's first value
   Microsoft language rule
                    another rule that Microsoft's compiler does not hold the source to
@@ -29,8 +31,9 @@ also supplies the tools and settings for a Windows build on Linux."""
 import argparse
 import collections
 import concurrent.futures
+import functools
 import hashlib
-import importlib.util
+import itertools
 import json
 import os
 import re
@@ -41,6 +44,11 @@ import threading
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT / "port") not in sys.path:
+    sys.path.append(str(ROOT / "port"))
+# Importing linker adds tools/ to the search path for source_tree.
+from linker.common import NM_BATCH_SIZE, environment, load_file, nm_records, stem_of  # noqa: E402
+import source_tree  # noqa: E402  (where a file of the game lies)
 
 # ---------------------------------------------------------------------------
 # How a game file is compiled
@@ -49,13 +57,6 @@ ROOT = Path(__file__).resolve().parent.parent
 # port/platform goes before it.
 SHIM_HEADERS = ("xtl.h", "xonline.h", "xhv.h")
 
-
-def include_arguments(compat, platform):
-    """Search the compiler and platform headers before the game's headers and empty stand-ins."""
-    return ["-include", compat + "/msvc.h", "-I" + compat, "-I" + platform, "-Iinclude", "-Ibuild/port/shim"]
-
-
-INCLUDES = include_arguments("port/compat", "port/platform")
 
 GCC_FLAGS = ["-m32", "-msse", "-msse2", "-std=gnu++98", "-fsyntax-only", "-fms-extensions", "-fshort-wchar",
              "-malign-double", "-fpermissive", "-w", "-fmax-errors=50"]
@@ -73,7 +74,7 @@ CLANG_COMMON = [
     "-Wno-c++11-narrowing",                                    # a case written 0x8007000e for a signed number
     "-fno-exceptions", "-fno-rtti",                            # the game uses neither
     "-fcheck-new",                                             # an object is made only where there was memory for it
-    # what clang's optimiser takes for impossible, and the game does:
+    # what clang's optimizer takes for impossible, and the game does:
     "-fno-strict-aliasing",                                    # a float is read as a long
     "-fno-strict-overflow",                                    # a sum or an address wraps
     "-fno-delete-null-pointer-checks",                         # "this" is null
@@ -149,8 +150,8 @@ def settings(**own):
     """Return the options that command() uses for the port's Linux build.
     Each keyword argument replaces one default."""
     usual = dict(compiler="clang", target="msvc-elf", std="gnu++11", cc="fastcall", host_dirs=[], strip_asm=False,
-                 compat="port/compat", platform="port/platform", as_written=False, plain_floats=False, game_build=False,
-                 no_game_build=False)
+                 tree=ROOT, compat="port/compat", platform="port/platform", as_written=False, plain_floats=False,
+                 game_build=False, no_game_build=False)
     return argparse.Namespace(**dict(usual, **own))
 
 
@@ -162,8 +163,16 @@ def ensure_shims():
             (shim / header).write_text("")
 
 
+@functools.lru_cache(maxsize=None)
+def game_folders(tree):
+    """The options that name the folders of a tree's headers and sources, read once for all files."""
+    return ["-I" + folder for folder in source_tree.include_folders(tree)]
+
+
 def includes(args):
-    return include_arguments(args.compat, getattr(args, "platform", "port/platform"))
+    """Search the compiler and platform headers before the game's headers and empty stand-ins."""
+    return ["-include", args.compat + "/msvc.h", "-I" + args.compat, "-I" + getattr(args, "platform", "port/platform"),
+            *game_folders(getattr(args, "tree", ROOT)), "-Ibuild/port/shim"]
 
 
 def with_std(flags, std):
@@ -181,9 +190,10 @@ def game_build(args):
 
 def type_check_flags():
     """clang's checks of what it does otherwise than Microsoft's compiler, asked for in the environment so that
-    port/link.py builds the whole game with them too: HALO2_PORT_TYPE_CHECKS is 1, or a list of
-      bool    a bool that holds neither 0 nor 1 (in 1)
-      call    a function called through a pointer of another type (in 1)
+    port/link.py builds the whole game with them too: HALO2_PORT_TYPE_CHECKS is a list of these
+    words, in which 1 stands for bool and call:
+      bool    a bool that holds neither 0 nor 1
+      call    a function called through a pointer of another type
       float   a float too large for the integer it becomes
       stack   a write past a function's variables, which are narrower here
     The runtime (compat/runtime/checks.h) reports them. They are given to the compiler itself, so that no library of
@@ -227,11 +237,16 @@ FLOAT_UNIT = []
 
 
 def float_unit(args):
-    """The program that stands before clang and rounds the game's floats where
-    the console does (compat/float_unit.py). It goes to work on an optimised
-    object of a game file only, and runs clang as it is for anything else. A
-    mark of its own text and of the files it reads is part of the command,
-    so that an object it made before a change is not taken for one of today."""
+    """Return the command prefix that starts compat/float_unit.py before clang.
+    It rounds the game's floats where the console does. Return an empty list
+    if the target is outside the Microsoft x86 family, GAME_BUILD=1 is absent,
+    or either strip_asm or plain_floats is set.
+
+    With this prefix the program applies rounding only to optimized object builds of game files.
+    It also adds -fno-file-reproducible if a macro prefix map is present
+    and the flag is absent. The command includes a hash of
+    the program and the files it reads so the build can tell when an old
+    object needs to be rebuilt."""
     if not args.target.startswith("msvc") or not game_build(args) or getattr(args, "strip_asm", False) or \
             getattr(args, "plain_floats", False):
         return []
@@ -308,7 +323,7 @@ def pc_shifts(code):
     for these counts. 32-bit ARM takes eight bits of the count (32 and more
     leave nothing in a logical shift), and the vector unit of 64-bit ARM takes a negative count
     for a shift the other way."""
-    number = iter(range(1 << 30))
+    number = itertools.count()
 
     def shift(m):
         space, begin, count, rest = m.groups()
@@ -319,16 +334,15 @@ def pc_shifts(code):
 
 
 def pc_numbers(code):
-    """clang's intermediate form with the answers of a PC where C++ has none"""
+    """Rewrite casts from float or double to 8-, 16- or 32-bit integers and
+    32-bit shifts with variable counts in clang's intermediate code to give
+    x86 results where C++ leaves them undefined."""
     return pc_shifts(pc_casts(code))
 
 
 def port_module(name, path):
     """a Python file of the port, loaded from its place"""
-    spec = importlib.util.spec_from_file_location(name, ROOT / path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return load_file(ROOT / path, name)
 
 
 def arm_object(cmd, obj, env):
@@ -376,7 +390,7 @@ ASM_WORD = r"\b__?asm\b"
 # each kind by what the compilers say; the first that fits is taken
 KINDS = tuple((kind, re.compile(words)) for kind, words in (
     ("inline assembly", r"inline assembly"),
-    ("jump past an initialisation", r"jump to (case )?label|crosses initiali[sz]ation|cannot jump from"),
+    ("jump past an initialization", r"jump to (case )?label|crosses initiali[sz]ation|cannot jump from"),
     ("Microsoft language rule", r"cannot call constructor|ambiguating new declaration"),
     ("layout", r"negative size|size '-\d+' of array|static assertion failed"),
     ("keyword", r"invalid suffix|'__(?!m\d)\w+'"),
@@ -391,7 +405,8 @@ def source_lines(path, line):
 
 
 def first_error(log):
-    """The first error of a failing file's log: its kind, the name that is not declared, the message and its place."""
+    """Return the first error with a file and line number, its kind, any undeclared name, its message and its place.
+    If none matches, return the last nonblank line or "(no message)" with kind "other"."""
     m = ERROR_RE.search(log)
     if not m:
         return dict(kind="other", name="", error=(log.strip().splitlines() or ["(no message)"])[-1], where="")
@@ -420,19 +435,12 @@ def strip_ms_asm(text):
     return QUOTED_OR_ASM.sub(lambda m: m.group(1) or ";" + "\n" * m.group().count("\n"), text)
 
 
-def log_name(src):
-    """A file's log name without its extension: its name for files directly in src/,
-    its path with / turned into __ for any other."""
-    rel = os.path.relpath(src, "src")
-    if rel.startswith("..") or os.sep in rel:
-        rel = src
-    return os.path.splitext(rel)[0].replace(os.sep, "__")
-
-
 def compile_file(args, src, out_dir):
-    """Compiles one file as the options say: (the compiler's status, its messages). The log has the command and messages."""
-    stem = log_name(src)
-    env = dict(os.environ, LC_ALL="C", LANG="C")
+    """Compile one file and return the compiler's exit status and messages.
+    The log records the starting command and the messages. The ARM object
+    and --strip-asm helpers run additional or modified commands."""
+    stem = stem_of(src)
+    env = environment()
     cmd = command(args, src, out_dir)
     if args.objects:
         obj = out_dir / "obj" / (stem + ".o")
@@ -457,8 +465,10 @@ def run_compiler(cmd, env):
 
 
 def compile_without_asm(args, cmd, plain, env):
-    """--strip-asm: the file's preprocessed text with its __asm blocks taken out, compiled. plain: the file for it,
-    removed after compilation."""
+    """Preprocess the file, remove Microsoft's assembly statements and check
+    the remaining C++ for syntax. Return the preprocessor result if it fails.
+    Otherwise return the compiler result. The temporary file plain holds the
+    stripped source and is removed after compilation."""
     limits = ("-fmax-errors", "-ferror-limit")
     done = run_compiler([word for word in cmd if word != "-fsyntax-only" and not word.startswith(limits)] + ["-E"], env)
     if done.returncode:
@@ -517,10 +527,11 @@ ELF_ONLY = {"_chkstk", "_alldiv", "_aulldiv", "_allrem", "_aullrem"}
 
 
 def only_stubs(names, root=ROOT):
-    """Of these outside names, the functions named before a round bracket in src/stubs/
+    """Of the outside names that start with ?name@, return the function names before a round bracket in src/stubs/
     and nowhere in the port's C or C++ files or headers. The link leaves the stubs out
     and puts a stand-in in such a function's place, which stops the program
-    at the first call. Comments and files whose names end in _test before
+    at the first call by default. With --run-through, a Linux stand-in that knows how many argument bytes
+    to pop reports the first call and returns zero on every call. Comments and files whose names end in _test before
     the extension don't count."""
     def text(folder, kinds):
         whole = "\n".join(p.read_text(errors="replace") for kind in kinds
@@ -538,17 +549,15 @@ def only_stubs(names, root=ROOT):
 
 
 def object_names(tool, objects):
-    """(the names the objects define, {each name they need: the files})"""
+    """Return the names the objects define and the files that need each undefined name."""
     defined, needed = set(), collections.defaultdict(set)
-    for first in range(0, len(objects), 200):
-        for line in subprocess.run([tool, "-A", *map(str, objects[first:first + 200])], capture_output=True, text=True,
-                                   errors="replace").stdout.splitlines():
-            head, _, rest = line.partition(": ")
-            parts = rest.split()
-            if len(parts) == 2 and parts[0] == "U":
-                needed[parts[1]].add(Path(head).stem)
-            elif len(parts) == 3 and parts[1] not in ("U", "w", "v"):
-                defined.add(parts[2])
+    run = functools.partial(subprocess.run, capture_output=True, text=True, errors="replace")
+    for obj, record in nm_records(tool, objects, run):
+        parts = record.split()
+        if len(parts) == 2 and parts[0] == "U":
+            needed[parts[1]].add(Path(obj).stem)
+        elif len(parts) == 3 and parts[1] not in ("U", "w", "v"):
+            defined.add(parts[2])
     return defined, needed
 
 
@@ -678,31 +687,18 @@ def load_runtime_test():
     return port_module("port_runtime_test", "port/runtime/test.py")
 
 
-def coff_names(tools, objects, run, step=200):
+def coff_names(tools, objects, run, step=NM_BATCH_SIZE):
     """Return two collections for each object. The first maps names defined
     in code, initialized data, uninitialized data or read-only data to their
-    nm type letters (T, D, B or R). The second holds names marked U.
-
-    Read up to step objects per nm call. Starting nm takes far longer than
-    reading one object's names. The -A option puts the object's path at
-    the start of each line."""
-    names = dict((obj, ({}, set())) for obj in objects)
-    by_path = dict((str(obj), obj) for obj in names)
-    paths = list(by_path)
-    for i in range(0, len(paths), step):
-        for line in run([tools["nm"], "-A"] + paths[i:i + step]).stdout.splitlines():
-            path, colon, rest = line.partition(": ")
-            while colon and path not in by_path:     # a folder's name with a colon in it
-                more, colon, rest = rest.partition(": ")
-                path += ": " + more
-            if not colon:
-                continue
-            defined, undefined = names[by_path[path]]
-            parts = rest.split(None, 2)
-            if len(parts) == 3 and parts[1] in "TDBR":
-                defined[parts[2]] = parts[1]
-            elif len(parts) == 2 and parts[0] == "U":
-                undefined.add(parts[1])
+    nm type letters (T, D, B or R). The second holds names marked U."""
+    names = {obj: ({}, set()) for obj in objects}
+    for obj, record in nm_records(tools["nm"], names, run, step):
+        defined, undefined = names[obj]
+        parts = record.split(None, 2)
+        if len(parts) == 3 and parts[1] in "TDBR":
+            defined[parts[2]] = parts[1]
+        elif len(parts) == 2 and parts[0] == "U":
+            undefined.add(parts[1])
     return names
 
 
@@ -757,8 +753,8 @@ def windows_decorated_libraries(tools, dll_dir, win, run, objects):
     symbol name. For example, _Sleep@4 calls Sleep in the DLL.
 
     The port defines _Name@N for game calls that share a name with a DLL
-    function. The runtime and startup code use __imp__Name@N to call the
-    host function. In both forms N is the number of argument bytes.
+    function. The runtime and startup code avoid importing those names.
+    They use __imp__Name@N for other host calls. In both forms N is the number of argument bytes.
 
     Return four items in order:
       the import libraries,
@@ -794,7 +790,7 @@ def windows_decorated_libraries(tools, dll_dir, win, run, objects):
 
 
 def windows_runtime_command(args, obj):
-    """the command that compiles the port's runtime for i686-pc-windows-msvc.
+    """the command that compiles the compiler layer's runtime (msvc_runtime.c in args.compat) for i686-pc-windows-msvc.
     On Windows the runtime calls only plain C functions (no header's form
     of stderr, no thread-local storage: those parts are for an ELF host),
     whose declarations are the same in every C library's headers for 32-bit
@@ -844,14 +840,14 @@ def options():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--tag", default="probe", help="the log folder under build/port (default: probe)")
     ap.add_argument("--jobs", type=int, default=8, help="files compiled at once (default: 8)")
-    ap.add_argument("--files", nargs="+", default=["src/*.cpp"],
-                    help="source files or globs, from the repository's root (default: src/*.cpp)")
+    ap.add_argument("--files", nargs="+",
+                    help="source files or globs, from the repository's root (default: every game file)")
     ap.add_argument("--compare", metavar="TAG", help="which files pass or fail otherwise than in that earlier run")
     ap.add_argument("--list", action="store_true", help="every failing file with its first error")
     ap.add_argument("--objects", action="store_true",
                     help="make objects, in build/port/TAG/obj, and list the names they need that none of them defines "
                          "(undefined.txt)")
-    ap.add_argument("--opt", choices=("0", "1", "2"), default="1", help="with --objects: the optimisation level (default: 1)")
+    ap.add_argument("--opt", choices=("0", "1", "2"), default="1", help="with --objects: the optimization level (default: 1)")
     how = ap.add_argument_group("the compiler")
     how.add_argument("--compiler", choices=("gcc", "clang"), default="gcc")
     how.add_argument("--target", choices=tuple(CLANG_TARGETS), default="msvc",
@@ -945,7 +941,7 @@ def comparison_lines(tag, before, files, failing):
 
 def main():
     args = options()
-    files = expand_files(args.files)
+    files = expand_files(args.files) if args.files else source_tree.sources()
     if not files:
         sys.exit("no files match %s" % " ".join(args.files))
     before = results_of(args.compare) if args.compare else None

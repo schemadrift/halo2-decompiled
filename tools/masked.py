@@ -1,12 +1,16 @@
 """Audit constants, strings and script definitions against retail.
 
+The checker masks relocated addresses when comparing instructions. This
+audit checks the literals and script records those addresses refer to.
+Start with main(), which uses list_constants() for float literals,
+string_refs() for C strings and list_scripts() for script definitions.
+
 Run python tools/masked.py [VA ...] to compare source with the retail XBE
 without building. Hex function addresses limit the constant and string
 checks. The script check covers all definitions it can locate.
-Exit with 1 if the audit lists anything, otherwise 0.
+Exit with 1 if the audit lists anything or finds no source files, otherwise 0.
 """
 import argparse
-import glob
 import os
 import re
 import struct
@@ -14,14 +18,17 @@ import sys
 
 from capstone import CS_ARCH_X86, CS_MODE_32, Cs, x86
 
+import source_tree
 from global_names import global_address, read_globals
 from inventory import read_rows
-from xbe import FUNCTIONS_CSV, ROOT, load, retail_xbe_path
+from source_tree import FUNCTIONS_CSV, ROOT, retail_xbe_path
+from standins import scan
+from xbe import load
 
-DESCRIPTION = """Lists what tools/check.py cannot see: values behind the address fields it"""
+DESCRIPTION = """Compare source constants, strings and script definitions with retail without building."""
 
 _MARKER = re.compile(r'//\s*@retail\s+0x([0-9a-fA-F]+)')
-_DEFINE = re.compile(r'^\s*#define\s+(\w+)(?:\([^)]*\))?\s+(.+?)\s*$', re.M)
+_DEFINE = re.compile(r'^[ \t]*#define[ \t]+(\w+)(?:\([^\n)]*\))?[ \t]+(\S.*?)[ \t]*\r?$', re.M)
 _FLOAT = re.compile(r'(?<![\w.])((?:\d+\.\d*|\.\d+)(?:[eE][-+]?\d+)?|\d+[eE][-+]?\d+)[fF]?(?![\w.])')
 _INT = re.compile(r'(?<![\w.])(\d+)(?![\w.xX])')
 _IDENT = re.compile(r'\b([A-Za-z_]\w*)\b')
@@ -116,21 +123,27 @@ def bodies(path, text):
     return found
 
 
-def float_loads(image, va, size, lo, hi):
-    """(instruction va, constant va, value) for each float that the code at va
-    loads from [lo, hi) by its absolute address."""
+def _instructions(image, va, size):
+    """Yield decoded instructions, skipping data such as embedded jump tables."""
     md = Cs(CS_ARCH_X86, CS_MODE_32)
     md.detail = True
-    md.skipdata = True  # jump tables inside a function
+    md.skipdata = True
+    for ins in md.disasm(image.read(va, size), va):
+        if ins.id != 0:
+            yield ins
+
+
+def float_loads(image, va, size, lo, hi):
+    """Return (address, value) for each direct four-byte float operand in [lo, hi)."""
     found = []
-    for i in md.disasm(image.read(va, size), va):
-        if i.id == 0 or i.mnemonic not in _FLOAT_OPS:  # skipped data has id 0
+    for ins in _instructions(image, va, size):
+        if ins.mnemonic not in _FLOAT_OPS:
             continue
-        for op in i.operands:
+        for op in ins.operands:
             if op.type == x86.X86_OP_MEM and op.mem.base == 0 and op.mem.index == 0 and op.size == 4:
-                a = op.mem.disp & 0xffffffff
-                if lo <= a < hi:
-                    found.append((i.address, a, struct.unpack('<f', image.read(a, 4))[0]))
+                address = op.mem.disp & 0xffffffff
+                if lo <= address < hi:
+                    found.append((address, struct.unpack('<f', image.read(address, 4))[0]))
     return found
 
 
@@ -180,20 +193,17 @@ def cstring(image, va, limit=256):
 
 
 def string_refs(image, va, size, lo, hi):
-    """(instruction va, string va, text) for each C string in [lo, hi) that the
-    code at va refers to by an immediate."""
-    md = Cs(CS_ARCH_X86, CS_MODE_32)
-    md.detail = True
-    md.skipdata = True  # jump tables inside a function
+    """Return (address, text) pairs for immediate operands naming strings in [lo, hi)."""
     found = []
-    for i in md.disasm(image.read(va, size), va):
-        if i.id == 0:  # skipped data
-            continue
-        for op in i.operands:
-            if op.type == x86.X86_OP_IMM and lo <= op.imm & 0xffffffff < hi:
-                text = cstring(image, op.imm & 0xffffffff)
+    for ins in _instructions(image, va, size):
+        for op in ins.operands:
+            if op.type != x86.X86_OP_IMM:
+                continue
+            address = op.imm & 0xffffffff
+            if lo <= address < hi:
+                text = cstring(image, address)
                 if text is not None:
-                    found.append((i.address, op.imm & 0xffffffff, text))
+                    found.append((address, text))
     return found
 
 
@@ -227,24 +237,17 @@ def split_top(text):
 
 
 def hs_types(header):
-    """The e_hs_type enumerators of include/hs.h, numbered from 0."""
+    """The e_hs_type enumerators of hs.h, numbered from 0."""
     body = header.split('enum e_hs_type', 1)[1].split('};', 1)[0]
     return {name: k for k, name in enumerate(re.findall(r'(_hs_type_\w+)', body))}
 
 
 def marked_functions(texts):
-    """Estimate function addresses from @retail and @stub markers.
-
-    Look for a name on the first nonblank, non-comment line among the
-    next four lines. Keep the first address found for each unqualified name.
-    """
+    """Map each unqualified function name to its first @retail or @stub address."""
     found = {}
-    for text in texts:
-        for m in re.finditer(r'//\s*@(?:retail|stub)\s+0x([0-9a-fA-F]+)[^\n]*\n((?:[^\n]*\n){1,4})', text):
-            lines = [l for l in m.group(2).split('\n') if l.strip() and not l.strip().startswith('//')]
-            name = re.search(r'([A-Za-z_]\w*)\s*\(', lines[0]) if lines else None
-            if name and name.group(1) not in ('if', 'return', 'sizeof'):
-                found.setdefault(name.group(1), int(m.group(1), 16))
+    for path, text in texts.items():
+        for marker in scan(text, path, strict=False):
+            found.setdefault(marker.name.rpartition('::')[2], marker.retail)
     return found
 
 
@@ -263,10 +266,10 @@ def script_differences(fields, va, image, types, functions):
         if re.fullmatch(r'-?(0x[0-9a-fA-F]+|\d+)', token):
             return int(token, 0)
         return None
-    # include/hs.h gives a 0x0e-byte header followed by up to eight
+    # include/scripts/hs.h gives a 0x0e-byte header followed by up to eight
     # two-byte parameter types. Retail stores only the types it needs.
     raw = image.read(va, 0x1e)
-    ret, flags, evaluate, parse, count = struct.unpack_from('<hHIIh', raw)
+    ret, flags, evaluate, usage_string, count = struct.unpack_from('<hHIIh', raw)
     found = []
     if number(fields[0]) != ret:
         found.append(('return type', fields[0], ret))
@@ -278,12 +281,15 @@ def script_differences(fields, va, image, types, functions):
     if want != evaluate:
         found.append(('evaluate', name, f'{evaluate:#x}'))
     if fields[3].startswith('"'):
-        text = ''.join(unescape(s) for s in re.findall(r'"((?:[^"\x5c]|\x5c.)*)"', fields[3]))
-        data = image.read(parse, 256) if parse else b''
-        if not parse or data[:data.find(b'\0')].decode('latin-1') != text:
-            found.append(('usage string', fields[3], data[:data.find(b'\0')].decode('latin-1') if parse else None))
-    elif fields[3] in ('NULL', '0') and parse:
-        found.append(('usage string', fields[3], f'{parse:#x}'))
+        text = ''.join(unescape(s) for s in _STRING.findall(fields[3]))
+        retail_text = None
+        if usage_string:
+            data = image.read(usage_string, 256)
+            retail_text = data[:data.find(b'\0')].decode('latin-1')
+        if retail_text != text:
+            found.append(('usage string', fields[3], retail_text))
+    elif fields[3] in ('NULL', '0') and usage_string:
+        found.append(('usage string', fields[3], f'{usage_string:#x}'))
     if number(fields[4]) != count:
         found.append(('parameter count', fields[4], count))
     elif 0 < count <= 8 and len(fields) > 5:
@@ -301,7 +307,7 @@ def list_constants(image, va, size, lo, hi, row, path, line, body, macros):
     literals = numbers(body, macros)
     literals |= {-v for v in literals}
     done = set()
-    for at, const, value in float_loads(image, va, size, lo, hi):
+    for const, value in float_loads(image, va, size, lo, hi):
         near = near_miss(value, literals)
         if near is None or const in done:
             continue
@@ -319,8 +325,8 @@ def list_constants(image, va, size, lo, hi, row, path, line, body, macros):
 def list_scripts(image, paths, texts, table):
     """Print and count differing fields in script definitions with known retail addresses."""
     listed = 0
-    types = hs_types(texts[os.path.join(ROOT, 'include', 'hs.h')])
-    functions = marked_functions(texts.values())
+    types = hs_types(texts[os.path.join(ROOT, source_tree.path_of('hs.h'))])
+    functions = marked_functions(texts)
     for p in paths:
         rel = os.path.relpath(p, ROOT).replace(os.sep, '/')
         for m in _SCRIPT.finditer(texts[p]):
@@ -348,8 +354,11 @@ def main(argv=None):
     rdata = image.section('.rdata')
     lo, hi = rdata.va, rdata.va + rdata.vsize
     rows = read_rows(FUNCTIONS_CSV)
-    paths = sorted(glob.glob(os.path.join(ROOT, 'src', '**', '*.cpp'), recursive=True))
-    headers = sorted(glob.glob(os.path.join(ROOT, 'include', '*.h')))
+    paths, headers = ([os.path.join(ROOT, path) for path in found]
+                      for found in (source_tree.sources(), source_tree.headers()))
+    if not paths:
+        print('no source files found under src/', file=sys.stderr)
+        return 1
     texts = {p: open(p, encoding='utf-8', errors='replace').read() for p in paths + headers}
     macros = defines(texts.values())
     found = {}
@@ -370,7 +379,7 @@ def main(argv=None):
             listed += list_constants(image, va, size, lo, hi, row, path, line, body, macros)
         if every or args.strings:
             done = set()
-            for at, where, text in string_refs(image, va, size, lo, hi):
+            for where, text in string_refs(image, va, size, lo, hi):
                 if text in every_string or where in named or where in done:
                     continue
                 done.add(where)

@@ -4,12 +4,14 @@
    While a visibility test counts (graphics_visibility.c: the game's lens
    flares and water), port_raster_list can answer the draw's own count. To do so
    the device's thread waits for the draw and every earlier one, drawing
-   with the others meanwhile. A level's frame ends several tests, but the
-   game reads each result two frames later.
+   with the others meanwhile. A level's frame ends several tests. The game
+   normally reads the results two frames later for slots still requested.
+   Before reusing a test number, it checks the earlier result if the slot still has that test marked.
 
    So where the device says that it takes such counts later
-   (port_raster_visibility_later), a test's draw is queued like any other,
-   with the test's serial, and port_raster_list answers 0. The draw's pixels,
+   (port_raster_visibility_later), a test's draw can be queued like any other,
+   with the test's serial, and port_raster_list then answers 0. A full count
+   ring or an active port_close_map requires an immediate answer. The draw's pixels,
    added up over its bands when it is counted done, are the count that would
    have been answered: the same draws before it, the same tests on the same
    words. The device asks for the counts when it wants them, in the draws'
@@ -29,6 +31,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "graphics_settings.h"
 #include "graphics_visibility.h"
 #include "graphics_queue_internal.h"
 
@@ -51,7 +54,7 @@ static unsigned long port_raster_visibility_checked, port_raster_visibility_diff
 void port_raster_visibility_later(int on)
 {
 	if (port_raster_visibility_mode < 0)
-		port_raster_visibility_mode = port_raster_check_mode("HALO2_PORT_RASTER_VISIBILITY");
+		port_raster_visibility_mode = port_graphics_check_mode(getenv("HALO2_PORT_RASTER_VISIBILITY"));
 	port_raster_visibility_on = on && port_raster_visibility_mode;
 }
 
@@ -103,8 +106,8 @@ void port_raster_visibility_ask(struct port_raster_queued *q)
 	port_raster_visibility_last = 1;
 }
 
-/* the last queued draw of the test with this serial (0: of any test)
-   drawn, so port_raster_visibility_read has its counts */
+/* Waits until the last queued draw of the test with this serial (0: of any
+   test) is drawn. port_raster_visibility_read then has its counts. */
 void port_raster_visibility_wait(unsigned long serial)
 {
 	unsigned long n = port_raster_visibility_asked;
@@ -130,7 +133,9 @@ int port_raster_visibility_checks(void)
 	return port_raster_visibility_last && port_raster_visibility_mode == 2;
 }
 
-/* the last draw's count, with every queued draw drawn, against NOW, that of the same draw made at once */
+/* Compares the last draw's queued pixel count with NOW, the count from
+   drawing it again at once. It counts every difference and prints the
+   first 20. The caller must wait for all queued draws to finish first. */
 void port_raster_visibility_compare(unsigned long now)
 {
 	struct port_raster_visibility const *v =

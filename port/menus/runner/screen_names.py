@@ -1,10 +1,8 @@
 """The game source's own class name for each screen's number."""
-import glob
-import os
 import re
 
-from runner import GAME_SOURCE
-from runner.source_numbers import source_in_numbers
+from runner import ROOT
+from runner.source_numbers import game_files, source_in_numbers
 
 # the screen bases: each takes the screen id first; a class whose own constructor takes `long screen_id` first and
 # passes it on first to a screen base is one too (the profile settings screens' c_profile_setting_screen)
@@ -29,21 +27,23 @@ SCREEN_SET_RE = re.compile(r"\b(\w+)\s*\*\s*screen\s*=\s*new\s+\1\s*\([^;]*;(?:(
                            r"screen->screen_id\s*=\s*(\d+)\s*;", re.S)
 # a constructor that gives its screen another id for another window
 SCREEN_OWN_RE = re.compile(r"\n(\w+)::\1\([^{;]*\{(?:(?!\n\}).)*?\n\t+set_screen_id\((\d+)\);", re.S)
-# a constructor that passes the base an inline function of its mode (the emblem screens': emblem_screen_id(mode)); that
-# function's cases give the ids, read from its body (`screen_id = 0x31;` ...)
+# a constructor that passes the base an inline function of its mode (the emblem screens':
+# emblem_screen_id(emblem_part)); that function's cases give the ids, read from its body (`screen_id = 0x31;` ...)
 SCREEN_ID_FUNC_RE = r"\b(?:long|int)\s+%s\s*\([^)]*\)\s*\{(.*?)\n\}"
 SCREEN_ID_SET_RE = re.compile(r"\bscreen_id\s*=\s*(\d+)\s*;")
 NUMBER_RE = re.compile(r"^(0x[0-9a-fA-F]+|\d+)$")
 
 
-def screen_texts(src):
+def screen_texts(root):
     """The text of each source file that makes a screen, with its named numbers written out."""
     out = []
-    for path in sorted(glob.glob(os.path.join(src, "*.cpp"))):
+    for name, path in game_files(root).items():
+        if not name.endswith(".cpp"):
+            continue
         with open(path, errors="replace") as f:
             text = f.read()
         if any(word in text for word in SCREEN_WORDS):
-            out.append(source_in_numbers(path))
+            out.append(source_in_numbers(name, root))
     return out
 
 
@@ -81,8 +81,8 @@ def ids_given_to_bases(texts, constructors):
 
 
 def ids_given_later(texts, constructors):
-    """(id, class) for each load procedure that gives a constructor the id or sets it on the screen it made, and each
-    constructor that sets another one for another window (the pause screen's stick and button layouts)."""
+    """(id, class) for each load procedure that gives a constructor the id or assigns it directly to screen->screen_id,
+    and each constructor that sets another one for another window (the pause screen's stick and button layouts)."""
     takes_it_fourth = set(cls for cls, params, _, _ in constructors
                           if len(params) > 3 and params[3].split()[-1:] == ["screen_id"])
     for text in texts:
@@ -96,9 +96,9 @@ def ids_given_later(texts, constructors):
             yield from ((m.group(2), m.group(1)) for m in SCREEN_OWN_RE.finditer(text))
 
 
-def screen_names(src=GAME_SOURCE):
+def screen_names(root=ROOT):
     """Screen id -> the game source's class names for it. An id may be a number there or have a name."""
-    texts, names = screen_texts(src), {}
+    texts, names = screen_texts(root), {}
     constructors = screen_constructors(texts)
     for ids in (ids_given_to_bases, ids_given_later):
         for screen_id, cls in ids(texts, constructors):

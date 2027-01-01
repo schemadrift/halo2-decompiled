@@ -1,8 +1,8 @@
 # The larger tests and their options
 
-The options of the three scripts in `port/online/` that play whole games. The short table of all tests is in [the
+The options of three scripts in `port/online/` that play whole games. The short table of all tests is in [the
 folder's README](../README.md#testing-a-change), with what each needs. In all three `--drive-d DIR` names the folder
-that has your copy's `maps` in it, and `HALO2_PORT_XBE` has to name your copy's executable. The two tests link the game
+that has your copy's `maps` in it, and `HALO2_PORT_XBE` names your copy's executable, unless it lies beside `maps` as `default.xbe`. The two tests link the game
 first, unless `--reuse` finds a link. A *copy* is one running program of the game.
 
 ## The game test
@@ -25,12 +25,12 @@ walk. A `stop:` line says where a copy stopped.
 | `--actions 4` | The players take turns to fire from a vehicle's gunner seat at the others, and a client says when its shots counted. At least 100 seconds. |
 | `--kill-edge` | With 4: a vehicle at the edge of a place that kills, so that the rules for places must refuse some. |
 | `--voice` | Everybody talks in the lobby, then in turns in the map, in reach and out of it, and the host records and plays voice mail. At least 62 seconds with two machines, 85 with three, 110 with four. |
-| `--radio` | With it, and `--variant 4` to 6: who talks out of reach holds the white button. Its team must hear it, and with two clients or more there is a player of another team, who must not. |
+| `--radio` | With `--voice`, and `--variant 4` to 6: who talks out of reach holds the white button. Its team must hear it, and with two clients or more there is a player of another team, who must not. |
 | `--mute` | With `--voice` and not `--radio`: the first client mutes the host, takes it back, turns its voice output off and on; in the map the host is muted again. Its list stands in for the online service's. |
 | `--speak FILE` | The host speaks a sound file (16-bit samples, one channel, 8,000 a second, five minutes at most), and each earpiece's sound must follow it. |
-| `--speakers` | With it: the last client has no headset and must play the talk on its speakers. |
-| `--host-sound [system]` | With it: the sound output and the headset go through the host's own sound calls, on a stand-in library or, on Windows, the system's. |
-| `--lag D,J,L` | A worse link inside each copy. |
+| `--speakers` | With `--speak`: the last client has no headset and must play the talk on its speakers. |
+| `--host-sound [system]` | With `--speak`: the sound output and the headset go through the host's own sound calls, on a stand-in library or, on Windows, the system's. |
+| `--lag D,J,L` | A worse link inside each copy: every datagram comes D milliseconds late, plus a random part of J more, and L in a thousand are dropped. |
 | `--late` | The last client joins when the game is on. |
 | `--vanish client`, `--vanish host` | A machine goes without a word. |
 | `--windows`, `--mixed host`, `--mixed client` | Windows programs, all or one side. |
@@ -60,7 +60,7 @@ client has it walk.
 **The actions.**
 
 - `--actions 1`: a jump, shots with a short step forward and back, a grenade, a melee, a reload, the other weapon, a
-  crouch, in a cycle, and the game must make objects meanwhile. The step wakes a player that [the physics put to
+  crouch, the white and the black button, in a cycle, and the game must make objects meanwhile. The step wakes a player that [the physics put to
   sleep](system_link_game.md#what-can-stop-a-game-or-a-player) at the top of the jump.
 - `--actions 3`: the cycle takes forty seconds of game time. On foot the gamepads strafe, crouch, turn and fire. Then the
   host puts each living player that has no seat beside a vehicle of its own, if the map has one that nobody rides, near its
@@ -139,10 +139,12 @@ the run did not test.
 | `--type KIND`, `--then KIND,KIND` | The kind of game: `slayer`, `ball`, `juggernaut`, `hill`, `flag`, `bomb` or `territories` (`flag:2` is the second ready-made flag game of the game's own menu); and more to play after it. |
 | `--map NAME,NAME`, `--map every` | A map for each game, or a game on every map. |
 | `--scene WHO` | Who leaves, or whose PC sleeps, and when; `joins` counts the joins that hold; `boot` has a player kill its own team until the game puts it out. |
+| `--new-address` | With `--scene client-leaves`: the PC of who left has another address when it comes back. |
+| `--moves COPY,COPY` | In the first game these copies' PCs get other addresses, all at the same moment, and once more 20 seconds later for each time that a copy is named again. |
 | `--finds` | Players are put where second weapons and power-ups lie, and take them. |
 | `--voice`, `--mute` | Everybody talks, in a game of teams by radio too; players with guests mute each other. |
 | `--switch`, `--board`, `--drive` | A player presses the map's switch; players throw each other out of vehicles; they drive at each other at full speed and fire. |
-| `--hits WAY,WAY` | Players of two copies meet and one fires at the other: when a hit counts, and whether the other copies show the shots. A game for each way: a weapon by its number in the game's own setting (3 to 18), `blow`, `grenade`, `pair` (a weapon in each hand), `second` (only the second hand's fires), `stick` (grenades that stick), and `beside`, `scope`, `needles` and `charged`, which with `--mouse COPY` tell a mouse's shots from a gamepad's. |
+| `--hits WAY,WAY` | Players of two copies meet and one fires at the other: when a hit counts, and whether the other copies show the shots. A game for each way: `start` (the weapon that the kind of game gives, also when no way is named), a weapon by its number in the game's own setting (3 to 18), `blow`, `grenade`, `pair` (a weapon in each hand), `second` (only the second hand's fires), `stick` (grenades that stick), and `beside`, `scope`, `needles` and `charged`, which with `--mouse COPY` tell a mouse's shots from a gamepad's. |
 | `--delay MS`, `--spread MS`, `--loss PERCENT`, `--swap PERCENT` | A worse network, with `--far COPY` for that copy alone. |
 | `--slow COPY:MS` | Each of that copy's frames takes so much longer. |
 | `--vpn`, `--one-pc`, `--houses N` | Each PC in a home of its own, joined one by one; up to four copies on one PC; so many sessions on one network. |
@@ -152,11 +154,12 @@ the run did not test.
 ### What the full house test compares
 
 **The results** of every copy that saw the game to its end: each player's identifier, name, score, place, numbers, medals, and
-whom it killed how often. In the scene in which a PC sleeps its transport may stop and start. The script also says what each copy
-sent a second in the map, how fast each copy's game ran, how far the copies had the players from where the host had them, and
-the most memory each copy held. The relay delays and loses nothing unless asked to.
+whom it killed how often. At the end of the play every copy has to be connected to every other member, also after somebody left or
+came back. Only a PC that slept, or got its other address outside a game, may stop its transport and start it again. The script
+also says what each copy sent a second in the map, how fast each copy's game ran, how far the copies had the players from where the
+host had them, and the most memory each copy held. The relay delays and loses nothing unless asked to.
 
-**What everybody looks like,** in every game: the name, colours and emblem, the weapon in each hand, camouflage and an
+**What everybody looks like,** in every game: the name, colors and emblem, the weapon in each hand, camouflage and an
 overshield (`full_house_test_looks.h`). It has to be the same on all copies. Every copy also has to get each announcement of the
 host's once: who killed whom, a flag taken, a new leader (`full_house_test_messages.h`).
 
@@ -166,8 +169,8 @@ the juggernaut is. Each other copy's list has to say at every moment what the le
 left or joined the running game, and a ball, a flag or a bomb that lies still has to lie where the leader has it
 (`full_house_compare.py`). Flags, bombs and territories are played by two teams, on the first map of the game's own tables unless
 `--map` names one. The game's own menu has 9 ready-made games of slayer, 6 of ball, 5 of juggernaut, 5 of hill, 4 of flag, 5 of
-bomb and 5 of territories. Those may be of teams or not, and go in rounds of `--time-limit` each: three, where the game would go on
-until somebody has won three.
+bomb and 5 of territories. Those may be of teams or not, and go in rounds of `--time-limit` each: four, and their overtime, where the
+game would go on until somebody has won three or four.
 
 **One game after another.** With `--then` the same people play on, each game judged as the first. Of the lists of kinds and of maps
 the shorter one goes round. Each copy also writes down where it has the map's own vehicles and crates and how far its machines

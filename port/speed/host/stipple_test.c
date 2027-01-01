@@ -1,21 +1,23 @@
 /* port/speed/host/stipple_test.c: the holes of the stipple pattern in the
    software drawing (graphics_raster.c). A host C test of port/speed/test.py's.
 
-   Each random draw is made twice on the same memory: with the stipple off, then
-   with a random pattern of 32 words. A pixel whose bit is set must have the
-   first draw's bytes, colour, depth and stencil; a hole must have what was there
-   before. The word is the pixel's row on the target modulo 32, the bit 31 less
-   its column modulo 32. For an immediate draw of one triangle, the pixel
+   Each random draw runs on separate copies of the same initial memory,
+   first with the stipple off, then with a random pattern of 32 words.
+   An immediate draw of one triangle runs again with the inverse pattern.
+   A pixel whose bit is set must have the
+   first draw's bytes, color, depth and stencil; a hole must have what was there
+   before. With row and column the pixel's place on the target modulo 32, it
+   has word 31 - row and bit column ^ 7. For an immediate draw of one triangle, the pixel
    counts through the pattern and its inverse must add up to the count
    without the pattern.
 
    The draws are a few triangles in many states (test_plain_draws.h), one in
    eight of them with no pixel stage, as those go through the pattern too.
 
-   The first quarter of the draws is made at once. The others go into the queue,
-   where a draw must keep the pattern it was queued with: the test sets another,
-   or turns the stipple off, right after it, and reads the memory many draws
-   later.
+   The first quarter of the draws is made at once. The others can go into the queue,
+   where a draw must keep the pattern it was queued with. The test sometimes sets
+   another pattern, clears it or turns the stipple off right after a draw.
+   It checks the memory at the end of each batch.
 
    Argument 1: how many draws.
 
@@ -30,7 +32,7 @@
 #include "test_plain_draws.h"
 
 /* a draw's own memory: as it was, after the draw without the pattern and
-   after the one with it (the colours, then the depth words) */
+   after the one with it (the colors, then the depth words) */
 struct test_memory
 {
 	DWORD before[2][TEST_WORDS], whole[2][TEST_WORDS], holed[2][TEST_WORDS];
@@ -40,8 +42,10 @@ struct test_memory
 static struct test_memory test_memories[TEST_WAITING];
 static unsigned long long test_wrong, test_drawn[2], test_holes[2];
 
-/* a random pattern: one pixel alone (kind 0), one hole or none (1), some pixels
-   of each four by four, as the game's own has them (2), or any bits */
+/* Fills ROWS with a random pattern: one pixel alone (kind 0), one hole or none
+   (1), some pixels of each four by four, as the game's own has them (2), or any
+   bits. CELLS is the order in which the 16 pixels of a four by four are set,
+   the same as the game's. Each number is 4 times the pixel's row plus its bit. */
 static void test_pattern(DWORD rows[32])
 {
 	unsigned k, kind = test_next(6), few = test_next(17);
@@ -60,14 +64,17 @@ static void test_pattern(DWORD rows[32])
 	}
 }
 
-/* the memory M against the draw without the pattern */
+/* Checks M against the draw without the pattern. A pixel that the pattern keeps
+   must have that draw's words, and a hole the words from before. The words that
+   the draw without the pattern changed are added to test_drawn or test_holes,
+   at the index QUEUED. A draw with any wrong word adds 1 to test_wrong. */
 static void test_compare(struct test_memory const *m, int queued)
 {
 	unsigned k, bad = 0;
 	for (k = 0; k < TEST_WORDS; k++)
 	{
 		unsigned column = k % TEST_WIDTH, row = k / TEST_WIDTH;
-		int hole = !(m->pattern[row % 32] >> (31 - column % 32) & 1), part;
+		int hole = !(m->pattern[31 - row % 32] >> (column % 32 ^ 7) & 1), part;
 		for (part = 0; part < 2; part++)
 		{
 			if (m->whole[part][k] != m->before[part][k])
@@ -92,7 +99,7 @@ int main(int argc, char **argv)
 		struct test_memory *m = &test_memories[slot];
 		DWORD *pattern = patterns[slot];
 		if (d == once)
-			port_raster_finish();   /* the first wait: draws are queued from here on */
+			port_raster_finish();   /* the first wait: draws can be queued from here on */
 		test_draw(100, 60);
 		test_pattern(pattern);
 		memcpy(m->pattern, pattern, sizeof(m->pattern));
@@ -109,8 +116,8 @@ int main(int argc, char **argv)
 		if (d < once)
 		{
 			/* a draw of one triangle writes a pixel once, so its pixels
-			   through the pattern and those through the pattern turned
-			   round are all of them */
+			   through the pattern and those through its inverse are all
+			   of them. The second slot is free until draws are queued */
 			if (test_count == 1)
 			{
 				DWORD turned[32];

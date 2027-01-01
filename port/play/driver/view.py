@@ -1,10 +1,17 @@
-"""The view outside a fight: pushes of the look stick by the game's own rule for it (look.py)."""
+"""The view outside a fight: pushes of the look stick by the game's own rule for it (look.py).
+
+Start with View.quiet for when to look down and View.face for when to turn toward the next step.
+View.stick_for converts a turn in degrees to a stick position and a duration."""
 import math
 
 from driver.geometry import bearing, flat, half_turn
 
 EYE = 0.62                  # the eye's height over the unit's foot
-LEVEL_WITHIN = 10.0         # degrees up or down that count as there
+PITCH_WITHIN = 10.0         # degrees off the wanted pitch, level or DOWN, that count as there
+TILT_LIMIT = 5              # pushes toward the wanted pitch
+MIN_LOOK_TICKS = 4          # shortest push for turning or steering
+TURN_ROUNDING_TICKS = 0.05  # round down this close to a whole tick
+TURN_SETTLE_TICKS = 2       # wait after releasing the stick before measuring the turn
 DOWN = -60.0                # the pitch of a view on the floor, which is drawn in a fraction of the time
 QUIET = 9.0                 # with no enemy this near the walk is made with the view on the floor
 CALM_FOR = 300              # and no hit for so many ticks
@@ -31,12 +38,12 @@ class View:
         """Return ((stick x, stick y), whole ticks) for a turn of ex degrees sideways and ey degrees up.
         held gives the seconds each axis has already been held."""
         pace = self.ticks_a_second()
-        # Find the duration first, then recompute both deflections for a whole number of ticks.
-        _, seconds = self.look.push(ex, ey, 4.0 / pace, held)
-        ticks = max(1, int(math.ceil(seconds * pace - 0.05)))
-        v = [math.copysign(self.look.deflection(k, abs(e), ticks / pace, held[k]), e) if abs(e) > 0.05 else 0.0
-             for k, e in enumerate((ex, ey))]
-        return self.look.stick(-v[0], v[1]), ticks
+        ex, ey = (0.0 if math.isnan(angle) else angle for angle in (ex, ey))
+        seconds = self.look.push_seconds(ex, ey, MIN_LOOK_TICKS / pace, held)
+        ticks = max(1, math.ceil(seconds * pace - TURN_ROUNDING_TICKS))
+        # Solve for both axes only after rounding, which can shorten the turn.
+        side, up = self.look.deflections(ex, ey, ticks / pace, held)
+        return self.look.stick(-side, up), ticks
 
     def turn_by(self, ex, ey, tick, yaw, pitch):
         """Record the requested turn and return its stick command and duration in ticks without sending it."""
@@ -51,7 +58,7 @@ class View:
         if max(abs(ex), abs(ey)) < 1.5:
             return [(0, "stick right 0 0")]
         v, push_seconds = self.look.push(ex if abs(ex) >= 1.0 else 0.0, ey if abs(ey) >= least_up else 0.0,
-                                         max(4, ticks) / pace, self.look_held)
+                                         max(MIN_LOOK_TICKS, ticks) / pace, self.look_held)
         return look_lines(self.look.stick(-v[0], v[1]), push_seconds * pace)
 
     def turn_view(self, ex, ey, tick, yaw, pitch):
@@ -60,9 +67,11 @@ class View:
         self.send([line, "+%dt stick right 0 0" % ticks])
 
     def view_turning(self, tick, yaw, pitch):
-        """Whether the push made last goes on still; once it is over the log tells what it turned."""
+        """Return True during the last push and the two ticks allowed for the view to settle.
+        Then clear the turn and log how far the view turned. If the game has gone back to a tick
+        before the push began, clear the turn without logging it."""
         turn = self.s.get("turn")
-        if turn and turn["t0"] <= tick < turn["t0"] + turn["n"] + 2:
+        if turn and turn["t0"] <= tick < turn["t0"] + turn["n"] + TURN_SETTLE_TICKS:
             return True
         self.s.pop("turn", None)
         if turn and turn["t0"] <= tick:     # (else one of a later game time, the level set back since)
@@ -78,21 +87,22 @@ class View:
         """The view up or down to about the pitch want, in five pushes at most. True while it turns."""
         s = self.s
         yaw, pitch = self.view(fw)
-        t = s.get("tilt")
-        if t and t["t0"] > tick:            # (of a later game time)
+        tilt = s.get("tilt")
+        if tilt and tilt["t0"] > tick:      # (of a later game time)
             s.pop("tilt")
-            t = None
-        if t and tick < t["t0"] + t["n"] + 2:
+            tilt = None
+        if tilt and tick < tilt["t0"] + tilt["n"] + TURN_SETTLE_TICKS:
             return True
-        if abs(pitch - want) <= LEVEL_WITHIN or t and t["k"] >= 5:
-            if t:
+        pushes = tilt["k"] if tilt else 0
+        if abs(pitch - want) <= PITCH_WITHIN or pushes >= TILT_LIMIT:
+            if tilt:
                 s.pop("tilt")
                 self.log("t%d the view tilted from %.0f to %.0f degrees (wanted %.0f) in %d ticks and %d pushes" % (
-                    tick, t["from"], pitch, want, tick - t["since"], t["k"]))
+                    tick, tilt["from"], pitch, want, tick - tilt["since"], pushes))
             return False
         self.turn_view(0.0, want - pitch, tick, yaw, pitch)
-        s["tilt"] = {"t0": tick, "n": s.pop("turn")["n"], "from": t["from"] if t else pitch, "since": t["since"]
-                     if t else tick, "k": t["k"] + 1 if t else 1}
+        s["tilt"] = {"t0": tick, "n": s.pop("turn")["n"], "from": tilt["from"] if tilt else pitch,
+                     "since": tilt["since"] if tilt else tick, "k": pushes + 1}
         return True
 
     def rest(self, fw, tick):
@@ -105,12 +115,15 @@ class View:
         return False
 
     def quiet(self, pos, fw, tick):
-        """The first goals' walk with the view on the floor while no enemy is within QUIET (a third more to go down),
-        level again otherwise. True while the view turns: the walk waits for it."""
+        """The first goals' walk with the view on the floor while no enemy is within QUIET and more than
+        CALM_FOR ticks have passed since the last hit. Level the view otherwise. To lower it again, require
+        a third more distance and more than 100 ticks since the last tick recorded in s["rose"].
+        Update that tick while leveling the view after a rest.
+        True while the view turns: the walk waits for it."""
         s = self.s
         if s.get("team") is None or self.past(self.o["face"]):
             return not self.risen(fw, tick)
-        near = min([math.dist(a.place, pos) for a in self.foes()] or [1e9])
+        near = min((math.dist(a.place, pos) for a in self.foes()), default=1e9)
         if near > QUIET * (1.0 if s.get("rested") else 1.33) and tick - s.get("hit_at", -10000) > CALM_FOR:
             return tick - s.get("rose", -1000) > 100 and self.rest(fw, tick)
         if s.get("rested"):

@@ -15,7 +15,7 @@ import test_settings
 from test_discs import FAR, SECTOR, WHOLE_DISC, game_files, make_folder, make_image, taken
 from linker.commands import load_probe
 
-from .common import CHOOSER, COPIED, HERE, OUT, QUESTION, ROOT, SAID, SOURCES, ended, listed, listing
+from .common import CHOOSER, COPIED, HERE, OUT, QUESTION, ROOT, SAID, SOURCES, ended, image_files, listed, listing
 from .damaged import GIVEN_UP, check_given_up, spoiled
 
 IDOK, IDCANCEL, IDYES, IDNO = 1, 2, 6, 7
@@ -65,18 +65,19 @@ def build_windows(port, defines=()):
         [compile_one(rt.WINDOWS_CC, runtime / "settings.c"),
          compile_one(rt.WINDOWS_CC + list(defines), runtime / "launch_windows.c")]
     starts, bad = probe.windows_start_objects(out, run)
+    if bad:
+        sys.exit("the start-up's %s does not compile" % bad)
     c_library = probe.windows_import_libraries(tools, dll_dir, out, run)["msvcrt"][0]
     system = probe.windows_decorated_libraries(tools, dll_dir, out, run, [test_dialogs] + objects + list(starts.values()))[0]
     exe = out / "first.exe"
-    calls = [obj for obj in host if "host_windows" in obj.stem]      # (the host layer's own part of the C library)
     begin = ["/ENTRY:" + rt.WINDOWS_ENTRY, starts["start"], starts["msvcrt"]]
     wrap = ["/WRAP:port_host_rename"]
     for words in (begin + wrap + ["/OUT:" + str(exe), test_dialogs] + objects,
                   begin + wrap + ["/OUT:" + str(out / "real.exe"), system_dialogs] + objects,
-                  begin + ["/OUT:" + str(out / "player.exe"), player] + calls,
+                  begin + ["/OUT:" + str(out / "player.exe"), player] + host,
                   ["/DLL", "/NOENTRY", "/FORCE:UNRESOLVED", "/OUT:" + str(out / "ask-test.dll"), "/EXPORT:MessageBoxA=_MessageBoxA@16",
                    "/EXPORT:GetOpenFileNameA=_GetOpenFileNameA@4", "/EXPORT:CommDlgExtendedError=_CommDlgExtendedError@0",
-                   dialog_library] + calls + [starts["msvcrt"]]):
+                   dialog_library] + host + [starts["msvcrt"]]):
         q = run([tools["lld"]] + probe.WINDOWS_LINK_FLAGS + words + [c_library] + list(system))
         if q.returncode:
             print("the Windows program does not link:\n" + (q.stdout + q.stderr)[-3000:])
@@ -85,14 +86,16 @@ def build_windows(port, defines=()):
 
 
 class WindowsStarts:
-    """Starts of a Windows program one after another, each with settings of its own: Wine runs them all as one file of commands.
-    What each left lies in base under its name. roots has the folder of each one's saves, if the test chose one."""
+    """A list of starts of a Windows program, each with settings of its own. Wine runs them one after another as one batch file.
+    add puts a start in the list and run starts them all. got and went then read what a start left in base under its name.
+    roots is {a start's name: the folder that check_windows gives it for the saves}. A case can choose another folder by its
+    settings. check_real_windows leaves roots empty."""
 
     def __init__(self, base):
         self.base, self.count, self.batch, self.roots = base, 0, ["@echo off"], {}
 
     def add(self, name, program, settings, before=()):
-        """A start of the program; before: commands that come first"""
+        """Add a start of the program to the batch. before: commands that come first"""
         at = windows_path(self.base / name)
         self.count += 1
         self.batch += ["setlocal"] + ['set "%s=%s"' % pair for pair in settings.items()] + list(before)
@@ -113,18 +116,20 @@ class WindowsStarts:
             return path.read_bytes().replace(b"\r", b"").decode("utf-8", "replace") if path.exists() else ""
         return int(text(".status").strip() or -1), text(".out"), text(".err"), text(".asked") or text(".notes")
 
-    def went(self, name, folder):
-        """whether a start went on to the game with its files in this folder"""
+    def went(self, name, place):
+        """whether the start succeeds and standard output has only the main ran line for this folder or image"""
         status, out = self.got(name)[:2]
-        return status == 0 and out.replace("\\", "/") == "main ran [%s]\n" % windows_path(folder).replace("\\", "/")
+        return status == 0 and out.replace("\\", "/") == "main ran [%s]\n" % windows_path(place).replace("\\", "/")
 
 
 def windows_discs(base):
-    """the images and folders that the Windows starts are given; the copy as a folder"""
+    """Create the disc images, a text file and a game folder for the Windows tests.
+    Return the path to the game folder."""
     files = game_files()
     make_image(base / "disc.iso", files)
     make_image(base / "large.iso", files, WHOLE_DISC, far=FAR)
     make_image(base / "cut.iso", files)
+    # (60 sectors: the image's head and its lists of files are there, and most of its files are not)
     os.truncate(base / "cut.iso", 60 * SECTOR)
     (base / "notes.txt").write_text("words")
     return make_folder(base / "my game (1)", files)
@@ -142,7 +147,8 @@ def older_versions(downloads):
 
 
 def windows_cases(base, new, whole):
-    """[(name, the program's folder, the setting, the player's answers, more settings; "same": the start whose saves it has)]"""
+    """Return the starts for check_windows: [(name, the program's folder, the value of HALO2_PORT_DRIVE_D, the player's
+    answers, more settings)]. The key "same" in the last one is no setting: it names the start whose saves this one has."""
     w, saves = windows_path, {"HALO2_PORT_ROOT": "", "LOCALAPPDATA": windows_path(base / "local")}
     damaged = w(spoiled(base / "damaged"))
     listed_too = {"PORT_TEST_LIST": "1"}
@@ -151,12 +157,14 @@ def windows_cases(base, new, whole):
             ("next in place", base, "ask", [], dict(listed_too, same="image in place")),
             ("plain in place", base, w(base / "large.iso"), [], listed_too),
             ("asked in place", base, "ask", [w(base / "disc.iso"), "no copy"], {}),
-            ("folder", base, 'ask:"%s"' % w(whole), [], {}), ("maps", base, "ask:" + w(whole / "maps") + "\\", [], {}),
+            ("folder", base, 'ask:"%s"' % w(whole), [], {}), ("folder with a slash", base, "ask:" + w(whole) + "\\", [], {}),
+            ("maps", base, "ask:" + w(whole / "maps") + "\\", [], {}),
             ("asked", base, "ask", [w(base / "notes.txt"), w(base / "cut.iso"), w(whole / "default.xbe")], {}),
             ("asked image", base, "ask", [w(base / "disc.iso"), "copy"], {}), ("none", base, "ask", [], {}),
-            ("large image", base, "ask:" + w(base / "large.iso"), [], COPIED),
+            ("large image, a file held", base, "ask:" + w(base / "large.iso"), [], dict(COPIED, PORT_TEST_HELD="5 a.map.part")),
             ("plain", base, w(base / "cut.iso"), [], {}),
             ("saves", new, "ask:" + w(whole), [], saves), ("saves again", new, "ask", [], saves),
+            # (first_start.c repeats a refused rename 40 times: 9 refusals are fewer than that, 999999 are more)
             ("saves held", new, "ask:" + w(whole), [], dict(saves, LOCALAPPDATA=w(base / "held"), PORT_TEST_HELD="9")),
             ("saves held for good", new, "ask:" + w(whole), [],
              dict(saves, LOCALAPPDATA=w(base / "later"), PORT_TEST_HELD="999999")),
@@ -205,9 +213,9 @@ def check_windows(check, port):
 def check_windows_answers(check, starts, whole):
     """What each way to name the copy leads to."""
     base, got, went, files = starts.base, starts.got, starts.went, game_files()
-    for name in ("image", "asked image", "large image"):
+    for name in ("image", "asked image", "large image, a file held"):
         copy = starts.roots[name] / "d"
-        copied = listing(copy)
+        copied = image_files(copy)
         check("Windows: %s" % name, went(name, copy) and copied == taken(files) and
               "all files are copied, and whole" in got(name)[2], got(name), sorted(copied))
     for name, iso in (("image in place", "disc.iso"), ("next in place", "disc.iso"), ("plain in place", "large.iso")):
@@ -220,6 +228,7 @@ def check_windows_answers(check, starts, whole):
     check("Windows: the next start", went("next", starts.roots["next"] / "d") and SAID not in got("next")[2] and
           not got("next")[3], got("next"))
     check("Windows: a folder with marks", went("folder", whole) and not got("folder")[3], got("folder"))
+    check("Windows: a folder with a slash at its end", went("folder with a slash", whole), got("folder with a slash"))
     check("Windows: the maps folder", went("maps", whole), got("maps"))
     asked = got("asked")[3]
     check("Windows: two wrong files, then the executable", went("asked", whole) and asked.count("MESSAGE|") == 3 and
@@ -282,7 +291,7 @@ def check_real_windows(check, wine, env):
     root, got, went = base / "root image", starts.got, starts.went
     notes = got("image")[3]
     questions = [row for row in notes.split("\nWINDOW|" + QUESTION) if row]
-    check("the system's windows: a wrong file, then an image", went("image", root / "d") and listing(root / "d") == taken(files), got("image"))
+    check("the system's windows: a wrong file, then an image", went("image", root / "d") and image_files(root / "d") == taken(files), got("image"))
     check("the system's windows: what they say", notes.startswith("WINDOW|%s|" % QUESTION) and len(questions) == 3 and
           "The game needs the files of your own copy" in questions[0] and w(root) + "\\d" in questions[0] and
           "notes.txt is no image of an Xbox disc" in questions[1] and "Copy the files?" in questions[2] and

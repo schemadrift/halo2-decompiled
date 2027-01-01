@@ -1,18 +1,25 @@
 """port/checks/reports.py: what the checkers said, read, sorted against the list of what is known, and written down.
 
 A report is what a checker writes at one moment; a finding is a place, with the number of reports that named it. The list is
-known.tsv: one line for each place that is known, with what it is (the console does the same, harmless on a PC, the port's
+known.tsv: one line for each kind of finding that is known in a function, with what it is (the console does the same, harmless on a PC, the port's
 own code, or open: the port answers differently and nothing is mended) and the reason. A finding that no row holds for is
-new."""
+new, with two exceptions. A float whose own value shows that the console does the same is no new one (by_value). A value at an
+odd address, or a negative number shifted left, in the game's own files goes to a table by function, alignment.tsv (tabled,
+table_by_function).
+
+Begin with report, the last function: it does all of this, one step after the other."""
 
 import bisect
 import collections
 import re
+import sys
 from pathlib import Path
 
 from race_reports import race_findings, race_limits
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.append(str(ROOT / "tools"))
+import source_tree  # noqa: E402
 KNOWN = ROOT / "port" / "checks" / "known.tsv"
 
 MINIMAL_LINE = re.compile(r"^(\w+) at 0x([0-9a-f]+)$")
@@ -22,7 +29,9 @@ ASAN_LINE = re.compile(r"^==\d+==ERROR: AddressSanitizer: (.+?)(?: on (?:unknown
 # a frame ends with the program and the place in it, or with the source file where the object names one
 FRAME_LINE = re.compile(r"^\s+#(\d+) 0x[0-9a-f]+ (?:in (\S.*?) )?(?:\(.*?\+0x[0-9a-f]+\)|\S+$)")
 ACCESS_LINE = re.compile(r"^(READ|WRITE) of size (\d+)")
-# the checkers' own entries, which stand above the place that is meant
+# the functions that stand above the place that is meant: the checkers' own
+# entries, the C library's calls for memory, strings and files, and the port's
+# functions whose names begin with port_game_ or port_mem
 OWN_FRAMES = re.compile(r"^(__asan_|__interceptor_|___interceptor_|__sanitizer_|__ubsan_|mem(cpy|set|move|cmp)$|"
                         r"str[a-z]+$|(f?read|f?write|pread|pwrite)$|port_game_|port_mem)")
 
@@ -42,11 +51,12 @@ UB_KINDS = (
 
 
 # the two kinds that every x86 does as the console did. In the game's own
-# files they are not sorted against the list: each run's are written to a
-# table by function (alignment.tsv), which says of each function whether a
+# files they need no row in the list and are never new: each run's are written
+# to a table by function (alignment.tsv), which says of each function whether a
 # processor that refuses a value at an odd address would stop in it
 SAME_ON_X86 = ("alignment", "shift-base")
 GAME_FOLDERS = ("src/", "include/")
+MOST_REPORT_LINES = 400     # of one report, its first line among them: a stack without an end is not read further
 ALIGNMENT_LINE = re.compile(r"^(load of|store to|reference binding to|member access within|member call on|"
                             r"constructor call on|downcast of|upcast of|cast to virtual base of|_Nonnull binding to|"
                             r"dynamic operation on) misaligned address (0x[0-9a-f]+) for type '(.*?)'"
@@ -89,8 +99,10 @@ def ub_kind(message):
 
 
 def float_differs(message):
-    """A float outside a whole number's range where the console's two ways of
-    converting and the port's one do not give the same: only past 32 bits."""
+    """Whether the console and the port turn a report's float into different
+    numbers. The console's two ways of converting and the port's one differ
+    only past 32 bits. True as well when the report has no number that can be
+    read."""
     m = re.match(r"(-?[0-9.einfa+-]+) is outside the range", message)
     if not m:
         return True
@@ -103,10 +115,10 @@ def float_differs(message):
 
 def stack_of(lines, start, address):
     """What follows a report's first line: the frames of its stack [(number, function)], the address
-    checker's line on the access, and where the next report can begin. (That checker writes a second stack behind the
-    first: where the memory was made or freed.)"""
+    checker's line on the access, and where the next report can begin. address: true for a report of the address checker.
+    (That checker writes a second stack after the first: where the memory was made or freed.)"""
     frames, access, end = [], "", start
-    while end < len(lines) and end < start + 399:
+    while end < len(lines) and end < start + MOST_REPORT_LINES - 1:
         line, f = lines[end], FRAME_LINE.match(lines[end])
         if f:
             if not frames or int(f.group(1)) > frames[-1][0]:
@@ -138,9 +150,16 @@ def address_row(report, function, names, access):
 
 
 def findings(text):
-    """The reports of one or more logs as findings: a list of dicts with checker, kind, where (file:line:column for the
-    undefined-behaviour checker, else the first function of the program below the checker's own entries), function, detail,
-    callers (the next functions up) and count."""
+    """The reports of one or more logs as findings: a list of dicts, each with
+    checker, kind, function, and file ("" for the address checker);
+    where: file:line:column for the undefined-behavior checker, else the first function of the program below the checker's
+    own entries;
+    detail: the first report's words; details: a list of them, with up to three others that the undefined-behavior checker
+    said of the same place;
+    callers: the next functions up; count: the number of reports;
+    acts and types, filled for alignment reports alone: how often each thing was done at the odd address, and each type
+    with the alignment that it asks for and one address that came.
+    minimal_findings and race_reports.py make findings with the same fields, but without detail."""
     found, lines, i = collections.OrderedDict(), text.splitlines(), 0
     while i < len(lines):
         undefined = UB_LINE.match(lines[i])
@@ -170,7 +189,7 @@ def findings(text):
 
 def map_functions(path):
     """The functions of a Windows program by its map, in the order of their addresses: [(address, name, source file)]."""
-    rows = []
+    rows, game_files = [], source_tree.by_name()
     for line in open(path, errors="replace"):
         m = MAP_LINE.match(line)
         if m:
@@ -178,13 +197,15 @@ def map_functions(path):
             if source.startswith("port/"):
                 source += ".c" if (ROOT / (source + ".c")).exists() else ".cpp"
             else:
-                source = "src/%s.cpp" % source
+                source = game_files.get(source + ".cpp", source)
             rows.append((int(m.group(2), 16), plain_function(m.group(1)), source))
     return sorted(rows)
 
 
 def minimal_findings(text, functions):
-    """The lines of undefined.c as findings. A kind in a function is one finding, which names each of its places there."""
+    """The lines of undefined.c as findings. It reports for the smallest form of the undefined-behavior checker, which a Windows
+    program has: a kind and an address, nothing else. functions: what map_functions gives for that program. A kind in a
+    function is one finding, which names each of its places there."""
     places = collections.OrderedDict()
     addresses = [row[0] for row in functions]
     for line in text.splitlines():
@@ -203,8 +224,8 @@ def read_known(path=KNOWN):
     """The list of what is known: rows of checker, kind, file, function,
     class and reason, by tabs; "#" starts a comment. A row holds for every
     place of its kind in its function of its file (the two other checkers
-    name no file, so a row of theirs holds for the function; of a race it is
-    two, and the file has the one that shares its value with the other)."""
+    name no file, so a row of theirs holds for the function. A race's row
+    names both functions, "one and other", and the file of either)."""
     rows = []
     for number, line in enumerate(Path(path).read_text().splitlines(), 1):
         if not line.strip() or line.lstrip().startswith("#"):
@@ -220,13 +241,10 @@ def read_known(path=KNOWN):
     return rows
 
 
-# what a finding can be. "open" is a place where the port answers differently
-# from the console and nothing was mended yet (the reason says what and why):
-# it is known, so a run does not fail for it, and every summary names it.
+# What a finding can be. "console": the console does the same. "harmless": harmless on a PC. "port": the port's own code,
+# for its folder to mend. "open": the port answers differently from the console and nothing was mended yet (the reason
+# says what and why). It is known, so a run does not fail for it, and every summary names it.
 CLASSES = ("console", "harmless", "port", "open")
-CLASS_WORDS = {"console": "the console does the same", "harmless": "harmless on a PC",
-               "port": "the port's own code, for its folder",
-               "open": "the port answers differently from the console, not mended"}
 
 
 def known_row(finding, known):
@@ -260,10 +278,11 @@ def tabled(finding):
 
 
 def sort_findings(found, known):
-    """(new, listed, by their values): the findings no row holds for, those a
-    row holds for (each with its row), and those whose own numbers show them
-    the same on the console; and the rows no finding came for. The findings
-    of the table by function (tabled) are in none of them."""
+    """Sorts the findings against the list. Returns (new, listed, same, unused):
+    the findings no row holds for, those a row holds for (each with its row),
+    those whose own numbers show them the same on the console (each with the
+    reason), and the rows no finding came for. A finding of the table by
+    function (tabled) is in none of them, unless a row holds for it."""
     new, listed, same, used = [], [], [], set()
     for f in found:
         row = known_row(f, known)
@@ -347,7 +366,8 @@ def table_lines(rows):
 
 
 def summary_lines(found, known, logs):
-    new, listed, same, unused = sort_findings(found, known)
+    """Returns the lines of the summary and the list of the new findings. logs: how many logs were read."""
+    new, listed, same, _ = sort_findings(found, known)
     in_table = len(found) - len(new) - len(listed) - len(same)
     still_open = [(f, row) for f, row in listed if row["class"] == "open"]
     lines = ["checks: %d findings in %d reports of %d logs: %d new, %d in the list%s, %d the same on the console by "
@@ -404,8 +424,11 @@ def read_logs(paths):
 
 def report(folder, logs, known_path=KNOWN, say=print, program_map=None):
     """Sorts the reports of logs, writes findings.tsv and summary.txt into
-    folder, says the summary; the number of new findings. A Windows
-    program's reports need its map."""
+    folder and says the summary. Returns the number of new findings. Writes
+    alignment.tsv too when the table by function has a row or an old table is
+    there to replace. program_map: the linker's map, which the reports of
+    undefined.c in a Windows program need. The race detector's need none: its
+    log names the program."""
     text, count = read_logs(logs)
     found = minimal_findings(text, map_functions(program_map)) if program_map else findings(text)
     found += race_findings(text, plain_function)

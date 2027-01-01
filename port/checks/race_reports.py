@@ -1,9 +1,10 @@
 """port/checks/race_reports.py: the reports of races.c as findings, for reports.py.
 
 A report is one line: where the memory is, what a thread did to it and by which calls it had come there, and what another
-thread had done before, with nothing in between that puts the two in an order. All places are numbers. Their names are the
-program's own. Each log's first line names the program; "kept as" the copy of it that is still there when a test has built
-its next program at the same place.
+thread had done before, with nothing in between that puts the two in an order. All places are numbers, and their names are
+looked up in the program itself. Each log's first line names that program. A line "kept as" gives a second name of it, which
+is still there when a test has built its next program at the same place. A Windows program has its names in the linker's map
+beside it.
 
 A finding is a pair of functions, whichever of the two came first in this run, with the variables they met at."""
 
@@ -12,23 +13,45 @@ import collections
 import functools
 import re
 import subprocess
+from pathlib import Path, PureWindowsPath
 
 PROGRAM_LINE = re.compile(r"^races of (.+)\n", re.M)
 KEPT_LINE = re.compile(r"^kept as (.+)$", re.M)
 FULL_LINE = re.compile(r"^race: (?!0x)(.+)$", re.M)
+# race: ADDRESS KIND HOW thread NUMBER FIRST... at PLACE CALLER... after KIND HOW thread NUMBER FIRST... at PLACE
+# (KIND is read or write, HOW is plain or atomic, FIRST are places in the functions that the thread began in)
 RACE_LINE = re.compile(r"^race: 0x(\w+) (\w+) (\w+) thread((?: 0x\w+)+) at((?: 0x\w+)+) "
                        r"after (\w+) (\w+) thread((?: 0x\w+)+) at 0x(\w+)$", re.M)
+# a line of the map: where a name lies in its part of the program, the name, its address
+# (a C name has a "_" in front there, and "@" with the size of its arguments after it where the system calls it)
+MAP_NAME = re.compile(r"^ *\w{4}:\w{8} +(?:_([^\s@]+)(?:@\d+)?|(\S+)) +([0-9a-f]{16})\b", re.M)
 # the port's functions that a thread begins in before the one it was started for
-STARTERS = {"port_link_thread_begin", "port_thread_start"}
+STARTERS = {"port_link_thread_begin", "port_thread_start", "port_thread_entry", "port_thread_run"}
+
+
+def names_in_program(program):
+    """[(address, size, name)] of a Linux program, by its own table."""
+    listed = subprocess.run(["nm", "-n", "-S", "--defined-only", program], capture_output=True, text=True).stdout
+    rows = [line.split(None, 3) for line in listed.splitlines()]
+    return [(int(row[0], 16), int(row[1], 16), row[3]) for row in rows if len(row) == 4]
+
+
+def names_in_map(program):
+    """[(address, size, name)] of a Windows program, by the linker's map beside it; an empty list without a map. The program's
+    path is Wine's: its drive stands for the host's root. A map has no sizes: a name goes on to the next one."""
+    path = Path("/", *PureWindowsPath(program).with_suffix(".map").parts[1:])
+    text = path.read_text(errors="replace") if path.exists() else ""
+    rows = sorted((int(address, 16), c_name or name) for c_name, name, address in MAP_NAME.findall(text))
+    ends = [address for address, _ in rows[1:]] + [rows[-1][0] + 1 if rows else 0]
+    return [(address, end - address, name) for (address, name), end in zip(rows, ends) if end > address]
 
 
 class Names:
-    """What lies where in a program, by its symbols."""
+    """What lies where in a program, by its symbols. plain: the function that takes the compiler's form off a name
+    (plain_function of reports.py)."""
 
     def __init__(self, program, plain):
-        listed = subprocess.run(["nm", "-n", "-S", "--defined-only", program], capture_output=True, text=True).stdout
-        rows = [line.split(None, 3) for line in listed.splitlines()]
-        self.rows = [(int(row[0], 16), int(row[1], 16), row[3]) for row in rows if len(row) == 4]
+        self.rows = names_in_map(program) if program.endswith(".exe") else names_in_program(program)
         self.starts = [row[0] for row in self.rows]
         self.plain = plain
 
@@ -40,7 +63,7 @@ class Names:
         return self.plain(self.rows[i][2]), address - self.rows[i][0]
 
     def function(self, place):
-        """The function that a call lies in, by the place behind the call."""
+        """The function that a call lies in, by the return address after the call."""
         return self.at(int(place, 16) - 1)[0] or "a library"
 
     def memory(self, address):
@@ -57,16 +80,16 @@ class Names:
 
 def add_race(found, names, race):
     """One report, put to the finding of its pair of functions."""
-    at, act, how, thread, places, act_before, how_before, thread_before, place_before = race
+    address, kind, how, thread, places, kind_before, how_before, thread_before, place_before = race
     stack = [names.function(place) for place in places.split()]
-    now, before, where = stack[0], names.function(place_before), names.memory(at)
+    now, before, where = stack[0], names.function(place_before), names.memory(address)
     pair = " and ".join(sorted({now, before}))
     row = found.setdefault(pair, {
         "checker": "threads", "kind": "race", "file": "", "function": pair, "where": where, "count": 0, "details": [],
         "callers": stack[1:4], "acts": collections.Counter(), "types": {}})
     row["count"] += 1
     row["details"].append("%s: %s %s in %s by %s after %s %s in %s by %s" % (
-        where, how, act, now, names.thread(thread), how_before, act_before, before, names.thread(thread_before)))
+        where, how, kind, now, names.thread(thread), how_before, kind_before, before, names.thread(thread_before)))
 
 
 def race_findings(text, plain):

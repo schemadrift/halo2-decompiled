@@ -3,8 +3,11 @@
    that must stay small. Finally try extending the last block.
    Part of test.c. */
 
-/* The game keeps its objects, actors and the like in tables. FAR covers the first few records of the largest. */
-enum { MOST_LEARNT = 60, FAR = 0x4000, NEAR_ZERO = 0x1000 };
+/* MOST_LEARNED limits how often learn may change the layout for one function.
+   FAR limits how far beyond a pointer the failed address may lie. The game keeps its objects, actors and the like
+   in tables. FAR covers the first few records of the largest.
+   An address below NEAR_ZERO counts as near address 0. */
+enum { MOST_LEARNED = 60, FAR = 0x4000, NEAR_ZERO = 0x1000 };
 
 static struct trial learning;
 
@@ -29,7 +32,8 @@ static int is_start_of_fault(struct function const *f, int at)
 	return moved;
 }
 
-/* Starting at *at, find a word that points to a place less than FAR before the failed address.
+/* Starting at *at, find a new pointer candidate at the failed address or less than FAR bytes before it.
+   Skip known pointers. Increasing the word must move the fault address by the same amount.
    Leave its index in *at and return 1, or return 0 if there is none. */
 static int next_pointer(struct function const *f, int *at)
 {
@@ -39,8 +43,10 @@ static int next_pointer(struct function const *f, int *at)
 	return 0;
 }
 
-/* Give each candidate new blocks in turn, enough to reach the failed address. Keep the first change
-   that lets the call finish or moves the fault to another address. */
+/* Try giving each candidate enough new blocks to reach the failed address.
+   Return 0 if the original call timed out or no change works.
+   Keep the first change that lets the call finish or changes fault_at and return 1.
+   A timeout on a retry also changes fault_at. */
 static int learn_pointer(struct function const *f, unsigned number)
 {
 	const unsigned was = fault_at;
@@ -51,7 +57,7 @@ static int learn_pointer(struct function const *f, unsigned number)
 	for (at = 0; next_pointer(f, &at); at++)
 	{
 		const unsigned char kind = shape.kind[at];
-		const int after = before + 1 + (int)((was - learning.words[at]) / (WORDS_PER_BLOCK * sizeof(unsigned)));
+		const int after = before + 1 + (int)((was - learning.words[at]) / BYTES_PER_BLOCK);
 		if (after >= BLOCKS)
 			continue;
 		shape.blocks = after;
@@ -144,14 +150,15 @@ static int learn_index(struct function const *f, unsigned number)
 	return 0;
 }
 
-/* If the fault lies just beyond the trial, add enough blocks to cover the overrun.
-   The trial grows backward from room_end. Return 0 if there is too little room. */
+/* Add enough blocks to cover a fault just beyond the trial and return 1.
+   The trial grows backward from room_end. Return 0 if the fault is outside
+   the range the extra blocks can cover. */
 static int learn_length(void)
 {
 	const unsigned past = fault_at - (unsigned)room_end;
-	if (past >= (BLOCKS - 1 - shape.blocks) * WORDS_PER_BLOCK * sizeof(unsigned))
+	if (past >= (BLOCKS - 1 - shape.blocks) * BYTES_PER_BLOCK)
 		return 0;
-	shape.blocks += 1 + past / (WORDS_PER_BLOCK * sizeof(unsigned));
+	shape.blocks += 1 + past / BYTES_PER_BLOCK;
 	return 1;
 }
 
@@ -170,13 +177,13 @@ static int learn(struct function const *f)
 {
 	enum { INPUTS = 100 };
 	unsigned number = 0;
-	int learnt = 0;
+	int learned = 0;
 	memset(&shape, 0, sizeof(shape));
 	shape.blocks = pointer_argument_count(f) + f->global_count;
 	while (number < INPUTS)
 		if (port_runs(f, number))
 			number++;
-		else if (learnt++ == MOST_LEARNT || !learn_one(f, number))
+		else if (learned++ == MOST_LEARNED || !learn_one(f, number))
 			return 0;
 	return 1;
 }

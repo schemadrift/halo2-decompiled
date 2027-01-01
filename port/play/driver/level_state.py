@@ -1,15 +1,20 @@
-"""What the driver keeps of the level itself at each look, told to the log when it changes: the unit's body and shield,
-the scripts' globals and threads, the devices, and the volumes that kill."""
+"""Keep what is read of the level at each look, and tell the log when it changes: the unit's body and shield, the
+scripts' globals and threads, the devices, and the volumes that kill. The third level's cutscene flags and the
+structure switches go to the log alone.
+
+Start with look_round, which takes note of most of this. with_volumes comes before it in every sample: it adds the
+trigger volumes' boxes to the look's reads."""
 import math
 import struct
 
 from driver import watches
-from driver.geometry import box, centre
+from driver.geometry import box, center
 from driver.levels import level3, level4
 from driver.objects import POSITION_SIZE
 from driver.watches import number, triple
 
 VOLUMES_MOST = 512          # more than any level has: a count past this is not one
+SWITCH_LIMIT = 64           # reject structure switch counts at or above this value
 
 
 class LevelState:
@@ -64,8 +69,10 @@ class LevelState:
         self.switches(reads)
 
     def threads(self, tick, scripts, pos):
-        """The scripts that run, in s["threads"]: what each evaluates by its four innermost frames, a function as f33
-        and a script as s368. (The later levels' play tells of its scripts itself.)"""
+        """Record up to four innermost frames per script in s["threads"], a function as f33 and a script as s368.
+        The thread list can include finished scripts. An empty list leaves the previous readings in place.
+        Levels three and four keep only the scripts in their WATCHED_SCRIPTS.
+        (The later levels' play tells of its scripts itself.)"""
         s = self.s
         try:
             _, running = scripts or (None, None)
@@ -84,7 +91,9 @@ class LevelState:
                 del seen[n]
                 self.log("t%d script %d has ended" % (tick, n))
         except (TypeError, IndexError, KeyError):
-            pass
+            # A malformed frame or an empty call kind can break calls_of or kind[0].
+            # Keep changes already logged and let the rest of this sample proceed.
+            return
 
     def vitality(self, seconds, tick, reads, pos):
         """The unit's body and shield, in s["vitality"] as watches.Vitality."""
@@ -117,7 +126,7 @@ class LevelState:
             s.pop("g21_at", None)
 
     def flags(self, tick, reads, pos):
-        """The third level's cutscene flags."""
+        """Tell the log where the third level's cutscene flags are, when one is first read or its place changes."""
         seen = self.s.setdefault("told", {})
         for n in sorted(watches.FLAGS):
             place = triple(reads.get(watches.FLAGS[n]))
@@ -130,8 +139,10 @@ class LevelState:
         """The devices of the goals, in s["devices"] by number."""
         s, seen = self.s, self.s.setdefault("told", {})
         for n in watches.DEVICES_WATCHED:
-            _, at, *numbers = watches.device_specs(n)
-            place, (power, position) = triple(reads.get(at)), (number(reads.get(w)) for w in numbers)
+            specs = watches.device_specs(n)
+            place = triple(reads.get(specs.place))
+            power = number(reads.get(specs.power))
+            position = number(reads.get(specs.position))
             if place and (seen.get("dp%d" % n) is None or math.dist(place, seen["dp%d" % n]) > 0.3):
                 seen["dp%d" % n] = place
                 self.log("t%d: device %d at %s, %.2f from the unit" % (tick, n, self.where(place),
@@ -144,9 +155,10 @@ class LevelState:
                     tick, n, *("-" if v is None else "%.2f" % v for v in (position, power))))
 
     def switches(self, reads):
-        """The structure switches: the volumes in which the level goes over from one structure to another."""
+        """Tell the log the level's structure switches, when their number changes: the volumes in which the level goes
+        over from one structure to another."""
         seen, n = self.s.setdefault("told", {}), reads.get(watches.SWITCHES)
-        if not isinstance(n, int) or not 0 < n < 64 or seen.get("switches") == n:
+        if not isinstance(n, int) or not 0 < n < SWITCH_LIMIT or seen.get("switches") == n:
             return
         seen["switches"] = n
         for i in range(min(n, watches.SWITCH_RECORDS)):
@@ -173,7 +185,8 @@ class LevelState:
         return got
 
     def kills(self, tick, reads):
-        """The volumes that kill, in s["kill"] as (volume, box) while their bits are clear; a search keeps out of them.
+        """The volumes that kill, in s["kill"] as (volume, box) while their bits are clear. A search avoids their cells
+        at its starting height unless they are goals.
         To the log those the level has and those that are on."""
         s, have, on = self.s, [], []
         count = reads.get(watches.VOLUMES)
@@ -189,7 +202,7 @@ class LevelState:
         if have and s.get("kill_said") != now:
             s["kill_said"] = now
             self.log("t%d volumes that kill: %s; on now: %s" % (
-                tick, "; ".join("%d (middle %s, %.1f by %.1f by %.1f)" % ((n, self.where(centre(b))) + tuple(b.extent))
+                tick, "; ".join("%d (middle %s, %.1f by %.1f by %.1f)" % ((n, self.where(center(b))) + tuple(b.extent))
                                 for n, b in have),
                 ", ".join(str(n) for n, _ in on) or "none"))
         s["kill"] = on

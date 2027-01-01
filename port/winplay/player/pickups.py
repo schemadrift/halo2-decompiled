@@ -4,21 +4,21 @@ arm_step() walks directly to a nearby weapon when ammunition is scarce. fetch_st
 for a better supply and return to the interrupted way afterward."""
 
 import collections
-import struct
 
 from winplay.geometry import flat
-from winplay.memory import UNIT_CENTRE
-from winplay.player.arms import WEAPON_ROUNDS, rounds_of
+from winplay.memory import UNIT_CENTER
+from winplay.player.arms import ROUND_COUNTS, WEAPON_ROUNDS, rounds_of
 from winplay.player.common import (
     LEVEL_ARMS_AT, LEVEL_ARMS_HOLD, LEVEL_ARMS_PUSHES, LEVEL_FIGHT_RANGE, LEVEL_SHIELD_FULL, OBJECT_WEAPON_TYPES,
     WAY_HIGH, WAY_HOPS, WAY_JOIN)
 from winplay.player.riding import VECTOR3
-from winplay.player.way_walk import first_file_index
+from winplay.player.way_walk import first_file_index, way_marks
 from winplay.player.weapons import lies_free, weapon_barred, weapon_charge, weapon_kind, weapon_kinds
 
-ROUND_COUNTS = struct.Struct("<2h")   # spare and loaded rounds
 NOTES_KEPT = 60                 # the walks to a weapon that the report keeps, of each kind
-# a unit with no more than FEW rounds in all, or LEAST in one of its weapons, looks for one near that has MORE than that one
+# A unit with at most FEW rounds in all, or at most LEAST in one of its weapons, looks for another weapon within FAR (flat).
+# The rounds of that one must exceed those of the held weapon with the fewest by over MORE.
+# On a run a planned fetch goes no further than FAR either.
 ARMS_FEW, ARMS_LEAST, ARMS_MORE, ARMS_FAR = 40, 10, 8, 6.0
 ARMS_PROGRESS = 0.1             # a push must beat the best distance by more than this to reset the count
 ARMS_VAIN = 4                   # so many pushes that came no nearer: a wall stands before it
@@ -33,9 +33,11 @@ FETCH_RUN, FETCH_MOST = 9.0, 90.0   # route length limit while running, and time
 FETCH_GAIN = 20                 # this gain in rounds counts as success even without a weapon swap
 # Also cap route length at FETCH_ROUND times the direct distance, with a floor of FETCH_ROUND_LEAST.
 FETCH_ROUND, FETCH_ROUND_LEAST = 3.0, 4.0
-FETCH_BY, FETCH_BY_MORE = 4.0, 16   # nearby weapons need a smaller gain
+# A weapon within FETCH_BY needs only the gain FETCH_BY_MORE. With a low shield or an enemy close by, no other counts.
+FETCH_BY, FETCH_BY_MORE = 4.0, 16
 FETCH_CALM = 9.0                # an enemy this close restricts fetching to nearby weapons with a healthy shield
 FETCH_AHEAD, FETCH_PASSED = 8, 1.0  # skip a detour if the next few waypoints pass close to the weapon
+FETCH_NEARER = 0.3              # the way must also come more than this much closer than the unit is now
 FETCH_READ_DELAY = 0.2          # a fresh ammunition reading must be more than this many seconds past arrival
 FETCH_READ = 3.0                # seconds waited over the weapon for a new read of what the unit holds
 
@@ -57,7 +59,7 @@ class Pickups:
         self.arm = None                             # the weapon walked to
         self.arms_left, self.arms_pushed = {}, {}   # until when one that lies about is left alone; the pushes at it
         self.fetch = None                           # the weapon gone for by a planned way
-        self.fetched = set()                        # those gone for since the last set back
+        self.fetched = set()                        # weapons tried since the last set back, except after a stale answer
 
     # ---- what lies about
 
@@ -66,7 +68,7 @@ class Pickups:
         got, w = [], self.watcher
         for index, _, obj in w.objects(OBJECT_WEAPON_TYPES):
             raw = w.read_at(obj + WEAPON_ROUNDS, ROUND_COUNTS.size)
-            at = w.read_at(obj + UNIT_CENTRE, VECTOR3.size)
+            at = w.read_at(obj + UNIT_CENTER, VECTOR3.size)
             if raw is None or at is None or not lies_free(w, obj) or index in mine:
                 continue
             at = VECTOR3.unpack(at)
@@ -113,12 +115,12 @@ class Pickups:
         Ammunition is low enough if the unit has at most ARMS_FEW rounds in all or at most
         ARMS_LEAST in any one weapon. A retreat or a planned walk to a weapon takes priority."""
         held = self.held_arms()
-        if not self.fight_on or not held or r.get("unit centre") is None or self.vital is None or not self.playing() or \
+        if not self.fight_on or not held or r.get("unit center") is None or self.vital is None or not self.playing() or \
                 self.retreat is not None or self.going_back(second):
             return False
         if self.fetch is not None and self.fetch.get("walk"):
             return False                        # (a planned way to one is walked to its end)
-        if self.running() and self.kept["runs"][self.kept["at"]] and any(
+        if self.running() and self.current_way["runs"][self.current_way["at"]] and any(
                 o["distance"] <= LEVEL_FIGHT_RANGE and self.in_sight(o) for o in self.enemies()):
             return False
         return all(x["index"] in self.with_rounds or self.empty(x) for x in held) and (
@@ -142,7 +144,7 @@ class Pickups:
             a["note"]["taken"] = round(second, 1)
             self._row(second, "the weapon is taken: %s rounds" % rounds_of(mine[a["index"]]), r)
             a = self.arm = None
-        found = self.arm_near(second, r["unit centre"]) if self.arm_wanted(second, r) else None
+        found = self.arm_near(second, r["unit center"]) if self.arm_wanted(second, r) else None
         if found is None:
             self.arm = None
             return False
@@ -173,7 +175,7 @@ class Pickups:
         note["pushes"] += 1
         a["vain"] += 1
         self.arms_pushed[index] = note["pushes"]
-        self.walk_to(view, pad, now, second, r, at, "the level: to a weapon that lies {left} away ({reads})", retreat=a)
+        self.walk_to(view, pad, now, second, r, at, "the level: to a weapon that lies {left} away ({reads})", off_way=True)
         return True
 
     def take_up(self, view, pad, now, second, r, words):
@@ -193,8 +195,8 @@ class Pickups:
 
     def may_fetch(self, second, r):
         """Whether the unit is short of rounds, and free to go for a weapon."""
-        held, k = self.held_arms(), self.kept
-        if self.planner is None or not self.fight_on or r.get("unit centre") is None or self.vital is None or not held or \
+        held, k = self.held_arms(), self.current_way
+        if self.planner is None or not self.fight_on or r.get("unit center") is None or self.vital is None or not held or \
                 self.retreat is not None or self.going_back(second) or not self.playing() or self.search is not None or \
                 self.arm is not None or sum(rounds_of(x) for x in held) > FETCH_UNDER:
             return False
@@ -202,7 +204,7 @@ class Pickups:
 
     def fetch_choice(self, u):
         """The weapon to fetch: (distance, index, place, rounds), or None."""
-        held, k, v = self.held_arms(), self.kept, self.vital
+        held, k, v = self.held_arms(), self.current_way, self.vital
         least = rounds_of(self.least_held())
         nearby_only = v["max shield"] > 0.0 and v["shield"] < LEVEL_SHIELD_FULL
         if any(o["distance"] <= FETCH_CALM for o in self.enemies()):
@@ -215,14 +217,14 @@ class Pickups:
         for away, index, at, rounds in self.lying_arms(u, [x["index"] for x in held]):
             if away <= far and abs(at[2] - u[2]) <= FETCH_HIGH and index not in self.fetched and \
                     rounds >= least + (FETCH_BY_MORE if away <= FETCH_BY else FETCH_MORE) and \
-                    not any(flat(q, at) < min(FETCH_PASSED, away - 0.3) for q in ahead) and not self.brimful(index):
+                    not any(flat(q, at) < min(FETCH_PASSED, away - FETCH_NEARER) for q in ahead) and not self.brimful(index):
                 return away, index, at, rounds
         return None
 
     def ask_fetch(self, second, r):
         """Chooses a weapon worth fetching and asks the planner for a way to it.
         Returns True if the request succeeds. The weapon counts as tried even if the request fails."""
-        u = r["unit centre"]
+        u = r["unit center"]
         found = self.fetch_choice(u)
         if found is None:
             return False
@@ -232,6 +234,7 @@ class Pickups:
         if number is None:
             return False
         #   id, asked, from             the question to the planner, when it was asked and from where
+        #                               "from" changes to the unit's position when the walk starts
         #   index, place, kinds         the weapon, where it lies, and the kinds of weapon it may be
         #   way, walk, came             the planner's places; that way as it is walked; and how far along it the unit came
         #   old                         the way that was walked before, for afterwards
@@ -262,10 +265,10 @@ class Pickups:
         note["length"] = a["length"]
         if len(self.fetches) < NOTES_KEPT:
             self.fetches.append(note)
-        old = self.kept
-        self.kept = self.planned_way(way, second, aim="a weapon")
-        f.update(walk=self.kept, way=[list(q[:4]) for q in way], old=old, came=0, pushes=0,
-                 **{"from": list(r["unit centre"])})
+        old = self.current_way
+        self.current_way = self.planned_way(way, second, aim="a weapon")
+        f.update(walk=self.current_way, way=[list(q[:4]) for q in way], old=old, came=0, pushes=0,
+                 **{"from": list(r["unit center"])})
         self._row(second, "%d rounds left: a planned way to a weapon with %d, %.2f away: %d places, %.1f long" % (
             note["had"], note["rounds"], note["away"], len(way), a["length"]), r)
         return True
@@ -274,19 +277,19 @@ class Pickups:
         """Follow the planned route, close the remaining distance and try to take the weapon.
         Return True when the fetch uses this turn, including time spent waiting for a fresh
         ammunition reading. Return False when the fetch pauses or ends."""
-        u, f, held = r["unit centre"], self.fetch, self.held_arms()
+        u, f, held = r["unit center"], self.fetch, self.held_arms()
         taken = any(x["index"] == f["index"] for x in held)
         if not taken and (self.retreat is not None or self.going_back(second)):
             return False
-        if not taken and self.kept is not None and self.kept is not f["walk"]:
+        if not taken and self.current_way is not None and self.current_way is not f["walk"]:
             self.fetch = None                   # (another way was begun meanwhile)
             return False
         if taken or second - f["asked"] > FETCH_MOST:
-            self.kept = None
+            self.current_way = None
             return self.end_fetch(second, r, "the weapon is taken" if taken else "the weapon was not come to in %g s" %
                                   FETCH_MOST, taken)
-        if self.kept is f["walk"]:
-            f["came"] = max(f["came"], self.kept["at"])
+        if self.current_way is f["walk"]:
+            f["came"] = max(f["came"], self.current_way["at"])
             if self.follow_way(view, pad, now, second, r):
                 return True
             f["came"] = max(f["came"], min(f["walk"]["at"], len(f["way"])))
@@ -306,7 +309,7 @@ class Pickups:
         """Try to pick up the weapon. First switch to the held weapon with the fewest rounds if needed.
         Return True when requesting a switch or pressing the action button. Return False when the
         weapon is gone, too far away or out of tries."""
-        u, f, held = r["unit centre"], self.fetch, self.held_arms()
+        u, f, held = r["unit center"], self.fetch, self.held_arms()
         lies = [x for x in self.lying_arms(u, ()) if x.index == f["index"]]
         if away > 2.0 * LEVEL_ARMS_AT or f["tries"] >= ARMS_TRIES or not lies:
             if f["tries"] and lies:
@@ -331,6 +334,26 @@ class Pickups:
                                                         ", of a kind held" if same else ""))
         return True
 
+    @staticmethod
+    def resume_way(fetch, old):
+        """Build a way back from the fetch and along the unwalked part of the interrupted way."""
+        # A retreat inserts steps into the existing way. A fetch replaces its walked part with the return trip.
+        way = [fetch["from"] + ["walk"]] + fetch["way"]
+        # Retrace the detour from the furthest recorded index back to its starting point, including skipped places.
+        back = way[fetch["came"]::-1]
+        at, return_steps = old["at"], len(back)
+        hows = old.get("hows") or ["walk"] * len(old["places"])
+        file_from = first_file_index(old)
+        kept = dict(old, places=[q for *q, _ in back] + old["places"][at:], hows=[how for *_, how in back] + hows[at:],
+                    runs=[False] * return_steps + old["runs"][at:], at=0, fails=0, backs=0, planned=True)
+        kept["file from"] = return_steps + max(0, file_from - at)
+        kept.update(way_marks(old, at, return_steps))
+        # What was counted at the old way's places, by their old numbers, begins again.
+        for key in ("chain", "leapt", "lit", "landed", "tried at", "tries", "stuck", "aims", "leaps",
+                    "press back", "stay at", "through"):
+            kept.pop(key, None)
+        return kept
+
     def end_fetch(self, second, r, why, taken=False):
         """Finish the fetch and return False so the caller can continue.
         Resume the interrupted way if it still applies to the current wait."""
@@ -342,18 +365,5 @@ class Pickups:
         old, (_, going_for) = f["old"], self.target or (None, None)
         if old is None or old["volume"] is not None and going_for != old["volume"]:
             return False                        # (there was none, or its wait has passed meanwhile)
-        way = [f["from"] + ["walk"]] + f["way"]
-        # Retrace only the part of the detour the unit reached, including its starting point.
-        back = way[min(len(way) - 1, f["came"])::-1]
-        at, n = old["at"], len(back)
-        hows = old.get("hows") or ["walk"] * len(old["places"])
-        file_from = first_file_index(old)
-        kept = dict(old, places=[q for *q, _ in back] + old["places"][at:], hows=[how for *_, how in back] + hows[at:],
-                    runs=[False] * n + old["runs"][at:], at=0, fails=0, backs=0, planned=True)
-        kept["file from"] = n + max(0, file_from - at)
-        if old.get("rests"):
-            kept["rests"] = set(j - at + n for j in old["rests"] if j >= at)
-        for key in ("chain", "leapt", "tried at", "tries", "stuck", "aims", "leaps", "through"):
-            kept.pop(key, None)
-        self.kept = kept
+        self.current_way = self.resume_way(f, old)
         return False

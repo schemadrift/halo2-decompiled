@@ -36,8 +36,8 @@
    The adapter keeps reporting when the pad is off and sets bit 2 of
    byte 31 in report 1.
 
-   The motors. They have no general use, so they take a report of the
-   maker's own form too: its number, a mark that only the motors are meant,
+   The motors have no usage number, so they take a report of the maker's
+   own form too: its number, a mark that only the motors are meant,
    the weak motor (on the right) and the strong one, 0 to 255 each. The
    lights, the sound and the rest of the pad stay as they are. Without a
    cable the report is longer and ends in a checksum, without which the pad
@@ -65,6 +65,22 @@ static int port_pspad_is_five(const struct port_report_pad *pad)
 	return pad->model == PORT_PSPAD_PS5 || pad->model == PORT_PSPAD_PS5_EDGE;
 }
 
+static int port_pspad_cable(const struct port_report_pad *pad)
+{
+	return pad->length <= PORT_PSPAD_CABLE;
+}
+
+/* Asks a pad on its cable for its Bluetooth address: six bytes behind the report's number, the lowest first. The
+   wireless adapter has none of the pad's. */
+static uint64_t port_pspad_address(const struct port_report_pad *pad)
+{
+	unsigned char report[PORT_PSPAD_CABLE] = {port_pspad_is_five(pad) ? 0x09 : 0x12};
+	uint64_t address = 0;
+	if (pad->model != PORT_PSPAD_ADAPTER && port_report_calls.feature && port_report_calls.feature(pad->file, report, sizeof(report)))
+		memcpy(&address, report + 1, 6);
+	return address;
+}
+
 /* ---- a report in the game's terms ---- */
 
 /* Map 0 through 255 onto the full signed range. Reverse the vertical
@@ -75,9 +91,11 @@ static short port_pspad_stick(unsigned long value, int turned)
 	return (short)(turned ? -1 - scaled : scaled);
 }
 
-/* Decodes a long wireless report into the control values in usage order
-   and a button mask with the first button in the lowest bit. Returns 0
-   if the report ID differs or the report is too short, otherwise 1. */
+/* Decodes a long wireless report. VALUES gets the left stick, the right
+   stick, the left trigger, the right trigger and the direction pad, in the
+   order of uses[] in port_pspad_read. BUTTONS gets a mask with the first
+   button in the lowest bit. Returns 0 if the report ID differs or the
+   report is too short, otherwise 1. */
 static int port_pspad_read_own(const struct port_report_pad *pad, const unsigned char *report, unsigned long got,
 	unsigned long values[7], unsigned long *buttons)
 {
@@ -157,7 +175,7 @@ static unsigned long port_pspad_sum(const unsigned char *report, int length)
 
 static unsigned long port_pspad_motors(struct port_report_pad *pad, unsigned speeds, unsigned char *report)
 {
-	const int five = port_pspad_is_five(pad), wireless = pad->length > PORT_PSPAD_CABLE;
+	const int five = port_pspad_is_five(pad), wireless = !port_pspad_cable(pad);
 	const unsigned long least = wireless ? PORT_PSPAD_WIRELESS : PORT_PSPAD_WIRED_MOTOR_MIN;
 	const unsigned long length = pad->out_length;
 	unsigned long sum;
@@ -200,6 +218,8 @@ const struct port_report_kind port_playstation_kind = {
 	.name = "PlayStation gamepad",
 	.read = port_pspad_read,
 	.motors = port_pspad_motors,
+	.cable = port_pspad_cable,
+	.address = port_pspad_address,
 	.held_ms = 2000,
 	.stops = 0,
 	.steady = {0x31, 0x11},

@@ -14,11 +14,18 @@ NAME = "fourth"
 THOUSAND = 1000
 VOLUMES = 132
 START = (-592.15, -629.95, 1.57)
-# "waves4": the first waves in the yard are over (script 411) once script 377 sees the player in volume 67. "gate4":
-# script 374 waits for the gate within 30 degrees of the view and has it broken open. From there on each section's
-# script waits for the unit in one of its volumes and sets a global (TOLD). Volumes 0 and 2 are the structure switches.
-# Volume 84's script (180) wakes the last section's; script 178 waits for 63, 69, 62 and 64 in turn, and script 412, the
-# level's own, for 65: that is its end
+# At START the opening scene can end with a tick reset or give way to play without one.
+RESET_DROP = 50              # the tick must fall by more than this
+RESET_BEFORE = 5050          # exclusive upper bound on the tick before the reset
+START_AFTER_SKIP, START_WITHOUT_SKIP = 400, 2400
+START_BEFORE = 9000          # exclusive upper bound on the advancing tick
+# The goals in the order of play: trigger volumes and three named ones.
+# "waves4": the first waves in the yard are over (script 411) once script 377 sees the player in volume 67.
+# "gate4": script 374 waits for the gate within 30 degrees of the view and has it broken open.
+# From there on each section's script waits for the unit in one of its volumes and sets a global. TOLD gives that
+# global by goal. Volumes 0 and 2 are the structure switches.
+# Volume 84's script (180) wakes the last section's. Script 178 waits for 63, 69, 62 and 64 in turn, and script 412,
+# the level's own, for 65: that is its end ("end4").
 GOALS = tuple([1079, "waves4", "gate4"] + [THOUSAND + n for n in (
     16, 17, 18, 20, 19, 23, 27, 21, 29, 34, 31, 37, 41, 0, 43, 70, 77, 48, 49, 50, 51, 88, 89, 52, 53, 2,
     55, 56, 57, 96, 58, 97, 54, 61, 60, 98, 84, 63, 69, 62, 64, 65)] + ["end4"])
@@ -29,6 +36,9 @@ WATCHED_SCRIPTS = (404, 405, 402, 399, 377, 374, 372, 362, 342, 330, 312, 297, 2
 YARD_REACHED, GATE_OPEN = 43, 44     # script globals
 GATE = (21.08, 17.96, -0.79)
 YARD = (10.45, 15.2, -1.57)                 # the stand between the waves: in volumes 67 and 79, not in 11 or 68
+START_FLOOR_END = 8.0                       # y where the unit leaves the starting floor
+YARD_HUNT_RANGE = 40.0
+YARD_QUIET_TICKS = 400                       # wait this long before starting a hunt
 # The ways to them, as the third level's.
 TO_YARD = [(9.05, 4.05, -0.32), (9.85, 4.05, -0.33), (10.45, 4.65, -0.36), (10.45, 11.45, -1.57), YARD]
 WAYS = {
@@ -172,15 +182,15 @@ SLOW_STICK = 0.5
 # Vehicle type 0 has four wheels. Type 2 is small and carries a gun.
 # Each entry gives (distance to stand from the seat, seat offset (forward, left), approach angles in degrees).
 # Angles are relative to the vehicle's heading. To enter, face the seat marker from its approach side
-# with the unit's centre within 1.25 of it.
+# with the unit's center within 1.25 of it.
 RIDES = {0: (0.85, (0.07, 0.26), (80, 45, 115, 25, 135)), 2: (0.7, (0.18, 0.0), (180, 125, -125, 95, -95, 150, -150))}
-# every kind's radius: what one in the way is passed by
+# Each vehicle kind's radius. The base clearance is 1.1 plus 0.55 times this radius.
+# The driver can increase the steering offset by up to 40 percent.
 RIDE_SIZE = {0: 1.1, 1: 5.6, 2: 0.8, 3: 2.4, 4: 5.2, 6: 4.6, 7: 0.9}
 RIDE_FROM = 1043                            # from this goal on a vehicle is gone to,
 RIDE_BACK = 75.0                            # and this much of the road back for one
 # ARMS maps each goal to weapon routes, as in level 3. Each entry gives the waypoints and the
 # box (x0, x1, y0, y1) from which the unit can take that route.
-# Weapon type numbers are local to each level.
 ARMS_18 = ((((54.25, 6.85, -1.79),), (53.4, 56.0, 5.6, 8.4)), (((55.85, 7.45, -1.67),), (53.4, 56.0, 5.6, 8.4)))
 ARMS_19 = ((((61.45, 6.45, -1.57),), (60.4, 64.4, 5.2, 7.2)), (((62.65, 6.85, -1.57),), (60.4, 64.4, 5.2, 7.2)))
 ARMS_27 = ((((68.25, 16.25, -1.57),), (68.2, 70.0, 14.0, 19.4)),
@@ -200,22 +210,23 @@ ARMS = {"waves4": ARMS_YARD, "gate4": ARMS_YARD, 1016: ARMS_YARD,
         1023: ARMS_19 + ((((63.85, 8.85, -1.57),), (62.6, 64.2, 7.2, 9.2)),),
         1021: ARMS_27, 1029: ARMS_27, 1034: ARMS_31, 1031: ARMS_31, 1037: ARMS_31}
 # Run toward these volumes when both weapons are dry. The last volume goal, 1065, allows a run with rounds left too.
-# RUSH gives the horizontal distance from each volume's centre at which the run can begin.
-RUSH_DRY = (1052, 1053, 1002, 1055, 1056, 1057, 1096, 1058, 1097, 1054, 1061, 1060, 1098, 1084, 1063, 1069,
-            1062, 1064, 1065)
+# RUSH gives the horizontal distance from each volume's center at which the run can begin.
+RUSH_DRY = GOALS[GOALS.index(1052):GOALS.index("end4")]
 RUSH = dict.fromkeys(RUSH_DRY[1:], 60.0)
 # (from 1019 to 1029 marksmen stand round a crossing and in the passage behind it: a unit that stops there to fight loses
 # its shield to one shot)
 RUSH.update({1052: 24.0, 1065: 110.0, 1019: 5.0, 1023: 9.0, 1027: 7.0, 1021: 18.0, 1029: 13.0})
 # and those run for with rounds left too, once turned back three times
 TURNED_BACK = RUSH_DRY[RUSH_DRY.index(1098):]
-# (past this y, getting out of the vehicle starts a run toward volume 65)
+# (when the goal is 1065, getting out of the vehicle past this y starts a run toward volume 65)
 LAST_RUN = 905.0
-# not run on to: its doorway is held by the five of squad 66
+# goals whose way is fought for: a run ends when one of them comes next. The five of squad 66 hold this doorway
 FIGHT_FOR = (1041,)
 # the two strong ones out of the yard's gate: nothing from the front harms them and no script waits for them, so they
 # are left alone unless one stands in the way
-ARMOURED = {1016: (31,), 1017: (31,), 1018: (31,)}
+ARMORED = {1016: (31,), 1017: (31,), 1018: (31,)}
+# In volume 87 the driver waits up to 1,800 ticks for all players, including the third and fourth in a shared campaign.
+# It skips the wait if any follower is seated.
 FOR_BOTH = (1087,)
 
 
@@ -224,15 +235,18 @@ class Level4:
 
     def opening4(self, seconds, tick, count, pos, last):
         """Return a reason to start level 4, or None to keep waiting. last holds the previous volume count and tick.
-        Near START, a tick reset marks the end of the opening scene. If the ticks keep increasing, allow
-        an earlier start when the previous closing scene was skipped."""
+        Near START, a tick that falls by more than 50, from below 5,050, marks the end of the opening scene.
+        If the ticks keep increasing instead, start once the previous tick is at least 2,400, or at least 400
+        when the driver tries to skip the previous closing scene, but not from tick 9,000 on."""
         last_count, last_tick = last or (None, None)
         if count != VOLUMES or last_count != count or None in (pos, tick, last_tick) or flat(pos, START) >= 3.0:
             return None
-        if tick < last_tick - 50 < 5000:
+        if last_tick < RESET_BEFORE and tick < last_tick - RESET_DROP:
             return "the opening scene is over (tick %d)" % last_tick
-        return "no opening scene, tick %d" % tick if (400 if self.s.get("skipped")
-                                                      else 2400) <= last_tick < tick < 9000 else None
+        least = START_AFTER_SKIP if self.s.get("skipped") else START_WITHOUT_SKIP
+        if least <= last_tick < tick < START_BEFORE:
+            return "no opening scene, tick %d" % tick
+        return None
 
     def goal4(self, seconds, tick, reads, pos, fw, goal):
         """Handle the first waves in the yard and the opening of the gate.
@@ -257,12 +271,11 @@ class Level4:
         """Takes the unit to the yard for the first waves and holds it there between fights. After a quiet spell
         with the shield nearly full, it hunts nearby enemies. It leaves the starting floor first unless a nearby
         enemy is on it too."""
-        s, foes = self.s, [a for a in self.s.get("actors") or () if self.enemy(a.team)]
+        s = self.s
         quiet = tick - max(s.get("hit_at", 0), (s.get("fight") or {}).get("ended", 0), self.passed_at())
-        leave_start_first = not s.get("hunted") and self.frame(pos)[1] < 8.0 and not any(
-            math.dist(a.place, pos) <= 40.0 and self.frame(a.place)[1] < 8.0 for a in foes)
-        if (s.get("hunted") or quiet >= 400 and not leave_start_first) and \
-                self.healed() and \
-                self.hunt(seconds, tick, pos, fw, 40.0):
+        leave_start_first = not s.get("hunted") and self.frame(pos)[1] < START_FLOOR_END and not any(
+            self.frame(a.place)[1] < START_FLOOR_END for a in self.foes(pos, YARD_HUNT_RANGE))
+        if (s.get("hunted") or quiet >= YARD_QUIET_TICKS and not leave_start_first) and \
+                self.healed() and self.hunt(seconds, tick, pos, fw, YARD_HUNT_RANGE):
             return
         self.stand_at("yard", YARD, seconds, tick, pos, fw)

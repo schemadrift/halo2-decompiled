@@ -1,28 +1,28 @@
-"""port/winplay/driver_rules: what port/play's driver does more than its own rules when it plays the Windows image.
+"""port/winplay/driver_rules: what port/play's driver does more than its own rules on the campaign's later levels.
 
 Each module has a class, a Rule, whose methods stand before the driver's own and hand on to them by super(). with_rules()
 makes a class of the driver's with those that fit it.
 
-All but level_view.py and no_swarm_fight.py are for the driver's later levels. s is the driver's own state there: "goal" the
-number of the goal it is at, "later_step" how far it has come in that goal's list of steps, "actors" the units it reads, each
-an Actor of driver/enemies.py, and "rounds" what is left in the weapon in hand and in the other one. driver/state.py lists
-the driver's own keys, and KEYS those that the rules add."""
+s is the driver's own state: "goal" the index in driver.goals of the goal it is at (goal_now() gives the goal itself, a number
+or a name), "later_step" how far it has come in that goal's list of steps, "actors" the units it reads, each an Actor of
+driver/enemies.py, and "rounds" the total ammunition in both hands and the largest count in any other weapon.
+driver/state.py lists the driver's own keys, and KEYS those that the rules add."""
 
 import functools
 import math
 
-ARM = 1.6                       # an enemy so near is struck at before the way goes on
+ARM = 1.6                       # an enemy this near counts as being within arm's reach
 
 # For each key the rules add to s, give the module that writes it and the value it holds.
 # Times are in game ticks unless stated otherwise, as in driver/state.py.
 # port/play/tests/driver_state.py compares this list with the code.
 KEYS = {
-    # ---- armoured enemies
-    "armoured": ("armoured", "the squads found armoured, for the level"),
-    "armoured_at": ("armoured", "{(goal, squad)}: what was put into the driver's own table of them for that"),
+    # ---- armored enemies
+    "armored": ("armoured", "the squads found armored, for the level"),
+    "armored_at": ("armoured", "{(goal, squad)}: what was put into the driver's own table of them for that"),
     "hard_left": ("armoured", "{an enemy's record: what was left of it at the last look}, of those squads"),
     "unhurt": ("armoured", "{an enemy's record: {n, left, t}}: the blows in a row that took nothing from it"),
-    "at_armour": ("armoured", "True while the driver's fight is with one, by the rule's own numbers"),
+    "at_armor": ("armoured", "True while the driver's fight is with one, by the rule's own numbers"),
     "ran_past": ("armoured", "the tick the last run past one began"),
     "bomb": ("armoured", "the Grenade to go to, None for none"),
     "bomb_walk": ("armoured", "{to, last, least}: the straight walk to it, and how near that came"),
@@ -30,10 +30,11 @@ KEYS = {
     "bombs_went": ("armoured", "{a grenade's handle: the tick it was come to or given up}"),
     "bombs_looked": ("armoured", "the tick grenades were last looked for"),
     # ---- weapons that lie about
-    "loose": ("arms", "the Weapon to go to, None for none"),
+    "loose": ("arms, stretches", "the Weapon to go to, None for none"),
     "loose_way": ("arms", "(its handle, the tick the way to it began)"),
     "loose_went": ("arms", "{a weapon's handle: the tick it was gone to or given up}"),
-    "loose_tried": ("arms", "{a weapon's handle: the tick it was chosen}, with nothing left in hand"),
+    "loose_tried": ("arms", "{a weapon's handle: the first tick it was chosen in the current record}. A search with ammunition "
+                            "starts a new record. A search without it keeps recent choices."),
     "loose_said": ("arms", "the weapon that the log was last told of"),
     "looked_round": ("arms", "the tick weapons were last looked for"),
     # ---- the car of the ninth level's last fight
@@ -49,6 +50,7 @@ KEYS = {
     "keeps_asked_at": ("checkpoint", "the tick the rule was last asked by shield(), so that fight() does not ask again"),
     "saw_unit_at": ("checkpoint", "{an enemy's record: the tick it last saw the unit}"),
     "carried_at": ("checkpoint", "the tick something last carried the unit"),
+    "rode_at": ("checkpoint", "the tick something last carried it along faster than it walks"),
     "height": ("checkpoint", "(tick, height) of the unit at the last look"),
     "ride_mark": ("checkpoint", "(tick, place) that its way since then is measured from"),
     # ---- the runs through a level

@@ -1,24 +1,30 @@
-/* port/speed/host/several_reads_test.c: a texture read several times along a
-   pixel's longer side (the anisotropic filter) and the alpha state of a stage
-   of mode 6, in the software path (graphics_samplers.c, "the anisotropic
-   filter"), a host C test of port/speed/test.py's.
+/* port/speed/host/several_reads_test.c: a host C test of port/speed/test.py's
+   for two things in the software path. One is a texture read several times
+   along a pixel's longer side (graphics_samplers.c, "the anisotropic
+   filter"). The other is the alpha kill of a stage of texture mode 6
+   (PORT_MODE_BUMP): it leaves out a pixel whose texel has an alpha of 0.
+   Mode 6 moves a stage's read by an earlier stage's texel. Here nothing
+   moves it.
 
    Start at test_one to see how the test sets up a draw. In main, the test
-   checks its pixels against test_colour for the filter or test_nearest
-   for the alpha test.
+   checks its pixels against test_color for the filter or test_nearest
+   for the alpha kill.
 
    Each draw covers the target with two triangles or a mesh of small ones, on a
-   plane seen at a slant or straight on. Its pixels give one stage's texel, or
-   two stages' product with the first stage's alpha, the textures random colours with all their levels; a
-   stage asks for up to four reads, for two, or for one. A pixel's colour is
-   worked out here from the rule alone, in double precision, with this file's
-   own texel reads. Each channel may differ by at most 1 on a scale of 0 to
-   255. The test skips and counts pixels near a change in the number of reads
-   or in which side is longer. For the alpha test it skips pixels near a
-   texel edge. Every
-   seventh draw is of the other kind: a stage of mode 6 that is not moved,
-   whose texels' alpha is 0 or not, with the stage's alpha state on or off:
-   with it on, a pixel of alpha 0 must be left as it was.
+   plane seen at a slant or straight on. The textures have random colors and
+   all their levels except in mode 6, which uses only level 0.
+   A pixel gives one stage's texel, or the product of two
+   stages' texels with the first stage's alpha. A stage asks for up to four
+   reads, for two, or for one. The expected color is worked out here from the
+   rule alone, in double precision, with this file's own texel reads. Each
+   channel may differ by at most 1 on a scale of 0 to 255. The test skips and
+   counts pixels near a change in the number of reads or in which side is
+   longer.
+
+   Every seventh draw is for the alpha kill instead: one stage of mode 6 that
+   is not moved, whose texels' alpha is 0 or not, with the kill on or off.
+   With it on, a pixel of alpha 0 must be left as it was. Here the test skips
+   and counts pixels near a texel edge.
 
    Prints "several_reads: <draws> draws, <pixels> pixels, <passed> passed over,
    <several> of several reads, <killed> left out, <wrong> wrong, sum <a
@@ -125,9 +131,9 @@ static void test_read(struct test_stage const *s, double u, double v, double lev
 	}
 }
 
-/* a stage's colour at a pixel, 0 to 255 a part; the number of its reads,
+/* a stage's color at a pixel, 0 to 255 a part; the number of its reads,
    or 0 near a change of count or of longer side */
-static unsigned test_colour(struct test_draw const *d, struct test_stage const *s, double x, double y, double out[4])
+static unsigned test_color(struct test_draw const *d, struct test_stage const *s, double x, double y, double out[4])
 {
 	double q = test_plane_at(&d->q, x, y), at[2], across[2], down[2], longer, shorter, level;
 	double const *along;
@@ -355,28 +361,28 @@ int main(int argc, char **argv)
 			unsigned bad = 0, first = 0;
 			for (k = 0; k < TEST_WIDTH * TEST_HEIGHT; k++)
 			{
-				double x = k % TEST_WIDTH + 0.5, y = k / TEST_WIDTH + 0.5, colour[2][4], part;
+				double x = k % TEST_WIDTH + 0.5, y = k / TEST_WIDTH + 0.5, stage_colors[2][4], part;
 				unsigned reads = 0, more = 0;
 				DWORD word = d->target[k];
 				int c, off = 0;
 				sum = test_sum(sum, word);
 				if (d->mode != TEST_FILTERED)
 				{
-					if (!test_nearest(d, &d->stage[0], x, y, colour[0]))
+					if (!test_nearest(d, &d->stage[0], x, y, stage_colors[0]))
 					{
 						passed++;
 						continue;
 					}
 				}
-				else if (!(reads = test_colour(d, &d->stage[0], x, y, colour[0])) ||
-					(d->stages == 2 && !(more = test_colour(d, &d->stage[1], x, y, colour[1]))))
+				else if (!(reads = test_color(d, &d->stage[0], x, y, stage_colors[0])) ||
+					(d->stages == 2 && !(more = test_color(d, &d->stage[1], x, y, stage_colors[1]))))
 				{
 					passed++;
 					continue;
 				}
 				pixels++;
 				several += reads > 1 || more > 1;
-				if (d->mode == TEST_MODE_6_KILL && colour[0][3] == 0.0)
+				if (d->mode == TEST_MODE_6_KILL && stage_colors[0][3] == 0.0)
 				{
 					killed++;
 					off = word != TEST_BEFORE;
@@ -385,9 +391,9 @@ int main(int argc, char **argv)
 				{
 					for (c = 0; c < 4; c++)
 					{
-						part = colour[0][c];
+						part = stage_colors[0][c];
 						if (d->stages == 2 && c < 3)
-							part *= colour[1][c] / 255.0;
+							part *= stage_colors[1][c] / 255.0;
 						off |= fabs(part - (double)(word >> (c == 3 ? 24 : 16 - 8 * c) & 255)) > 1.0;
 					}
 				}

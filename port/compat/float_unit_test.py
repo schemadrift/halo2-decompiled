@@ -3,12 +3,13 @@
 
     python3 port/compat/float_unit_test.py              # all three parts
     python3 port/compat/float_unit_test.py --arm        # and the patterns on both kinds of ARM, in an emulator
-    python3 port/compat/float_unit_test.py --results    # the table EXPECTED as this build gives it
+    python3 port/compat/float_unit_test.py --results    # this build's checksums as rows of EXPECTED, also where that has None
 
 1. The patterns, small functions in float_unit_test.cpp, are compiled in the two forms that the step has for game files.
    One is for a file that the console's compiler built with SSE, where both SSE and the float unit (x87) do arithmetic. The
    other is for a file without SSE, where the float unit does all of it. clang itself uses SSE instructions in both.
-   A checksum of each pattern's results on 20,000 inputs has to be the one in EXPECTED.
+   A checksum of each pattern's results on 20,000 inputs has to be the one in EXPECTED. None there means that the game has
+   no such function in that form, so nothing is compared.
 2. The step must leave some objects alone: one without optimization, one of a file that is not the game's, one whose floats
    are to be clang's own, those with run-time checks, and the vector calls.
 3. Each name in float_returns.txt has to be a function of the game that returns a float. What the list is for has a test
@@ -19,11 +20,14 @@ machine code and not_of_the_game to check the names in float_returns.txt.
 
 On ARM the same rules run between other steps (not_x86/console_floats.py). The checksums must be the same.
 
-Needs clang for 32-bit Linux, --arm also what not_x86/README.md names; no game data. The exit status is 0 when everything
-agrees."""
+Needs clang for 32-bit Linux and no game data. With --arm it also needs the tools in not_x86/README.md
+unless --results is set.
+The exit status is 0 when all checks pass. With --results the program prints the checksums and returns 0 without
+running the checks."""
 
 import argparse
 import concurrent.futures
+import contextlib
 import os
 import re
 import subprocess
@@ -34,12 +38,14 @@ from pathlib import Path
 import game_tests
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.append(str(ROOT / "tools"))
+import source_tree  # noqa: E402
 HERE = ROOT / "port" / "compat"
 # The game's flags, as far as they matter to these files (port/probe.py has them all)
 FLAGS = ["--target=i686-pc-windows-msvc-elf", "-fms-compatibility-version=13.10", "-msse", "-msse2", "-std=gnu++11",
          "-fms-extensions", "-fms-compatibility", "-fno-exceptions", "-fno-rtti", "-fwrapv",
          "-fno-strict-aliasing", "-w", "-DGAME_BUILD=1", "-include", "port/compat/msvc.h",
-         "-Iport/compat", "-Iport/platform", "-Iinclude"]
+         "-Iport/compat", "-Iport/platform", *("-I" + folder for folder in source_tree.include_folders())]
 # {pattern: (the checksum for a file with SSE, that for one without)}
 # The first ones come from running the code that the console's compiler makes of the pattern. Those from
 # product_through_a_vector_root on were worked out by hand, step by step, after its code for a function of the game with the
@@ -206,7 +212,7 @@ EXPECTED = {
     "fields_brought_to_length_one": ("ce31dfa8", "da4f2121"),
     "fields_brought_to_length_one_if": ("d3725050", "da4f2121"),
     "results_of_two_calls": ("7ce18002", "9cf89531"),
-    # (the steps of c_havok_motion_force_view::interpolate_sweep)
+    # (the steps of c_physlib_motion_force_view::interpolate_sweep)
     "product_through_a_vector_root": ("077fa5f3", "caf306f9"),
     "differences_ahead_of_a_branch": ("c955faec", None),
     "quotient_in_double": ("98b1a733", "98b1a733"),
@@ -228,10 +234,19 @@ EXPECTED = {
     "loop_of_differences": ("5c396f91", None),
     "power_behind_a_branch": ("26b71593", None),
     "sine_of_a_stored_field": ("1ad96614", None),
+    "whole_part_of_a_product": ("3ed2f402", None),
+    "record_made_and_shortened": ("2b1f1e51", None),
+    "rate_across_a_distance": ("ce195c85", None),
+    "turned_ahead_of_a_branch": ("7e265d2c", None),
+    "angles_within_limits": ("f799f926", None),
+    "product_beside_a_product": ("ed3dca48", None),
+    "turned_to_both_sides": ("030a3fa9", None),
+    "turned_in_each_arm": ("c5b23867", None),
 }
 # The start of the program that runs the patterns: the functions that they call, the inputs and the checksum (FNV-1a).
-# RUN calls one pattern with 20,000 inputs. Its call can use the numbers a to d, the 16 inputs in, and the outputs o, whose
-# last 16 begin as copies of the inputs. The buffers and r, the returned value, go into the checksum each time.
+# RUN calls one pattern 20,000 times. Its call can use the numbers a to d, the 16 inputs in, and the outputs o, whose last 16
+# begin as copies of the inputs. o and the returned value r, zero for a pattern that returns nothing, go into the checksum
+# each time. Zeros follow the inputs in the array in case a pattern reads one group past the end.
 PROGRAM = r"""
 #include <pthread.h>
 #include <stdio.h>
@@ -258,7 +273,7 @@ static void as_on_a_pc(float *o) {
 }
 static void add(void const *p, unsigned n) { for (unsigned i = 0; i < n; i++) sum = (sum ^ ((unsigned char const *)p)[i]) * 16777619u; }
 #define RUN(name, call) { state = 12345; sum = 2166136261u; for (int q = 0; q < 20000; q++) { \
-	static float o[24], in[16]; float a = next(), b = next(), c = next(), d = next(); double r = 0; \
+	static float o[24], in[24]; float a = next(), b = next(), c = next(), d = next(); double r = 0; \
 	memset(o, 0, sizeof o); for (int i = 0; i < 16; i++) o[8 + i] = in[i] = next(); (void)a; (void)b; (void)c; (void)d; (void)in; \
 	call; as_on_a_pc(o); add(o, sizeof o); add(&r, sizeof r); } printf("%s %08x\n", #name, sum); }
 """
@@ -342,21 +357,23 @@ def results(folder, form):
 
 def on_arm(folder):
     """Return [(the kind of ARM, 0 with SSE and 1 without, {pattern: checksum})], made and run side by side."""
-    jobs = [(kind, which) for kind in ("arm", "arm64-32") for which in (0, 1)]
-    with concurrent.futures.ThreadPoolExecutor(len(jobs)) as pool:
-        return [(*job, got) for job, got in zip(jobs, pool.map(lambda job: results_on_arm(folder, job[0], not job[1]), jobs))]
+    jobs = [(kind, sse) for kind in ("arm", "arm64-32") for sse in (True, False)]
+    # float_unit.game_file looks for src/ under the working directory shared by all four builds.
+    # Each source's @flags line tells the build whether the console uses SSE for that file.
+    with contextlib.chdir(folder), concurrent.futures.ThreadPoolExecutor(len(jobs)) as pool:
+        runs = [(kind, sse, pool.submit(results_on_arm, folder, kind, sse)) for kind, sse in jobs]
+        return [(kind, 0 if sse else 1, run.result()) for kind, sse, run in runs]
 
 
 def results_on_arm(folder, kind, sse):
     """Return {pattern: checksum} for one kind of ARM, from objects made as port/probe.py makes the game's. A build that fails
-    ends the test. The result is empty if the program fails, so that every pattern counts as wrong."""
+    ends the test. The result is empty if the program fails, so that every pattern that is compared counts as wrong."""
     answers = game_tests.load("same_answers", HERE / "not_x86/same_answers.py")
     probe = game_tests.load("port_probe", HERE / "../probe.py")
     _, flags, link, start = answers.KINDS[kind]
-    # (a file in a folder src counts as one of the game's, and its line of flags says whether the console used SSE)
-    folder = folder / ("%s-%d" % (kind, sse))
-    source = folder / "src" / "patterns.cpp"
-    source.parent.mkdir(parents=True)
+    folder = folder / "src" / ("%s-%d" % (kind, sse))
+    folder.mkdir(parents=True)
+    source = folder / "patterns.cpp"
     source.write_text("// @flags /O2%s\n#include \"%s\"\n" % (" /arch:SSE" * sse, HERE / "float_unit_test.cpp"))
     objects, made = source.with_suffix(".o"), folder / "run"
     command = [argument for argument in probe.command(probe.settings(target=kind, cc="cdecl", as_written=True), str(source),
@@ -381,6 +398,13 @@ def left_alone(folder):
     vectors = folder / "vectors.cpp"
     vectors.write_text("#include <xmmintrin.h>\nvoid f(__m128 *a, __m128 *b) {\n"
                        "\t*a = _mm_mul_ss(_mm_add_ss(_mm_add_ss(*a, *b), *b), _mm_sqrt_ss(*b)); }\n")
+    def disassembly(target, compiled):
+        """The lines of an object's code but for the one that names the file, or no line if the compiler or objdump failed."""
+        if compiled.returncode:
+            return []
+        code = run(["objdump", "-d", "--no-show-raw-insn", target])
+        return [] if code.returncode else [line for line in code.stdout.splitlines() if "file format" not in line]
+
     alike = []
     checks = "# +-fsanitize=%s +-Wno-unused-command-line-argument"      # (as clang takes them from CCC_OVERRIDE_OPTIONS)
     least_lines = 6     # of a disassembly with some code in it
@@ -399,10 +423,9 @@ def left_alone(folder):
         for before in ([], [sys.executable, HERE / "float_unit.py"] + step):
             target = folder / "alone.o"
             done = run(before + ["clang++"] + FLAGS + level + ["-c", "-o", target, source], env=env)
-            text = run(["objdump", "-d", "--no-show-raw-insn", target]).stdout if not done.returncode else done.stderr
-            made.append([line for line in text.splitlines() if "file format" not in line])
+            made.append(disassembly(target, done))
         by_clang, by_the_step = made
-        alike.append((what, by_clang == by_the_step and len(by_clang) >= least_lines))
+        alike.append((what, by_clang == by_the_step and len(by_clang) >= least_lines))      # (one that failed has no lines)
     return alike
 
 
@@ -412,9 +435,9 @@ def not_of_the_game():
     returned = re.compile(r"^[\w ]*\b(?:real|float) (?:__\w+ )?(?:(\w+)::)?(\w+)\(")
     in_class = re.compile(r"^(?:class|struct) (\w+)")
     found = set()
-    for path in [*ROOT.glob("src/*.cpp"), *ROOT.glob("include/*.h")]:
+    for path in source_tree.by_name().values():
         inside = None
-        for line in path.read_text(errors="replace").splitlines():
+        for line in (ROOT / path).read_text(errors="replace").splitlines():
             name = in_class.match(line)
             if name or line.startswith("}"):
                 inside = name.group(1) if name and not re.search("[;}]", line) else None

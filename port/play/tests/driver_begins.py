@@ -15,7 +15,7 @@ from driver.watches import Vitality
 from harness import script_copy
 from linker.scripts import Thread
 from tests.common import (AHEAD, HERE, ORIGIN, a_driver, at_third_level_end, box_reads, check, fighter,
-                          framed, in_world, kept_save_reads, load_drive, scratch)
+                          framed, in_world, kept_save_reads, load_drive, pool_handle, scratch)
 from tests.worlds import ToyWorld, read_memory_range
 
 
@@ -31,6 +31,8 @@ def one_part_one_name():
                 owners[name] = part.__name__
 
 
+# a made-up script in the shape of tutorial.txt from its walk test on: the second level's steps with their three
+# hand-overs, then a push and a stop in the third level
 KEPT = """825     stick left 0 -1     # the second level: a step back
 +10t    stick left 0 0
 +20t    stick left 1 0      # right, past the box
@@ -84,7 +86,7 @@ class ToyPlay:
             with open(followed, "a") as f:
                 f.write("".join(l + "\n" for l in lines))
         self.driver = drive.Driver(send, script, logs.append, self.held, drive.parse_opts(["cell=1.0", "hints=0"]))
-        self.world = ToyWorld(drive, followed)
+        self.world = ToyWorld(followed)
         done = self.world.run(self.driver, 1500)
         self.log = "".join(logs)
         assert done, "the walk did not reach the waits' end:\n" + "\n".join(self.log.splitlines()[-40:])
@@ -128,9 +130,20 @@ def watches_and_options():
         assert spec in drive.WATCHES, spec
     assert len(set(drive.WATCHES)) == len(drive.WATCHES)
     assert watches.PLACE == "g_object_headers->0x44->8+[unit&0xffff]*12->0x64:float3"
+    other, actor = watches.other_specs(4), watches.actor_specs(1)
+    assert other.facing == watches.object_spec("unit4") + "0x18c:float3"
+    assert other.seat == watches.object_spec("unit4") + "0x1fc:2"
+    assert actor.team == watches.object_spec("ac1") + "0x138:2"
+    assert actor.vitality == watches.object_spec("ac1") + "0xe4:float4"
+    device = watches.object_spec("dv445")
+    assert watches.device_specs(445).place == device + "0x64:float3"
+    assert watches.parked_specs(445)[1:] == (device + "0x64:float3", device + "0x70:float3")
+    assert watches.middle_specs(445).middle == device + "0x30:float3"
+    assert watches.weapon_specs(0).handle == "wp0=" + watches.UNIT + "0x218"
+    assert watches.weapon_specs(3).handle == "wp3=" + watches.UNIT + "0x224"
     assert watches.weapon_specs(3).rounds == "g_object_headers->0x44->8+[wp3&0xffff]*12->0x22a"
-    assert watches.other_specs(4).ride_on == "g_object_headers->0x44->8+[ride4&0xffff]*12->0x14"
-    assert watches.actor_specs(1).unit == "ac1=g_actors->0x44->0x8a0"
+    assert other.ride_on == "g_object_headers->0x44->8+[ride4&0xffff]*12->0x14"
+    assert actor.unit == "ac1=g_actors->0x44->0x8a0"
     assert watches.first_known(1) == "g_actors->0x44->0x8e0"
     assert watches.switch_spec(11) == "g_scenario->0x134->0x9a:6"
     assert watches.global_spec(37) == "g_hs_global_values->0x44->0x2214:2"
@@ -144,7 +157,8 @@ def watches_and_options():
 
 
 def in_level2(phase, held=(), **more):
-    """A driver at a phase of the second level, its start's frame the world's, what it sends, and its log."""
+    """Return a driver at the given phase of the second level, its commands and its log.
+    Its starting position is the world origin and its starting direction is zero radians."""
     drive, sent, logs = load_drive(), [], []
     d = drive.Driver(sent.extend, lambda: "", logs.append, list(held), drive.parse_opts([]))
     d.s.update(origin=ORIGIN, start_facing=0.0, l2=dict(more, phase=phase))
@@ -153,9 +167,7 @@ def in_level2(phase, held=(), **more):
 
 def toy_level2():
     """The made-up second level by itself."""
-    toy = ToyWorld(load_drive(), "")
-    toy.level = 2
-    return toy
+    return ToyWorld("")
 
 
 @check
@@ -196,8 +208,25 @@ def second_level_pushes():
 
 
 @check
+def second_level_push_ends():
+    """Wait eight ticks after a push at the control or lift. Only the control logs how far the unit moved."""
+    volume = geometry.level_box((-0.5, -0.5, -0.5), (1.0, 1.0, 1.0))
+    for phase in ("walk", "walk0"):
+        d, sent, logs = in_level2(phase, walks=1)
+        d.approach = lambda *_: True
+        d.s["inside_since"] = 100
+        push = d.s["pending"] = {"t0": 100, "n": 5, "from": (0.5, 0.0, 0.0), "why": "volume 5"}
+        walk = d.to_device if phase == "walk" else d.onto_lift
+        walk(1.0, 112, volume, ORIGIN, AHEAD)
+        assert d.s["pending"] is push and not sent and not logs
+        walk(2.0, 113, volume, ORIGIN, AHEAD)
+        assert "pending" not in d.s and not sent
+        assert any("volume 5 ended" in line and "moved 0.50" in line for line in logs) == (phase == "walk")
+
+
+@check
 def second_level_start_frame():
-    """Refresh the starting position and facing until 30 seconds before the first timed move."""
+    """Refresh the starting position and facing until 30 seconds before the last command timed in absolute seconds."""
     d, _, _ = in_level2("wait", ["+1t mark"])
     d.script = lambda: "50 stick left 0 1"
     d.begin_level2(1.0, 1, ORIGIN, AHEAD)
@@ -219,6 +248,46 @@ def second_level_presses_left_over():
         for k in range(4):
             d.level2(1000.0 + k, 3000 + 12 * k, toy.reads(), tuple(toy.pos), AHEAD)
         assert ("+0 drop" in sent) == dropped == (d.s["l2"]["phase"] == "walk0"), (script, sent)
+
+
+@check
+def second_level_waits_for_stillness():
+    """At the control only horizontal movement counts. On the lift a height change over 0.02 restarts the wait too."""
+    d, sent, _ = in_level2("wait0", until_line=50, still=0)
+    d.s["l2_script"] = 72
+    assert d.lines_are_made(100, ORIGIN) is None
+    for tick in range(101, 105):
+        assert d.lines_are_made(tick, (0.0, 0.0, tick - 100.0)) is None
+    assert d.lines_are_made(105, ORIGIN) == "script 72 and the unit still for five samples"
+    d.made_line = 50
+    assert d.lines_are_made(106, ORIGIN) == "the runtime made line 50 of 50"
+    d.made_line = 49
+    assert d.lines_are_made(120, AHEAD) is None and "+0 drop" in sent
+    d.made_line = 50
+    assert d.lines_are_made(121, AHEAD) == "script 72: the rest of them dropped"
+
+    d, _, _ = in_level2("wait3", z0=0.0, still=0)
+    volume = geometry.level_box(ORIGIN, (1.0, 1.0, 1.0))
+    for tick, (z, still) in enumerate(((0.0, 0), (0.02, 1), (3.5, 0), (3.5, 1), (3.6, 0), (3.6, 1), (3.6, 2))):
+        d.off_lift(1.0, tick, volume, (0.0, 0.0, z), AHEAD)
+        assert d.s["l2"]["still"] == still
+        assert d.s["l2"]["phase"] == ("walk3" if still == 2 else "wait3")
+
+
+@check
+def second_level_wait_limit():
+    """Give the script back only after the full 6,000 ticks, even if the wait began at tick zero."""
+    volume = geometry.level_box(ORIGIN, (1.0, 1.0, 1.0))
+    for phase, reason in (("walk0", "not inside volume 0 after 6,000 ticks"),
+                          ("wait3", "no lift 6,000 ticks after volume 0"),
+                          ("walk3", "not inside volume 3 after 6,000 ticks")):
+        d, sent, logs = in_level2(phase, ["level5 mark"], z0=0.0, still=0)
+        d.approach = lambda *_: False
+        walk = d.onto_lift if phase == "walk0" else d.off_lift
+        for tick in (0, 6000, 6001):
+            walk(1.0, tick, volume, ORIGIN, AHEAD)
+            assert sent == (["level5 mark"] if tick == 6001 else [])
+        assert reason + " (at " + d.where(ORIGIN) + ")" in logs[-1]
 
 
 @check
@@ -252,8 +321,9 @@ def tutorial():
 
 def at_the_looks(made=0, menus=""):
     """Return the driver and the commands it sends as the second level's look tests begin.
-    made counts the lines the runtime executes starting with the script's first look command.
-    Zero means that command is still to come. None means the runtime reports no line number."""
+    made sets the highest reported line number relative to the script's first look command.
+    Zero means the line before that command. One means the command itself.
+    None means the runtime reports no line number."""
     drive, sent, text = load_drive(), [], tutorial()
     d = drive.Driver(sent.extend, lambda: text, lambda text: None, ["+1t stick left 0 0"], drive.parse_opts([]))
     d.made_line, d.o["menus"] = None if made is None else level2.look_part(text)[0] - 1 + made, menus
@@ -339,7 +409,7 @@ def looks_over():
 @check
 def looks_left_to_the_script():
     """Check when the driver leaves the look tests to the script.
-    It does so if the first push has run or it cannot read the thread or the line number.
+    It does so if the first push has run or it reads no running threads or no line number.
     When the driver uses the menu screens, its menu commands run early but come later in the file.
     It uses the time of the first push to decide whether it can still take over."""
     for made, threads in ((1, BETWEEN), (0, None), (None, BETWEEN)):
@@ -394,9 +464,10 @@ def third_level_begins():
 
 @check
 def third_level_begins_on_few_looks():
-    """The third level's play begins after its opening scene however seldom the driver looks: by a tick that has gone
-    back, or, where the looks are too far apart for that, once the A button was pressed and no scene has played for some
-    seconds; never in the scene. The level list (resume=27) begins it in the same way."""
+    """Check how the driver detects the end of the third level's opening scene with few samples.
+    A tick drop of more than 50 can start play even if the scene flag is set. After the A press, the driver
+    can also start play after four seconds without a scene and at least three samples without one.
+    The level list (resume=27) begins it in the same way."""
     def begins(looks, **options):
         """Return the first sample in play (or None) and the A-button commands sent through that sample.
         Each (tick, scene playing) pair is one second after the previous pair."""
@@ -433,7 +504,9 @@ def third_level_begins_on_few_looks():
 @check
 def third_level_ends():
     """After the level's end the driver watches for the next level's play: its ticks, begun again, are no set back.
-    The A button skips the closing scene from 300 ticks on, every 150, unless skip=0."""
+    Unless skip=0, the driver presses A while the third level is still loaded, from 300 to just under
+    9,000 ticks after the last goal. It waits at least 150 ticks between presses as the clock advances.
+    Before that: a unit at the end of the way to the last fight is noted as off the lift."""
     # The last fight starts off the lift, at the end of the route in the level's rotated frame.
     d, _, _ = fighter([])
     framed(d).s.update(goal=level3.GOALS.index("last"), passed=[(22, 8000)])
@@ -459,8 +532,10 @@ def third_level_ends():
 
 @check
 def begins_from_a_kept_save():
-    """The start's frame taken from two boxes wherever the level lies, the goals before the option's counted as passed,
-    and no walk before the ticks run on from the save's."""
+    """Check how the driver resumes the third level from a saved game.
+    It finds the starting position and direction from two boxes wherever the level lies.
+    It counts all goals before the one named by resume as passed.
+    It waits to walk until the game clock advances from the saved tick."""
     rs, turn, shift = kept_save_reads()
     fr_o, fr_a = level3.start_frame(rs)
     assert math.dist(fr_o, shift) < 1e-4 and abs(fr_a - turn) < 1e-6, (fr_o, fr_a)
@@ -505,7 +580,7 @@ BEFORE_IT = ((1.0, 18700), (2.0, 18712), (3.0, 18724))              # the looks 
 @check
 def saves_and_goes_on():
     """Check that the driver saves once before a goal and resumes play from that save.
-    It sends the pause commands 60 ticks after the way opens. It sends the menu commands
+    It waits at least 60 ticks after the way opens to send the pause commands. It sends the menu commands
     once the level is gone. It waits to walk until the game's tick advances from the saved tick."""
     w = KeptSave()
     assert not any("start-button" in l for l in w.play(BEFORE_IT)), w.sent
@@ -583,7 +658,7 @@ def set_back(n, shield, **more):
 @check
 def set_back_stand():
     """Check how long the driver waits for the shield after a return to a save.
-    On the first return it waits for a full shield for up to 600 ticks. On later returns it normally
+    On the first return it waits up to 600 ticks for the shield to reach 0.99. On later returns it normally
     waits at least 300 ticks. The wait ends early if the shield falls below 0.7 and drops by more
     than 0.02 from its highest reading during the wait. A low starting value alone does not end it."""
     for n, shield, stands in ((1, 1.0, {5001: False}), (1, 0.8, {5001: True, 5599: True, 5600: False}),
@@ -605,9 +680,23 @@ def set_back_stand():
 
 
 @check
+def marks_of_the_lost_stretch():
+    """Check which records the driver keeps when it returns to a checkpoint.
+    It remembers weapons it visits before the checkpoint. It forgets later visits so it can try those
+    weapons again. It also forgets which rim points the unit fails to reach after the checkpoint."""
+    d, _, _ = a_driver()
+    before, since = (1.0, 0.0, 0.0), (2.0, 0.0, 0.0)
+    d.s.update(max_tick=6000, passed=[], goal=0, arms={before: 4900, since: 5040}, rims_held={-0.5: 5050},
+               weapons_tried=[(before, 4950), (since, 5100)])
+    d.set_back(1.0, 5000, ORIGIN)
+    assert d.s["arms"] == {before: 4900} and d.s["weapons_tried"] == [(before, 4950)] and not d.s["rims_held"], d.s
+
+
+@check
 def set_back_in_somebodys_view():
-    """After two quick lives at one save, no minimum stand, and a fight from farther off before the first hit.
-    At five quick lives and every fourth thereafter the old rule applies."""
+    """Check how the driver responds to repeated short lives at one checkpoint.
+    After two in a row it skips the minimum wait and fights from farther away before the first hit.
+    On the fifth short life and every fourth one after that, it waits again and uses the usual fighting range."""
     for quick, old_rule in ((0, True), (1, True), (2, False), (3, False), (4, False), (5, True), (6, False)):
         d, _, _ = set_back(9, 1.0, quick=quick, goal=level3.GOALS.index(31), team=1,
                            actors=[Actor(3, 95, 3, (11.0, 0.0, 0.0), 2, 2.0)])
@@ -618,7 +707,8 @@ def set_back_in_somebodys_view():
 
 @check
 def quick_lives_counted():
-    """A life counts as a quick one by its length: the highest tick seen less the one it was set back to."""
+    """A life counts as quick on a repeat return to a checkpoint if the highest tick seen is less than
+    400 ticks above the tick the game returns to."""
     d, _, _ = set_back(9, 1.0, quick=6, play=0.0, passed=[], goal=0, moved_once=True,
                        start_facing_settled=True, fixed=None)
     for highest, tick, quick in ((9000, 5000, 0), (5300, 5001, 1), (5250, 5000, 2), (5900, 5002, 0), (5100, 5000, 1)):
@@ -629,14 +719,17 @@ def quick_lives_counted():
 
 @check
 def set_back_turns_the_view():
-    """After the second set back to one save the view turns to where the one stood that hit the unit, then the walk goes
-    on; the first set back does not wait for it."""
+    """After the second set back to one save the view turns toward the suspected attacker's recorded position.
+    Then the walk goes on. The first set back does not wait for the turn."""
     for n, turns in ((1, False), (2, True)):
         d, sent, _ = set_back(n, 1.0, hit_by=(0.0, 5.0, 0.0))
         assert d.restored(1.0, 5400, ORIGIN) == turns, (n, sent)
         assert any("stick right -" in l for l in sent) == turns, sent
         d.s["facing"] = (0.0, 1.0, 0.0)
         assert d.restored(1.0, 5500, ORIGIN) is False and "restored" not in d.s, d.s
+
+
+# ---- a volume's wait, what the driver reads of the game, and the times of its lines
 
 
 @check
@@ -667,17 +760,18 @@ def actors_are_read():
         logs[-1] and "squad 60 team 3 5.1 away at +37 degrees, +1.0 high" in logs[-1], logs
     assert all(w in watches.WATCHES for i in range(watches.ACTORS_WATCHED) for w in watches.actor_specs(i))
     # (one that sits in something has its own place counted from there: its middle in the world counts)
-    pool, record, slot, seated = 0x1000, 0x5000, 2, bytearray(0x40)
+    pool, record, salt, slot, seated = 0x1000, 0x5000, 0xe100, 2, bytearray(objects.WORLD_MIDDLE + objects.POSITION_SIZE)
     struct.pack_into("<I", seated, objects.PARENT, 0xe2000007)
     struct.pack_into("<3f", seated, objects.WORLD_MIDDLE, 20.0, 0.0, 2.0)
-    parts = {pool + objects.POOL_HEADER.size * slot: objects.POOL_HEADER.pack(0xe100, 1, 0, 0, record), record: bytes(seated)}
+    entry = objects.POOL_HEADER.pack(salt, 1, objects.UNIT, 0, record)
+    parts = {pool + objects.POOL_HEADER.size * slot: entry, record: bytes(seated)}
     d.memory = lambda at, size: read_memory_range(parts.items(), at, size)
-    ra.update({watches.POOL: pool, watches.actor_specs(0).unit: 0xe1000000 | slot})
-    d.actors(300, ra, (0.0, 0.0, 0.0), (1.0, 0.0, 0.0))
+    ra.update({watches.POOL: pool, watches.actor_specs(0).unit: pool_handle(salt, slot)})
+    d.actors(300, ra, ORIGIN, AHEAD)
     assert [(a.rides, a.place[:2]) for a in d.s["actors"]] == [(True, (20.0, 0.0)), (False, (0.0, -2.0))], d.s["actors"]
     rider = d.s["actors"][0]
-    assert 1.5 < rider.place[2] < 2.0 and d.foes((0.0, 0.0, 0.0), 30.0) == [rider], rider
-    assert not d.to_hunt((0.0, 0.0, 0.0), 30.0), "nobody goes on foot to one in a vehicle"
+    assert 1.5 < rider.place[2] < 2.0 and d.foes(ORIGIN, 30.0) == [rider], rider
+    assert not d.to_hunt(ORIGIN, 30.0), "nobody goes on foot to one in a vehicle"
     del ra[watches.actor_specs(0).unit]
     # (a hit is a drop of more than 0.002 of the shield or body; a rising shield alone is none)
     for k, (body, shield, hit) in enumerate((
@@ -704,7 +798,8 @@ class Memory:
 def sights_are_read():
     """Check how the driver reads each actor's sight of the unit in one memory read, however long the chains.
     Each actor has a chain of records for objects it knows about. A chain that ends without the unit
-    gives -1. A chain that loops or points outside the list leaves the actor out of the result."""
+    gives -1. A chain that loops or points outside the list before reaching the unit leaves the actor
+    out of the result."""
     record_size, object_offset = 60, 0x20
     drive, known = load_drive(), bytearray(record_size * 40)
     d = drive.Driver(lambda lines: None, lambda: "", lambda text: None)
@@ -720,6 +815,34 @@ def sights_are_read():
     assert sights == {0: 2, 1: -1, 2: -1, 5: 0} and d.memory.reads == 1, sights
     assert not d.sights({}) and not d.sights(dict(reads, **{watches.UNIT_INDEX: 0xffffffff}))
     assert all(w in drive.WATCHES for w in reads)
+
+
+@check
+def partial_script_frames():
+    """A bad frame leaves the earlier thread's reading intact. The next sample can still report its end."""
+    d, _, logs = a_driver()
+    first = Thread(0, 0, 337, 0, 0, [("function", 33)])
+    second = Thread(1, 0, 338, 0, 0, [("", 1)])
+    d.threads(100, (100, [first, second]), ORIGIN)
+    assert d.thread(337) == "f33" and d.thread(338) is None, logs
+    d.threads(101, (101, [second._replace(frames=[("value",)])]), ORIGIN)
+    assert d.thread(337) is None and d.thread(338) == "v", logs
+    assert logs[-1] == "drive: t101 script 337 has ended\n", logs
+
+
+@check
+def device_readings():
+    """Keep the position only with a known place. Report position before power, even if one is missing."""
+    d, _, logs = a_driver()
+    specs = watches.device_specs(445)
+    reads = {specs.place: struct.pack("<3f", *ORIGIN), specs.power: 0.25, specs.position: struct.pack("<f", 0.75)}
+    d.devices(100, reads, ORIGIN)
+    assert d.device(445) == 0.75 and logs[-1] == "drive: t100: device 445 position 0.75 power 0.25\n", logs
+    del reads[specs.position]
+    d.devices(101, reads, ORIGIN)
+    assert d.device(445) is None and logs[-1] == "drive: t101: device 445 position - power 0.25\n", logs
+    d.devices(102, {specs.position: 1.0}, ORIGIN)
+    assert d.device(445) is None and len(logs) == 3, logs
 
 
 @check

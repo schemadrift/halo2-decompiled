@@ -8,10 +8,11 @@ rules for that work), and where the native port fits.
 
 The project is finished when two things are true:
 
-1. **Every function matches.** Every game and Havok function compiles to
+1. **Every function matches.** Every game and physics library function compiles to
    retail's bytes. `tools/check.py` measures this, and the count in the
    README's Status section is that number. **This half is done:** since
-   2026-12-24 all 11326 game functions and all 1436 Havok functions match.
+   2026-12-24 all 11326 game functions and all 1436 physics library functions
+   match.
 2. **The game builds from its own source.** The matched source, linked on its
    own, makes a complete program: every call, table and starting value comes
    from this repository.
@@ -20,11 +21,12 @@ The checker compares functions in a linked image with stand-ins.
 The whole-game build tests how the pieces fit together.
 This page tracks the second.
 
-Libraries are not decompiled: the C runtime, Direct3D, DirectSound, Xbox Live,
-Bink and the rest of the SDK. A console build links the SDK's own libraries,
+Libraries are not decompiled here: the C runtime, Direct3D, DirectSound, Xbox Live,
+Bink and the rest of the SDK. The console's library code matches in a project of its own,
+[halo2-xbox-libs](https://github.com/andrewnakas/halo2-xbox-libs). A console build links the SDK's own libraries,
 and the native port replaces them (see [Native port](#native-port)).
 
-## Latest whole-game build (2026-12-27)
+## Latest whole-game build (2026-12-30)
 
 Run `python tools/game_build.py --stubs --data` with the SDK and retail XBE.
 Run `python tools/game_build.py` without options for unresolved symbols.
@@ -32,14 +34,28 @@ Reachability is measured separately.
 
 - **Named globals.** Of 2767 globals, 2667 match, 92 match apart from an
   unverified pointer and 8 differ. No verified pointer is wrong.
-- **Source files.** The 1929 files include 4 stub files. The build keeps
+- **Objects.** The [build](../tools/game_build.py) counts 1924 game sources,
+  4 stub files and a generated entry point, 1929 objects in all. It keeps
   the out-of-line copies of inline functions the game calls.
 - `g_sound_driver_channel_silence` still shows as differing. It holds retail's
   value; the comparison takes in 16 bytes after it.
+- **A link that failed for a day and a half.** From the evening of 2026-12-27
+  on, this build ended with one unresolved symbol, a counter that only the
+  disc's sound library has: its stand-in in `src/stubs/constants.cpp` was
+  hidden from this build. The check of the functions cannot see that.
+  [test_game_build.py](../tests/test_game_build.py) checks the source for a replacement
+  for each hidden definition.
+- **One starting value that got lost and is back.**
+  `g_impact_matching_normal_cosine` is worked out at startup again, as in
+  retail (#1936).
 - **Calls into the port.** Some code between `#if GAME_BUILD` and `#endif`
   asks the native port something. The header that declares such a call also has
   to answer in a program without the port, or this build stops. It did for two
-  calls of the loading screen; `tests/test_port_calls.py` looks for it now.
+  calls of the loading screen. [test_port_calls.py](../tests/test_port_calls.py)
+  looks for an inline answer in the headers.
+
+Run both checks with `python -m pytest -q tests/test_game_build.py tests/test_port_calls.py`.
+They can catch missing definitions without linking. Only a link can confirm that every call resolves.
 
 On 2026-12-24, on `main` at `7b0b4a2f4` (batch r1645, the first one with every
 function matched: the pull requests up to #2330). The 2026-12-24 column is this
@@ -117,12 +133,12 @@ of the two objects they belong to, and the physics library's allocator
 object no longer differs. On 2026-12-15, since the 2026-12-14 column,
 measured at batch r1501 (batch 638, #2106), every row read the same except
 the globals: Codex lane B round 630 (batch 644, #2116) defines the
-physics library's allocator object `g_havok_game_allocator` with its 16 KiB startup stack,
+physics library's allocator object `g_physlib_game_allocator` with its 16 KiB startup stack,
 so there is one more named global, and one word of it differs from retail's
 (see [The globals](#the-globals)). On 2026-12-14, since the 2026-12-13
 column, measured at batch r1485 (batch 622, #2085), one more object
 compiles: Codex lane P round 744 (batch 637, #2105) adds
-`src/view_limits.cpp`, where one startup object stores the four view limits
+`src/cameras/view_limits.cpp`, where one startup object stores the four view limits
 as retail's startup code does, so they no longer differ (see
 [The globals](#the-globals)). At batch r1494 (batch 631, #2095) the column
 still read as the 2026-12-13 one. On
@@ -153,22 +169,23 @@ strings and tables their own named globals at retail's addresses:
 | Named globals that are zero where retail sets a value | 124 of 1560 | 18 of 2499 | 7 of 2534 | 7 of 2573 | 7 of 2770 | 7 of 2783 | 7 of 2774 | 7 of 2732 | 7 of 2740 | 7 of 2738 | 7 of 2739 | 7 of 2740 | 7 of 2734 | 7 of 2742 | 7 of 2740 | 7 of 2740 | 7 of 2740 | 7 of 2739 | 7 of 2723 | 7 of 2725 |
 
 From 2026-12-07 the globals rows leave out 13 globals that are references to
-another object's fields, and each global is compared only up to the end of its
+another object's fields, and a plain number is compared only up to the end of its
 declared type (see The globals below); the earlier columns did neither.
 
-### The 18 unresolved symbols
+### The 19 unresolved symbols
 
-All 18 are library code, which this project does not decompile (see
+All 19 are library code, which this project does not decompile (see
 [The finish line](#the-finish-line)):
 
 | Count | What |
 | --- | --- |
 | 11 | the Bink video library |
-| 7 | other library code: the page allocator's constructor and destructor, the network heap's constructor, the two functions that the block writer `0x2cb510` calls, its checksum, and a block reader |
+| 7 | other library code: the page allocator's constructor and destructor, the network heap's constructor, the two functions that the block writer `0x2cb510` calls, and the checksum and the block decoder of the stream reader |
+| 1 | a counter of the disc's sound library, `g_sound_processor_restart_count`. The version of the library that this build links with has none |
 
 No game function is unresolved any more. The 8 game functions that were
-missing on 2026-12-04 now have code in the game build (some as drafts, see
-below), and `g_sound_source_default_gain` is defined for the game build (#1845). The console
+missing on 2026-12-04 have source that matches, and
+`g_sound_source_default_gain` is defined for the game build (#1845). The console
 build takes the library code from the SDK's libraries, and the native port
 replaces it.
 
@@ -182,7 +199,7 @@ functions have source, but nothing in the build points at them yet:
 | only retail's read-only tables (virtual tables and constant dispatch tables) hold their address | 1451 | 541 | 71 | 26 | 24 | 21 | 21 | 9 | 6 | 3 | 3 | 3 | 3 | 3 | 3 | 3 | 3 | 3 | 3 | 3 |
 | called only by other unreachable functions | 811 | 384 | 27 | 18 | 8 | 7 | 7 | 5 | 3 | 3 | 3 | 3 | 3 | 3 | 3 | 3 | 3 | 3 | 0 | 0 |
 | inlined into every caller we have | 55 | 46 | 5 | 5 | 3 | 3 | 3 | 3 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 |
-| referenced from initialised data | 10 | 7 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| referenced from initialized data | 10 | 7 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | no caller found yet | 30 | 16 | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 
 ### The globals
@@ -232,10 +249,10 @@ in this link an unnamed one sits between. The six named globals fewer than
 at batch r1509 are `g_render_light_flags`, `g_4ba018`, `g_4ba019`, `g_game_results_enabled`,
 `g_game_results_locked` and `g_game_results_received_from_host`, now read as fields of the two objects they belong
 to (Codex lane F round 623, and andrewnakas's #2126 and #2128). The physics
-library's allocator object `g_havok_game_allocator` now counts with the 89: the check by
+library's allocator object `g_physlib_game_allocator` now counts with the 89: the check by
 content finds its pointer right. At batch r1509 the counts were 2641, 88, 4
 and 7 of 2740, and the fourth that differed was new: Codex lane B round 630 (batch 644, #2116)
-defines the physics library's allocator object `g_havok_game_allocator`, whose constructor
+defines the physics library's allocator object `g_physlib_game_allocator`, whose constructor
 gives it its 16 KiB startup stack. The one word of it that differs from
 retail's is its pointer to its table of virtual functions. At batch r1501
 the counts were 2640, 89, 3 and 7 of 2739; at batch r1494 (the same since
@@ -248,11 +265,11 @@ Batch 599 (#2054) answers two of the port's stops in the game source.
 retail keeps it, so there is one named global fewer. The four view limits
 `g_camera_default_fov` to `g_camera_maximum_distance` get the values retail's startup code gives them: the
 default field of view of 70 degrees, its range of 1 to 110 degrees, and the
-largest scale. Retail's image holds zero there and its startup code stores
+camera's greatest distance. Retail's image holds zero there and its startup code stores
 the values; the game build stores them when it is built, so these four count
 as differing although the game sees the same values from its first frame.
 Since batch 637 (#2105) they no longer differ: Codex lane P round 744 moves
-them to `src/view_limits.cpp`, where one startup object stores the values
+them to `src/cameras/view_limits.cpp`, where one startup object stores the values
 when the game starts, as retail does, so the image holds zero there like
 retail's. The three that still differ, `g_actor_idle_look_pitch_limit`, `g_actor_idle_look_yaw_range` and
 `g_actor_idle_look_pitch_range`, are angle limits of 10, 10 and 5 degrees of the same kind:
@@ -280,14 +297,14 @@ counts were 2671, 93, 3 and 7 of 2774: its Claude lane 7 round 294 reaches ten r
 the one object retail keeps there (a field of a larger object, or the global
 another file already defines) instead of a separate global of their own, so the
 named globals go from 2783 to 2774 and no compared value changes. After #1992,
-which defines `g_havok_shared_deactivator` beside its caller so that, as in retail, it is zero
+which defines `g_physlib_shared_deactivator` beside its caller so that, as in retail, it is zero
 in the image and built at startup (this also makes `0x3192c0` reachable), the
 counts were 2680, 93, 3 and 7 of 2783.
 After #1981 and #1990 the counts were 2679, 93, 4 and 7 of 2783: #1990
 stores the network configuration and the sound emitter type
 definition at retail's addresses with the descriptive names kept as aliases,
 and gives three constant tables public linkage, so the pointers to them
-verify. After #1988, which stores five actor behaviour handlers and two of
+verify. After #1988, which stores five actor behavior handlers and two of
 their child tables at retail's addresses with the descriptive names kept as
 aliases, so the pointers to them in `g_actor_behavior_handler_table`, `g_actor_behavior_root`, `g_actor_behavior_default` and
 `g_actor_behavior_wait` are verified, the counts were 2669, 98, 4 and 7 of 2778 (#1986
@@ -317,8 +334,9 @@ values and verified one more pointer. Of the 20 that stopped differing after
   used to run from each global up to the next global our source names, so it
   also compared the retail bytes after the end of the global's type. Those
   bytes belong to data that no global in our source covers yet, or to a type
-  that is shorter than retail's. The comparison now stops at the end of the
-  declared type, so those bytes no longer count against the global.
+  that is shorter than retail's. For a plain number the comparison stops at
+  the end of its declared type. For anything else it stops at the next symbol
+  of the link map or the next known retail address.
 - **2 point into objects the link map does not list.** `g_hs_builtin_global_lookup_table` (the 1,053
   external global pointers) and `g_render_builtin_vertex_shader_table` hold the same pointer values as
   retail, but they point into a `static` array and a `const` table, which the
@@ -335,15 +353,15 @@ constants while link-time code generation folded ours into fixed values
 startup from constants as well, and the game build's image already held
 the values. Since Codex lane P's rounds 752 to 754 a startup initializer sets
 the other seven, as retail does.
-`g_havok_shared_deactivator` no longer differs since #1992: retail's is zero in the image and
+`g_physlib_shared_deactivator` no longer differs since #1992: retail's is zero in the image and
 built by a startup initializer that calls `0x3192c0`, and ours now is too,
-because it is defined in `src/havok_entity_deactivator_selection.cpp` beside the function that
+because it is defined in `src/physics_library/dynamics/physlib_entity_deactivator_selection.cpp` beside the function that
 uses it. `g_hs_no_operation_910_signature`, a script function definition, no longer counts as
 differing: retail's definition is 20 bytes (its fixed fields and three
 parameter types), and the 6 bytes after it that differed are the start of
 the next definition. The 7 that are zero where retail's are not are
 `g_415440` to `g_4154d8`, `g_445470` and `g_46fbf0`, all in
-`src/havok_solver_startup_values.cpp` and `src/havok_solver_startup.cpp`. They are the physics
+`src/physics_library/base/physlib_solver_startup_values.cpp` and `src/physics_library/base/physlib_solver_startup.cpp`. They are the physics
 library's license data, which this project leaves out on purpose: it is
 third-party data, not game code, so it stays zero in our source. On 2026-12-06 the counts were 2309, 140, 78 and 7
 of 2534, and on 2026-12-04 2213, 139, 129 and 18 of 2499.
@@ -364,19 +382,20 @@ after #1983):
   `g_session_listings + 0x4` does since #1986, and `g_simulation_event_game_engine` (the game engine event)
   since #1983.
 - **None point at objects with no retail address any more.** `g_damage_owner_none`,
-  `g_virtual_memory_allocator` and `g_null_memory_allocator` (a constant table in `src/animation_cache.cpp`),
+  `g_virtual_memory_allocator` and `g_null_memory_allocator` (a constant table in `src/memory/virtual_memory.cpp`),
   `g_object_type_definition_table` (the sound emitter type definition), `g_network_configuration_online_file` (the network
   configuration) and `g_render_builtin_vertex_shader_table` (an unnamed constant table) point where
-  retail's do since #1990, and the behaviour handler objects `g_actor_behavior_handler_table` and
+  retail's do since #1990, and the behavior handler objects `g_actor_behavior_handler_table` and
   `g_actor_behavior_root` since #1988.
-- **`g_havok_shared_deactivator`** is no longer on this list: it used to point at a virtual
+- **`g_physlib_shared_deactivator`** is no longer on this list: it used to point at a virtual
   table where retail's value is zero, and since #1992 it is zero in the image
   like retail's.
 
-13 more globals are left out of these counts since 2026-12-07: the game build
-declares them as references to fields of another object (the eight
-`g_game_results_valid` to `g_game_results_variant_flags` names are fields of the results object from #1866),
-so they have no bytes of their own to compare. The earlier counts included
+13 more globals were left out of the counts from 2026-12-07 on: the game build
+declared them as references to fields of another object (the eight
+`g_game_results_valid` to `g_game_results_variant_flags` names were fields of the results object from #1866),
+so they had no bytes of their own to compare. The source has no such references
+today and names the field itself, as in `g_game_results.valid`. The earlier counts included
 them, which put two of them among the differing globals and the other 11 among
 those with an unverified pointer. The total falls as separate globals move into
 the object retail keeps them in (see Shared objects below), and rises when the
@@ -432,15 +451,20 @@ the README keeps a few of them.
 | 2026-12-21, after batches 686 and 687 (#2218, #2219), #2199, #2220 and #2221 (r1577) | all 1890 | yes | 17 | 8 | 15 of 2739 |
 | 2026-12-23, after batches 688 to 696 and 698 to 702, the contributors' pull requests up to #2296 and the port merges up to #2295 (r1625) | all 1892 | yes | 17 | 5 | 8 of 2723 |
 | 2026-12-24, with every function matched, after the pull requests up to #2330 (r1645) | all 1895 | yes | 18 | 5 | 8 of 2725 |
+| 2026-12-25, after the pull requests up to #2381 | all 1838 | yes | 18 | 5 | 8 of 2794 |
+| 2026-12-26, after the pull requests up to #2488 and the mend of two calls into the port | all 1877 | yes | 18 | 5 (counted on 2026-12-25) | 8 of 2769 |
+| 2026-12-27, after the pull requests up to #2499 | all 1929 | yes | 18 | 5 (counted on 2026-12-25) | 8 of 2767 |
+| 2026-12-29, after the pull requests up to #2546 and the mend of a stand-in and a starting value | all 1929 | yes | 19 | 5 (counted on 2026-12-25) | 8 of 2762 |
+| 2026-12-30, after the pull requests up to #2576 | all 1929 | yes | 19 | 5 (counted on 2026-12-25) | 8 of 2767 |
 
 The goal is 0 in the last three columns, apart from library code: the
 symbols still unresolved are all library code, which the console build takes
 from the SDK and the native port replaces. A global counts as not at retail's
 value when its starting bytes differ from retail's or it is zero where
-retail's is not; 90 more match except for a pointer that is not verified
-yet, and a check by content finds every one of their own pointers right
-since #1985. Since 2026-12-07 the comparison stops at the end of each
-global's declared type and leaves out 13 references to other objects' fields;
+retail's is not; 92 more match except for a pointer that is not verified
+yet. A check by content found the pointers of the 90 of 2026-12-24 right.
+From the rows of 2026-12-07 on, a plain number is compared only up to the end
+of its declared type, and references to other objects' fields are left out;
 the earlier rows did neither. `tools/game_build.py` prints 20 for the
 2026-12-17 row and 15 for the 2026-12-16 row: five more globals are each
 followed by an object the link map does not name, so the check reads past
@@ -471,7 +495,7 @@ pointers are right (see
   release functions, which took the count to 46 on 2026-12-08. Its round 619
   (batch 567, #1974) builds the 17-slot list table at `0x455e00` from one
   class, `c_physics_shape_list`, whose constructors and destructor are the
-  table's entries, and names the release function of `c_havok_simulation_island`'s
+  table's entries, and names the release function of `c_physlib_simulation_island`'s
   allocation, so its unwind entries reach `0x30c110`. That brought three
   functions into the image (38 to 35): `0x2fc420`, the deleting entry
   `0x1eb3e0` and `0x30c110`.
@@ -519,19 +543,22 @@ pointers are right (see
     (`0x12280`, `0x122c0`) defined by the game build itself (#1862), the
     results object at `0x510cb0` as one global (#1866), the `0x195a40` draft
     in the game build (#1871), and UI lists phase 3 (#1823, #1832, #1859:
-    differing slots in the UI tables 92 to 24), and the five Havok service
-    registrations retail keeps at `0x461de4` to `0x461ee0`, linked into the
-    startup list the way retail's initialisers do (#1909), which brought those
-    five functions into the image along with their three tables and the eight
-    functions they call (16 in all). The 41 behaviour slot handlers in
-    `src/actor_behavior_evasion.cpp` to `src/actor_behavior_vehicle_board.cpp` now start with mask 0
-    and copy it at startup from a constant at its retail address, as retail's
-    initialisers at `0x3779a0` to `0x377de0` do (#1929), and the last four
-    handlers in `src/swarm_behaviors.cpp` and `src/actor_behavior_provoke_ally.cpp` the same
-    way (#1932): globals that differ from retail 74 to 29, then 25. `g_impact_matching_normal_cosine`
-    is computed at startup the way retail's initialiser at `0x378170` does, and
-    `g_hs_running_thread_index` starts at zero as in retail (#1936). The Havok table at
-    `0x414fd0` comes from its class `c_havok_simulation_island`, which has retail's six
+    differing slots in the UI tables 92 to 24), and the five service
+    registrations of the physics library that retail keeps at `0x461de4` to
+    `0x461ee0`, linked into the startup list the way retail's initializers do
+    (#1909), which brought those five functions into the image along with their
+    three tables and the eight functions they call (16 in all). The 41 behavior
+    slot handlers in `actor_behavior_evasion.cpp` to
+    `actor_behavior_vehicle_board.cpp` now start with mask 0 and copy it at
+    startup from a constant at its retail address, as retail's initializers at
+    `0x3779a0` to `0x377de0` do (#1929), and the last four handlers in
+    `src/ai/swarms/swarm_behaviors.cpp` and
+    `src/ai/behaviors/actor_behavior_provoke_ally.cpp` the same way (#1932):
+    globals that differ from retail 74 to 29, then 25.
+    `g_impact_matching_normal_cosine` is computed at startup the way retail's
+    initializer at `0x378170` does, and `g_hs_running_thread_index` starts at
+    zero as in retail (#1936). The physics library's table at `0x414fd0` comes
+    from its class `c_physlib_simulation_island`, which has retail's six
     virtuals in order and its five slot bodies as members, with the code
     unchanged (#1941); the image carries the table with all six slots agreeing
     with retail, which brought eight functions into the image (102 to 94).
@@ -541,13 +568,13 @@ pointers are right (see
     unchanged (#1945); slots 1, 2, 4 and 6 agree with retail, and slots 0,
     3, 5 and 7 come from the shared base, which still differs from retail's
     shared functions. The box-box manifold pair agent at `0x412c90` comes
-    from its class `c_havok_box_pair_agent`, in its own header with retail's
+    from its class `c_physlib_box_pair_agent`, in its own header with retail's
     eight slots in order and its three entries as members with the same
     bytes (#1947), which brought those three functions into the image (62 to
-    59); slots 0, 3 and 7 are the same shared forwarders. The Havok clock
-    table at `0x412248` comes from its class, in a small header on retail's
-    base, with `0x2da0d0` and `0x2da0f0` as its members, and the array owner
-    table at `0x4123d8` from one class with its constructor and destructor
+    59); slots 0, 3 and 7 are the same shared forwarders. The physics library's
+    clock table at `0x412248` comes from its class, in a small header on
+    retail's base, with `0x2da0d0` and `0x2da0f0` as its members, and the array
+    owner table at `0x4123d8` from one class with its constructor and destructor
     (#1949); both tables are in the image, which brought four functions in
     (59 to 55). Slot 0 of `0x412248` is retail's code in a copy of its own;
     whether `/GX` explains that is an open build-flag question. Slot 3 of
@@ -560,26 +587,27 @@ pointers are right (see
   - @NiceLikeTryce: the game state allocator built in place with retail's
     table at `0x453498` (#1837), the HaloScript external globals table with
     all 1,053 of retail's entries (#1838), `g_sound_source_default_gain` for the game build
-    (#1845), `g_havok_solver_jacobian_count_label` holding retail's text (#1906) at retail's 16 bytes
-    (#1912), the two tables in `0x81f80` written with their real virtual
-    table pointers (#1907), and the cache file table at `0x557c90` built by a
-    static initializer that calls `0x2135c0`, as retail's initializer at
-    `0x377f00` does (#1917), which brought `0x2135c0` into the image. The
-    Havok table at `0x4122f0` comes from the class `c_havok_swept_shape`, with retail's
-    17 virtuals in order and its matched entries as members (#1943). With
-    #1945, that brought 17 functions into the image (79 to 62). The script
-    tables in `src/hs_script_execution.cpp` give `g_hs_external_global_definitions_table` external linkage, fill
-    its 49 nonzero address fields with retail's targets, and name the 14
-    usage strings of the type entries `g_hs_sequence_signature` to `g_hs_unit_filter_signature` at retail's
-    addresses (#1963). The measurement after it compares 36 more globals than
-    the one after #1956 and verifies 26 more pointers. The Havok shape tables
-    `0x455dc8` and `0x455eb8` come from their classes, `c_shape_reference`
-    and `c_havok_tree_shape`, with retail's slots in order and the code
-    unchanged (#1981), which brought `0x1eb3b0`, `0x2fc520` and `0x2df5d0`
-    into the image (35 to 32). The network configuration and the sound
-    emitter type definition are stored at retail's addresses, and three
-    constant tables have public linkage (#1990), so the six pointers that
-    pointed at objects with no retail address verify.
+    (#1845), `g_physlib_solver_jacobian_count_label` holding retail's text
+    (#1906) at retail's 16 bytes (#1912), the two tables in `0x81f80` written
+    with their real virtual table pointers (#1907), and the cache file table at
+    `0x557c90` built by a static initializer that calls `0x2135c0`, as retail's
+    initializer at `0x377f00` does (#1917), which brought `0x2135c0` into the
+    image. The physics library's table at `0x4122f0` comes from the class
+    `c_physlib_swept_shape`, with retail's 17 virtuals in order and its matched
+    entries as members (#1943). With #1945, that brought 17 functions into the
+    image (79 to 62). The script tables in `src/scripts/hs_script_execution.cpp`
+    give `g_hs_external_global_definitions_table` external linkage, fill its 49
+    nonzero address fields with retail's targets, and name the 14 usage strings
+    of the type entries `g_hs_sequence_signature` to
+    `g_hs_unit_filter_signature` at retail's addresses (#1963). The measurement
+    after it compares 36 more globals than the one after #1956 and verifies 26
+    more pointers. The physics library's shape tables `0x455dc8` and `0x455eb8`
+    come from their classes, `c_shape_reference` and `c_physlib_tree_shape`,
+    with retail's slots in order and the code unchanged (#1981), which brought
+    `0x1eb3b0`, `0x2fc520` and `0x2df5d0` into the image (35 to 32). The network
+    configuration and the sound emitter type definition are stored at retail's
+    addresses, and three constant tables have public linkage (#1990), so the six
+    pointers that pointed at objects with no retail address verify.
   - @Roasted-Codes: the listener interface's second slot, so slot 2 of the
     table at `0x45a78c` folds to retail's shared empty body (#1844), and the
     campaign options screen's three members `0x2c52af`, `0x2c5224` and
@@ -593,7 +621,7 @@ pointers are right (see
     its call cycle there.
   - @Scarlet-Noble: retail's virtual tables for the game engine event
     (#1983), `c_match_listing` (#1986) and the juggernaut engine (#1985), the
-    actor behaviour handler objects at retail's addresses (#1988), the
+    actor behavior handler objects at retail's addresses (#1988), the
     postgame results object at `0x510cb0` as one object in both builds
     (#2018), the render-state cache at `0x4b81fc` with its 20 entries in its
     one array (#2020), the window manager at `0x54d598` with its nine
@@ -602,7 +630,7 @@ pointers are right (see
     (#2029), so that more of the globals they use sit where retail's do.
 
 The whole-game build defines `GAME_BUILD=1`. The checker leaves it undefined.
-All game and Havok functions match in the checker.
+All game and physics library functions match in the checker.
 
 ## What is needed now
 
@@ -629,16 +657,16 @@ Roughly in order of how much of the game each item brings into the image:
    not are the physics library's license data, which stays out on purpose. Each
    needs its starting value from retail: numbers, a string, a pointer to
    another global or function, or a structure with its fields in retail's
-   order. The 90 that match except for a pointer need that pointer checked
-   against retail's target; a check by content finds all of them right
+   order. The 92 that match except for a pointer need that pointer checked
+   against retail's target; a check by content found the 90 of 2026-12-24 right
    (see [The globals](#the-globals)). Done so far: `g_juggernaut_engine`, the
-   juggernaut engine's virtual table, slot for slot (#1985), `g_havok_shared_deactivator`,
+   juggernaut engine's virtual table, slot for slot (#1985), `g_physlib_shared_deactivator`,
    now zero in the image and built at startup (#1992), the
    six pointers to the animation table,
    the sound emitter type definition, the network configuration and a
-   constant table (#1990), the behaviour handler objects (#1988), the table
+   constant table (#1990), the behavior handler objects (#1988), the table
    at `g_session_listings + 0x4` (#1986), `g_simulation_event_game_engine`, the game engine event's virtual
-   table (#1983), the 45 behaviour slot handler masks (#1929, #1932),
+   table (#1983), the 45 behavior slot handler masks (#1929, #1932),
    their seven `+0x4c` fields, which turned out to be padding (#1936), and
    `g_object_widget_dispose_table`, `g_actor_behavior_root` and `g_sound_driver_default_reverb`, which hold retail's tables (#1924).
 3. **Shared objects.** Some globals that retail keeps as fields of one object
@@ -650,7 +678,7 @@ Roughly in order of how much of the game each item brings into the image:
    and the window manager at `0x54d598` (#2024) are one object each in the
    game build.
 4. **Functions with no known caller.** None are left. The five referenced
-   from initialised data are in the image since #1909, and `0x2c55c4` came in
+   from initialized data are in the image since #1909, and `0x2c55c4` came in
    with @Roasted-Codes' F2 work (#1966). Every function still left out is
    held out by a read-only table or by other functions left out.
 5. **Globals without an address.** Run `python tools/address_fields.py --found`
@@ -667,7 +695,7 @@ Roughly in order of how much of the game each item brings into the image:
    The `by content` subtotal checks unplaced targets against the full string
    or each linked virtual-table slot. Reachability is still measured separately.
 
-Library code is not on this list: the 18 unresolved symbols are all library
+Library code is not on this list: the 19 unresolved symbols are all library
 code, which the console build takes from the SDK and the native port replaces.
 
 ### Where a shared object's fields disagree
@@ -705,8 +733,9 @@ and credit stay.
   value from the retail image, and name the retail address you read in a
   comment, for example `// verified at 0x444ae0`.
 - **Unmatched code goes behind `#if GAME_BUILD`.** A draft that does not match
-  stays out of the checker's build, and its stub in `src/stubs/` goes behind
-  `#if !GAME_BUILD`. A matched function's body changes only if it still
+  stays out of the checker's build, and its stub in `src/stubs/` goes inside
+  `CONSOLE_ONLY(...)` ([port_differences.h](../include/base/port_differences.h)).
+  A matched function's body changes only if it still
   matches.
 - **Ask before build-flag or tool changes.** Compiler flags, `@flags` files
   and the tools are the maintainer's call; ask in the pull request first.
@@ -758,7 +787,7 @@ functions have source, but nothing in the build points at them:
 | 811 | called only by other unreachable functions |
 | 55 | inlined into every caller (no standalone copy needed) |
 | 30 | no caller found yet |
-| 10 | referenced from initialised data |
+| 10 | referenced from initialized data |
 
 Building the tables is the biggest single step. It brings back the 1451, and
 most of the 811 with them.

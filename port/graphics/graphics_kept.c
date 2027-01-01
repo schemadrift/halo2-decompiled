@@ -12,17 +12,20 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "graphics_settings.h"
 #include "graphics_plan.h"
 
 /* A cached level keeps its source bytes, its palette if any, and the
    value of port_kept_epoch when they last matched memory. The game waits
    before writing a texture or advances the memory epoch (graphics_target.h).
-   graphics_queue.c reports three kinds of change.
+   The queue (graphics_queue.c, graphics_queue_rows.c) reports three kinds
+   of change.
 
    - port_pixel_kept_moved advances port_kept_epoch. The queue calls it
-     after a wait for all draws and when the memory epoch advances beyond
-     its own draws, clears and copies. Every cached level needs a check
-     against memory before reuse.
+     after a wait for all draws, when it queues the copy of a presented
+     frame, and when the memory epoch advances beyond its own draws,
+     clears and copies. Every cached level needs a check against memory
+     before reuse.
    - port_pixel_kept_changes clears checked on levels whose data or
      palette overlaps the given range. A wait for that range alone
      requires a check of just those levels.
@@ -32,8 +35,9 @@
 
    A check holds for all bands of a draw because the game waits before
    changing its textures. port_kept_ahead checks recently used levels at
-   draw setup. Otherwise the first band to ask checks the level. Other
-   bands read memory while it is busy and can try again later.
+   draw setup. port_plan_alike_of can check more levels during setup.
+   Otherwise the first band to ask checks the level. Other bands read
+   memory while it is busy and can try again later.
 
    Beats measure use. Each draw, queued clear or swizzled write adds one beat and each
    advance of port_kept_epoch adds PORT_KEPT_MOVE. This counts repeated
@@ -45,9 +49,10 @@
    PORT_KEPT_BYTES in total. Bypass levels that change too often.
    port_pixel_kept_tidy frees unused levels once their readers finish.
 
-   HALO2_PORT_PIXEL_KEPT defaults to 1. Set it to 0 to bypass the cache
-   or to check to compare even a level marked current on its first use
-   in each draw and count stale copies. */
+   HALO2_PORT_PIXEL_KEPT defaults to 1. The value 0 bypasses the cache.
+   The value "check" compares even a level marked current with memory, on
+   its first use in each draw, and counts stale copies. port_kept_mode
+   returns 0 or 1 for the first two and 2 for "check". */
 #define PORT_KEPT_LEVELS 8192            /* a power of two; at most three quarters of them used */
 #define PORT_KEPT_BYTES ((size_t)128 << 20)
 #define PORT_KEPT_MOVE 256u              /* beats added when the epoch advances */
@@ -59,15 +64,17 @@
 #define PORT_KEPT_WRITES 48              /* the ranges of memory draws write that are kept */
 #define PORT_KEPT_SCAN_INTERVAL (32 * PORT_KEPT_MOVE)  /* minimum beats between retirement scans */
 #define PORT_KEPT_UNREAD (256 * PORT_KEPT_MOVE)     /* a level not read for so many beats may be given up */
-#define PORT_KEPT_WRITTEN (2048 * PORT_KEPT_MOVE)   /* memory no draw wrote for so many beats is a texture's again */
+#define PORT_KEPT_WRITTEN (2048 * PORT_KEPT_MOVE)   /* age in beats at which a recorded write stops counting as recent */
 
 struct port_kept_level const port_kept_nothing;
 static struct port_kept_level port_kept_levels[PORT_KEPT_LEVELS];
-/* the memory of each level known (and of its palette), one after another,
-   for the waits for some memory: a hundred and more a frame ask, and
-   thousands while the game brings in a new part of a level. So the spans'
-   ends lie in rows of their own, looked at four at a time, each address
-   with its top bit turned over: the processor compares signed numbers */
+/* The memory ranges of all known levels and of their palettes.
+   port_pixel_kept_changes searches them at each wait for some memory: a
+   hundred and more times a frame, and thousands while the game brings in
+   a new part of a level. So the starts and the ends lie in arrays of
+   their own and are compared four at a time. port_kept_place turns over
+   the top bit of each address because the processor compares signed
+   numbers. */
 static struct __attribute__((aligned(16))) port_kept_spans
 {
 	int32_t from[2 * PORT_KEPT_LEVELS], to[2 * PORT_KEPT_LEVELS];
@@ -77,6 +84,7 @@ static unsigned port_kept_span_count;
 static size_t port_kept_bytes;                   /* the memory of all levels worked out */
 static unsigned port_kept_count;
 static int port_kept_lock, port_kept_crowded;
+static int port_kept_begun;                      /* a level or a written range has been kept */
 static unsigned long port_kept_epoch = 1;          /* validity counter advanced by the device thread */
 unsigned long port_kept_beats = PORT_KEPT_MOVE;   /* usage counter advanced by the same thread */
 static struct port_kept_write
@@ -140,8 +148,7 @@ static int port_kept_mode(void)
 	int got = __atomic_load_n(&mode, __ATOMIC_RELAXED);
 	if (got < 0)
 	{
-		char const *asked = getenv("HALO2_PORT_PIXEL_KEPT");
-		got = asked && strcmp(asked, "0") == 0 ? 0 : asked && strcmp(asked, "check") == 0 ? 2 : 1;
+		got = port_graphics_check_mode(getenv("HALO2_PORT_PIXEL_KEPT"));
 		if (got == 2)
 			port_at_end(port_kept_last_report, &told);
 		__atomic_store_n(&mode, got, __ATOMIC_RELAXED);
@@ -210,8 +217,16 @@ static int port_kept_is_written(struct port_kept_level const *k)
    because 0 marks a level that still needs a check. */
 void port_pixel_kept_moved(void)
 {
-	__atomic_store_n(&port_kept_epoch, port_kept_epoch + 1 ? port_kept_epoch + 1 : 1, __ATOMIC_RELEASE);
+	__typeof__(port_kept_epoch) const next = port_kept_epoch + 1;
+	__atomic_store_n(&port_kept_epoch, next ? next : 1, __ATOMIC_RELEASE);
 	__atomic_store_n(&port_kept_beats, port_kept_beats + PORT_KEPT_MOVE, __ATOMIC_RELEASE);
+}
+
+/* Returns 1 until a texture level or a range that a draw wrote is kept: there is nothing yet that port_pixel_kept_moved
+   and port_pixel_kept_tidy could change. The device thread asks, before the first drawing thread has started. */
+int port_pixel_kept_none(void)
+{
+	return !port_kept_begun;
 }
 
 /* Count one draw, clear or copy on the device thread. */
@@ -289,6 +304,7 @@ void port_pixel_kept_written(void const *bits, size_t bytes)
 			kept_slot = i;
 	}
 	port_kept_take();
+	port_kept_begun = 1;
 	port_kept_writes[kept_slot].from = from;
 	port_kept_writes[kept_slot].to = to;
 	port_kept_writes[kept_slot].at = port_kept_beats;
@@ -324,9 +340,9 @@ void port_pixel_kept_tidy(unsigned long queued, unsigned long drawn)
 			free(k->memory);
 			k->memory = NULL;
 			k->texels = NULL;
-			k->room = 0;
+			__atomic_store_n(&k->room, 0, __ATOMIC_RELAXED);
 			k->times = k->changes = 0;
-			k->checked = 0;
+			__atomic_store_n(&k->checked, 0, __ATOMIC_RELEASE);
 			__atomic_store_n(&k->retired, 0, __ATOMIC_RELEASE);
 		}
 	}
@@ -376,11 +392,18 @@ void port_pixel_kept_tidy(unsigned long queued, unsigned long drawn)
 
 void port_pixel_kept_report(FILE *out)
 {
+	unsigned count;
+	size_t bytes;
+	/* Workers can add levels and reserve memory while the device reports the queue. */
+	port_kept_take();
+	count = port_kept_count;
+	bytes = port_kept_bytes;
+	port_kept_leave();
 	fprintf(out, "raster notes, kept levels: known %u, million bytes %u, asked for %llu, found right at the time %llu, "
 		"compared %llu, million bytes compared %llu, worked out %llu, changed %llu, left as draws write them %llu, "
 		"left as read too seldom %llu, left for want of room %llu, left as they change %llu, "
 		"left while another thread was at them %llu, stale %llu\n",
-		port_kept_count, (unsigned)(port_kept_bytes / 1000000), port_kept_count_of(PORT_TOLD_ASKED),
+		count, (unsigned)(bytes / 1000000), port_kept_count_of(PORT_TOLD_ASKED),
 		port_kept_count_of(PORT_TOLD_RIGHT), port_kept_count_of(PORT_TOLD_COMPARED),
 		port_kept_count_of(PORT_TOLD_COMPARED_BYTES) / 1000000ull, port_kept_count_of(PORT_TOLD_WORKED_OUT),
 		port_kept_count_of(PORT_TOLD_CHANGED), port_kept_count_of(PORT_TOLD_LEFT), port_kept_count_of(PORT_TOLD_LEFT_SELDOM),
@@ -401,19 +424,21 @@ static inline __attribute__((always_inline)) size_t port_kept_palette_bytes(stru
 }
 
 /* where a level's copy keeps its palette: after its BYTES, at the next whole
-   colour (a small level's bytes can be an odd number) */
+   color (a small level's bytes can be an odd number) */
 static size_t port_kept_palette_at(size_t bytes)
 {
 	return (bytes + 3) & ~(size_t)3;
 }
 
-/* the texels worked out from the bytes kept */
+/* Decodes the kept source bytes into the level's rows of 32-bit texels.
+   Repeats each row's first texel after its last. Sets alike to 1 when
+   every texel of the level is the same, else to 0. */
 static void port_kept_work_out(struct port_kept_level *k)
 {
 	DWORD x, y;
 	if (k->read == PORT_PLAN_READ_BLOCKS)
 	{
-		DWORD block_bytes = k->kind == PORT_TEXEL_DXT1 ? 8 : 16, across = (k->width + 3) / 4, down = (k->height + 3) / 4;
+		DWORD block_bytes = port_wide_block_bytes(k->kind), across = (k->width + 3) / 4, down = (k->height + 3) / 4;
 		for (y = 0; y < down; y++)
 			for (x = 0; x < across; x++)
 			{
@@ -455,7 +480,7 @@ static void port_kept_work_out(struct port_kept_level *k)
 	/* the first column again after the last, for a pixel between the two */
 	for (y = 0; y < k->height; y++)
 		k->texels[(size_t)y * k->row + k->width] = k->texels[(size_t)y * k->row];
-	/* whether the level is one colour (port_plan_alike_of) */
+	/* whether the level is one color (port_plan_alike_of) */
 	k->alike = 1;
 	for (y = 0; y < k->height && k->alike; y++)
 		for (x = 0; x < k->width; x++)
@@ -466,7 +491,11 @@ static void port_kept_work_out(struct port_kept_level *k)
 			}
 }
 
-/* what a level is known by, into KEY; 0 for a kind that is not kept */
+/* Builds the lookup key for a texture level. Returns 1 if the cache can
+   keep the level. Returns 0 if it is neither in blocks nor swizzled,
+   has no bytes, has a side of more than 2048 texels, or is swizzled
+   with a side that is not a power of two. On failure the function
+   leaves key->hash untouched. The caller must ignore the key. */
 static int port_kept_key_of(struct port_plan_level const *l, struct port_kept_level *key)
 {
 	int const blocks = l->read == PORT_PLAN_READ_BLOCKS;
@@ -512,6 +541,7 @@ static int port_kept_add(struct port_kept_level *k, struct port_kept_level const
 		k->written = port_kept_is_written(k);
 		port_kept_list(k);
 		port_kept_count++;
+		port_kept_begun = 1;
 		__atomic_store_n(&k->hash, key->hash, __ATOMIC_RELEASE);
 		added = 1;
 	}
@@ -580,7 +610,7 @@ static enum port_kept_told port_kept_room_for(struct port_kept_level *k)
 		k->times = 0;
 		return PORT_TOLD_LEFT_NO_ROOM;
 	}
-	k->room = room;
+	__atomic_store_n(&k->room, room, __ATOMIC_RELAXED);
 	k->row = row;
 	k->from = (BYTE *)k->memory + (room - kept);
 	k->texels = (uint32_t *)(((size_t)k->memory + mask) & ~mask) + PORT_KEPT_PAD_TEXELS;
@@ -609,7 +639,8 @@ static enum port_kept_told port_kept_record_change(struct port_kept_level *k, in
 
 /* Checks the cached level against memory for the given epoch.
    Decodes the level if it is new or has changed and the cache can keep it.
-   The caller must have exclusive access to the level for this check.
+   The caller must hold the level's busy flag to exclude other checks.
+   Bands that already have the cached level can still read its texels.
    Returns 0 when the cached texels are ready to use. Otherwise returns
    the reason to read memory directly. */
 static enum port_kept_told port_kept_bring(struct port_kept_level *k, unsigned long epoch)
@@ -670,8 +701,11 @@ struct port_kept_level const *port_kept_ask(struct port_plan_level const *l, int
 	k = port_kept_find(&key, !ahead);
 	if (!k)
 		return ahead ? NULL : port_kept_leave_to_memory(l, PORT_TOLD_LEFT);
-	/* (a band may have asked since this thread looked at the beats) */
-	if (ahead && ((!__atomic_load_n(&k->checked, __ATOMIC_ACQUIRE) && !k->room) ||
+	/* Setup can see a band allocating the level. Room is only a hint to try
+	   it here. The checked epoch and busy flag below protect the texels.
+	   Compare ages as signed numbers because a band can update seen
+	   after setup reads beats. */
+	if (ahead && ((!__atomic_load_n(&k->checked, __ATOMIC_ACQUIRE) && !__atomic_load_n(&k->room, __ATOMIC_RELAXED)) ||
 		(long)(beats - __atomic_load_n(&k->seen, __ATOMIC_RELAXED)) >= (long)PORT_KEPT_AHEAD))
 		return NULL;
 	if (__atomic_load_n(&k->retired, __ATOMIC_ACQUIRE))

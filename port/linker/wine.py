@@ -8,7 +8,7 @@ import time
 from .run_image import InterruptNotes
 
 
-WINDOWS_INTERRUPT_WAIT = 30
+WINDOWS_INTERRUPT_WAIT = 30        # seconds a run is still waited for after Ctrl+C
 WINDOWS_WAIT_STEP = 0.5            # windows_wait looks for a noted Ctrl+C this often
 WINDOWS_DESKTOP_SIZE = "1920x1080"  # --windows-desktop's size when none is given
 WINDOWS_DESKTOP_SIZE_RE = re.compile(r"^[1-9][0-9]{1,4}x[1-9][0-9]{1,4}$")
@@ -25,7 +25,6 @@ WINDOWS_PATH_SETTINGS = ("HALO2_PORT_GAMEPAD_SCRIPT", "HALO2_PORT_FRAME_FILE", "
                          "HALO2_PORT_WINDOW_LIBRARY")
 WINDOWS_DRIVE_PREFIX = "HALO2_PORT_DRIVE_"
 WINDOWS_FIND_EVERY = 0.5           # seconds between two searches for the Windows run's process
-WINDOWS_MAP_SECTION_RE = re.compile(r"^[0-9a-f]{4}:[0-9a-f]{8}$")   # a map row's section:offset
 
 # prctl's option that makes a process the parent of its orphaned descendants. On a desktop of its own the program is one, and
 # a system may let a process read only its descendants' memory.
@@ -64,7 +63,7 @@ def windows_image_process(image, marker):
 
 
 def child_subreaper(on):
-    """Makes this process the parent of its orphaned descendants, or stops that; whether the system took it."""
+    """Make this process the parent of its orphaned descendants if on is true, or end that. Return whether the system did so."""
     try:
         import ctypes
         prctl = ctypes.CDLL(None, use_errno=True).prctl
@@ -78,35 +77,37 @@ def windows_host_path(path):
     return "Z:" + str(path).replace("/", "\\")
 
 
-def windows_desktop_start(wine, image, rdir, size, name):
+def windows_desktop_start(wine, image, run_folder, size, name):
     """(the command, the batch file, its text) that start the program on a desktop of Wine's own with no display driver. A
     program started so has no output its starter can read, so the batch file sends it to stdout.txt and stderr.txt of the
     run's folder, and the status to status.txt. A percent sign in a path is doubled, as the batch file is read."""
     def quoted(path):
         return '"%s"' % windows_host_path(path).replace("%", "%%")
-    batch = rdir / "start.bat"
+    batch = run_folder / "start.bat"
     text = "\r\n".join([
         "@echo off",
-        "cd /d " + quoted(rdir),
-        "%s > %s 2> %s" % (quoted(image), quoted(rdir / "stdout.txt"), quoted(rdir / "stderr.txt")),
-        "echo status %%errorlevel%% > %s" % quoted(rdir / "status.txt"),
+        "cd /d " + quoted(run_folder),
+        "%s > %s 2> %s" % (quoted(image), quoted(run_folder / "stdout.txt"), quoted(run_folder / "stderr.txt")),
+        "echo status %%errorlevel%% > %s" % quoted(run_folder / "status.txt"),
     ]) + "\r\n"
     cmd = [wine, "explorer", "/desktop=%s,%s,null" % (name, size), "cmd", "/c", windows_host_path(batch)]
     return cmd, batch, text
 
 
 def windows_desktop_status(text):
-    """The program's whole status from the batch file's status.txt, or None."""
+    """Return the program's exit status from text, what the batch file's status.txt holds, or None if there is none in it.
+    The batch file writes a signed number. The result is all its 32 bits without a sign, such as 0xC000013A."""
     m = WINDOWS_DESKTOP_STATUS_RE.search(text or "")
     return int(m.group(1)) & 0xffffffff if m else None
 
 
 def windows_wait(cmd, cwd, env, stdout, stderr, preexec_fn, each=None):
-    """Starts a Wine command and waits for its end: (its status, None). each is called at every step of the wait, and once
-    after it.
+    """Start a Wine command, wait for its end and return (status, seconds).
+    status is None where the command had not ended. seconds is the time from the start to the first Ctrl+C, or None
+    without one. each, if given, is called at every step of the wait, and once after it.
 
     At Ctrl+C, which the program gets from the terminal too, it is waited for WINDOWS_INTERRUPT_WAIT seconds more, or until a
-    second Ctrl+C, and never stopped from here: (its status, or None where it had not ended; when the interrupt came)."""
+    second Ctrl+C. It is never stopped from here."""
     notes = InterruptNotes()
     noted = notes.times
     try:

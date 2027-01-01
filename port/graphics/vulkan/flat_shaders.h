@@ -1,8 +1,8 @@
-/* port/graphics/vulkan/flat_shaders.h: a shader handed to the driver, and what filling
-   with one colour takes (channel_clear.h): its two shaders, and the buffer all corners go through.
+/* Supplies both shaders and the corner buffer for single-color fills (channel_clear.h).
+   See shaders.h for the pixel shader key and graphics_shader_fragment.c for the instructions.
    Part of graphics_vulkan.c. */
 
-/* Creates a shader module from the words supplied by graphics_shader.h.
+/* Creates a Vulkan shader module from SPIR-V words.
    Returns 1 with the module in *out on success. Returns 0 if words is NULL or
    the driver rejects the shader. Frees the supplied words even on failure. */
 static int port_vk_shader(uint32_t *words, size_t count, VkShaderModule *out)
@@ -28,9 +28,10 @@ static int port_vk_shader(uint32_t *words, size_t count, VkShaderModule *out)
 static int port_vk_drawing_ready(void)
 {
 	VkPipelineLayoutCreateInfo layout_info;
-	VkDeviceSize const size = (VkDeviceSize)PORT_VULKAN_VERTEX_BYTES * PORT_VK_PARTS;
-	/* The fragment shaders also read the corners as a storage buffer. */
-	VkFlags const usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+	VkDeviceSize const size = port_vk_corners_at(PORT_VK_PARTS);    /* all parts: where one past the last would start */
+	/* The shaders of all draws but these clears read the corners as a storage buffer. */
+	VkFlags const usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+		(port_vk_corner_mode == PORT_VK_SHARED ? VK_BUFFER_USAGE_INDEX_BUFFER_BIT : 0);
 	VkMemoryRequirements requirements;
 	void *mapped = NULL;
 	uint32_t *vertex, *fragment;
@@ -58,6 +59,7 @@ static int port_vk_drawing_ready(void)
 		return port_vk_save_images_and_disable("no memory for the corners");
 	port_vk_vertex_floats = mapped;
 	port_vk_vertex_used = 0;
+	port_vk_number_count = 0;
 	port_vk_drawing = 1;
 	return 1;
 }

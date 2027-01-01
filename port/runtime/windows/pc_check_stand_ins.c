@@ -1,7 +1,7 @@
 /* port/runtime/windows/pc_check_stand_ins.c: what stands in the place of a PC's parts while pc_check_test.py runs
    check-pc.exe. One of these names, defined, says which the file is: PORT_PC_CHECK_GAME the game's program,
    PORT_PC_CHECK_PAD the gamepad library, PORT_PC_CHECK_SITS a part of the test's own check-pc.exe that maps a file into it
-   before its first instruction, PORT_PC_CHECK_STAND_IN the graphics loader and the films' decoder. */
+   before its entry point runs, PORT_PC_CHECK_STAND_IN the graphics loader and the films' decoder. */
 
 #include "../host_windows.h"
 #include "../host_settings.h"
@@ -35,7 +35,10 @@ intptr_t __cdecl _get_osfhandle(int file);
      game-xbe     The executable is not the game's.
      game-shut    The executable cannot be opened.
      game-packs   One map pack has a fault. Everything else passes and
-                  the program returns 0. */
+                  the program returns 0.
+     game-refused The image of the disc is cut short, so the program
+                  returns 6, as with no copy of the game's files
+                  (port/docs/trouble.md). */
 int __cdecl main(int count, char **words)
 {
 	const char *how = port_setting("PORT_PC_CHECK_PC"), *look = port_setting("HALO2_PORT_DATA_CHECK"), *window = port_setting("HALO2_PORT_WINDOW");
@@ -69,6 +72,11 @@ int __cdecl main(int count, char **words)
 			"again.\n");
 	if (how && strstr(how, "game-shut"))
 		fprintf(stderr, "port link: game data: the game's executable, default.xbe, cannot be opened. Copy it again.\n");
+	if (how && strstr(how, "game-refused"))
+	{
+		fprintf(stderr, "port link: disc image: looking\nport link: %s cannot be used: it is cut short. Copy it again.\n", drive);
+		return 6;
+	}
 	if (how && strstr(how, "game-packs"))
 	{
 		fprintf(stderr, "port runtime: map packs: 2 found with 4 maps, 3 of them good.\n"
@@ -85,9 +93,15 @@ int __cdecl main(int count, char **words)
 
 /* The test's gamepad library: one gamepad in the first place, and Windows's
    list of input devices. Words of PORT_PC_CHECK_PC change them: "pad-none"
-   (there is no gamepad), "pad-still" (its motors take no speed), "pad-low"
-   (its battery is low), and the words of listed_pads, each of which puts a pad
-   into the list that the library does not know. */
+   (XInput sees no gamepad), "pad-still" (its motors take no speed), "pad-low"
+   (its battery is empty), and the words of listed_pads, each of which puts a pad
+   into the list that the library does not know.
+   pc_check_test.py gives the functions Windows's names: stand_in_state is
+   XInputGetState, stand_in_motors XInputSetState, stand_in_battery
+   XInputGetBatteryInformation, stand_in_devices GetRawInputDeviceList and
+   stand_in_device GetRawInputDeviceInfoA. */
+
+/* whether PORT_PC_CHECK_PC has this word in it */
 static int pad_has(const char *word)
 {
 	const char *settings = port_setting("PORT_PC_CHECK_PC");
@@ -182,6 +196,8 @@ unsigned int __stdcall stand_in_device(void *device, unsigned int what, void *da
 	return length;
 }
 
+/* Takes a speed of zero for both motors and refuses any other: the check must
+   leave the motors still (pc_check_devices.c) */
 unsigned long __stdcall stand_in_motors(unsigned long port, void *speeds)
 {
 	const unsigned short *two = speeds;
@@ -197,16 +213,17 @@ unsigned long __stdcall stand_in_battery(unsigned long port, unsigned char kind,
 }
 
 #elif defined(PORT_PC_CHECK_SITS)
+#include "../runtime.h"
 
 /* This plays another program that puts something of its own into this one. It is
-   linked into the test's own check-pc.exe, and runs before the program's first instruction
+   linked into the test's own check-pc.exe, and runs before the program's entry point
    (a thread-local callback): it maps the file that PORT_PC_CHECK_SITS names into
    the graphics memory's second place. It is a file and no library, since Wine
-   loads no library above 2 GB. A sign after the name changes that:
+   loads no library above 2 GB. A program that has started itself again is left
+   alone, so its new start gets the place. A sign after the name changes that:
      *  no new start helps: the program is told that it has made them all
      +  nothing is mapped, and the program is told that a library of that name
         made it start again */
-#define PORT_AGAIN_MOST "20" /* retry limit in places_windows.c, as text for the environment */
 #define PROGRAM_STARTS 1             /* the callback's reason */
 #define PAGES_READ_ONLY 2
 #define VIEW_TO_READ 4
@@ -224,7 +241,7 @@ static void __stdcall stand_in_sits(void *image, unsigned long reason, void *unu
 	int file, suffix;
 	(void)image;
 	(void)unused;
-	if (reason != PROGRAM_STARTS || !length || length >= sizeof(path) || port_setting("HALO2_PORT_START_AGAIN"))
+	if (reason != PROGRAM_STARTS || !length || length >= sizeof(path) || port_setting(PORT_AGAIN_SETTING))
 		return;
 	suffix = set[length - 1];
 	snprintf(path, sizeof(path), "%.*s", (int)(length - (suffix == '*' || suffix == '+')), set);
@@ -232,7 +249,7 @@ static void __stdcall stand_in_sits(void *image, unsigned long reason, void *unu
 	name = name ? name + 1 : path;
 	if (suffix == '+')
 	{
-		snprintf(told, sizeof(told), "HALO2_PORT_START_AGAIN=1 the library %s sits there", name);
+		snprintf(told, sizeof(told), PORT_AGAIN_SETTING "=1 the library %s sits there", name);
 		_putenv(told);
 		return;
 	}
@@ -244,7 +261,10 @@ static void __stdcall stand_in_sits(void *image, unsigned long reason, void *unu
 	if (mapping)
 		view(mapping, VIEW_TO_READ, 0, 0, 0, (void *)GRAPHICS_SECOND_PLACE);
 	if (suffix == '*')
-		_putenv("HALO2_PORT_START_AGAIN=" PORT_AGAIN_MOST " other memory of the program sits there");
+	{
+		snprintf(told, sizeof(told), PORT_AGAIN_SETTING "=%d other memory of the program sits there", PORT_AGAIN_MOST);
+		_putenv(told);
+	}
 }
 #pragma section(".CRT$XLC", read)
 __declspec(allocate(".CRT$XLC")) __attribute__((used)) void (__stdcall *const stand_in_sits_first)(void *, unsigned long, void *) =
@@ -254,7 +274,11 @@ __declspec(allocate(".CRT$XLC")) __attribute__((used)) void (__stdcall *const st
 
 /* the test's graphics loader: PORT_PC_CHECK_CARD is "crash" or "hang" (in
    the first call), "software" (the processor alone), or a graphics card's
-   name to give */
+   name to give; or several of these two with | between them. pc_check_test.py gives the functions Vulkan's names:
+   stand_in_create is vkCreateInstance, stand_in_list
+   vkEnumeratePhysicalDevices and stand_in_properties
+   vkGetPhysicalDeviceProperties. The handles they give, 8 and 16 with
+   those after it, are made up */
 PORT_VKAPI VkResult stand_in_create(const VkInstanceCreateInfo *info, const void *unused, VkInstance *instance)
 {
 	const char *card = port_setting("PORT_PC_CHECK_CARD");
@@ -270,10 +294,14 @@ PORT_VKAPI VkResult stand_in_create(const VkInstanceCreateInfo *info, const void
 
 PORT_VKAPI VkResult stand_in_list(VkInstance instance, uint32_t *count, VkPhysicalDevice *devices)
 {
+	const char *card = port_setting("PORT_PC_CHECK_CARD");
+	uint32_t cards = 1, i;
 	(void)instance;
-	if (devices)
-		devices[0] = (VkPhysicalDevice)16;
-	*count = 1;
+	for (; card && *card; card++)
+		cards += *card == '|';
+	for (i = 0; devices && i < cards && i < *count; i++)
+		devices[i] = (VkPhysicalDevice)(uintptr_t)(16 + i);
+	*count = devices ? i : cards;
 	return VK_SUCCESS;
 }
 
@@ -281,14 +309,17 @@ PORT_VKAPI void stand_in_properties(VkPhysicalDevice device, port_vk_physical_de
 {
 	const char *card = port_setting("PORT_PC_CHECK_CARD");
 	size_t i;
-	(void)device;
-	properties->deviceType = card && !strcmp(card, "software") ? VK_PHYSICAL_DEVICE_TYPE_CPU : VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
-	for (i = 0; card && card[i] && i + 1 < sizeof(properties->deviceName); i++)
+	uintptr_t before = (uintptr_t)device - 16;
+	for (; card && *card && before; card++)
+		before -= *card == '|';
+	properties->deviceType = card && !strncmp(card, "software", 8) ? VK_PHYSICAL_DEVICE_TYPE_CPU : VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+	for (i = 0; card && card[i] && card[i] != '|' && i + 1 < sizeof(properties->deviceName); i++)
 		properties->deviceName[i] = card[i];
 	properties->deviceName[i] = 0;
 }
 
-/* the test's decoder of the films, both of its files */
+/* The test's decoder of the films, for both of its files. This is its
+   avcodec_find_decoder_by_name, which knows every name that begins with bink */
 const void *__cdecl stand_in_decoder(const char *name) { return strncmp(name, "bink", 4) == 0 ? name : NULL; }
 
 #endif

@@ -1,6 +1,12 @@
 /* port/graphics/graphics_pixel_lanes_flat.h: sample a flat texture or one
    cube face for eight pixels at once. Part of graphics_pixel_lanes.h.
 
+   Start at PORT_W(flat_of), the body of PORT_W(flat). It samples a level
+   with PORT_W(flat_level), which finds the corners
+   (PORT_W(flat_coordinates)), fetches their texels (PORT_W(flat_words)) and
+   filters them (PORT_W(weigh_large)). PORT_W(flat_level_dark) only tells
+   whether the chosen channels of the texels are all zero.
+
    PORT_W(flat) reads compressed blocks, swizzled texels or rows. It
    gathers each corner's eight texels together for filtering. The lanes
    usually start at the same mip level (texture resolution).
@@ -13,7 +19,10 @@
    That reader can choose a different level for every lane. */
 
 #if PORT_WIDE_LANES == 8
-/* Repeating byte N three times gives N * (2^24 - 1) / 255, an integer
+/* Return channel PART of each word as its value, the byte over 255, times
+   2^24. SIGNED_PART is set for a channel whose byte is a signed number.
+
+   Repeating byte N three times gives N * (2^24 - 1) / 255, an integer
    a float holds exactly. Adding 2^-24 of that number with one rounding
    gives the rounded value of N / 255 scaled by 2^24. port_wide_begin
    checks all 256 bytes.
@@ -44,7 +53,8 @@ PORT_W_INLINE wide_vec PORT_W(scaled_channel)(__m256i words, int part)
 	return PORT_W(scaled_part)(words, part, 0);
 }
 
-/* Apply the four-texel filter to the channels in OWN (a texture's own) at the same scale. SIGNS marks the signed ones. */
+/* Apply the four-texel filter at the same scale to the channels in OWN. SIGNS marks the signed ones. Of the others,
+   PORT_W(flat_end) fills in copies of red and an alpha of 1. A channel that the program does not read may stay unset. */
 static inline __attribute__((always_inline)) void PORT_W(weigh_large)(int own,
 	wide_vec const words[4], wide_vec a, wide_vec b, int signs, wide_vec out[4])
 {
@@ -123,7 +133,8 @@ PORT_W_INLINE int PORT_W(flat_coordinates)(struct port_plan_level const *l, wide
 	return 1;
 }
 
-/* The words of the lanes' texels at X0 to Y1 of a swizzled level: four a lane, or, unless WEIGHS, the first alone. */
+/* The words of a swizzled level's texels, a vector per corner: columns X0 and X1 in row Y0, then the same in row Y1. Unless
+   WEIGHS is set, the first corner alone. */
 PORT_W_INLINE void PORT_W(flat_swizzled_words)(struct port_plan_level const *l,
 	wide_ivec x0, wide_ivec x1, wide_ivec y0, wide_ivec y1, int weighs, int pairs, wide_vec words[4])
 {
@@ -217,7 +228,7 @@ static inline __attribute__((always_inline)) int PORT_W(flat_level)(struct port_
 }
 
 /* Return 1 if every fetched texel has zero in the channels selected
-   by r->dark. Check every corner the reader supplies, even one with
+   by r->zero_bits. Check every corner the reader supplies, even one with
    zero weight. Return 0 if a selected channel is nonzero or the reader
    cannot handle the span. */
 PORT_W_INLINE int PORT_W(flat_level_dark)(struct port_wide_read const *r, struct port_plan_level const *l, wide_vec u,
@@ -234,7 +245,7 @@ PORT_W_INLINE int PORT_W(flat_level_dark)(struct port_wide_read const *r, struct
 	all = (__m256i)words[0];
 	for (k = 1; k < corners; k++)
 		all = PORT_M(or_si256)(all, (__m256i)words[k]);
-	return PORT_M(testz_si256)(all, PORT_M(set1_epi32)((int)r->dark));
+	return PORT_M(testz_si256)(all, PORT_M(set1_epi32)((int)r->zero_bits));
 }
 
 /* PORT_W(flat_level) out of line, for the rarer spans */
@@ -255,7 +266,7 @@ static inline __attribute__((always_inline)) void PORT_W(flat_end)(struct port_p
 	for (part = 0; part < 4; part++)
 		if ((own >> part) & 1)
 			out[part] *= port_w_splat(PORT_WIDE_SMALL);
-	for (part = 1; part < t->grey; part++)
+	for (part = 1; part < t->gray; part++)
 		out[part] = out[0];
 	if (t->alpha_one)
 		out[3] = port_w_splat(1.0f);
@@ -304,57 +315,78 @@ static __attribute__((noinline)) int PORT_W(flat_two)(struct port_wide_read cons
 	return 1;
 }
 
+/* Choose the filter for LOD. *WEIGHED gets a bit for each lane that blends the next level in. If all lanes start at one level,
+   move *L there and return 1. If they start at different ones, return 0 and leave *L alone. */
+PORT_W_INLINE int PORT_W(common_level)(struct port_sampler const *sampler, wide_vec lod, struct port_plan_level const **l,
+	struct PORT_W(level_filter) *filter, int *weighed)
+{
+	*weighed = 0;
+	if (!PORT_W(choose_filter)(sampler, lod, filter))
+		return 1;
+	*weighed = port_w_bits(filter->rest > port_w_splat(0.0f));
+	if (__builtin_expect(port_w_bits(filter->first != port_w_splati(filter->first[0])) != 0, 0))
+		return 0;
+	*l += filter->first[0];
+	return 1;
+}
+
+/* Sample the common starting level and blend in its successor for lanes in WEIGHED.
+   Leave the channels scaled for averaging. Return 0 if either read fails. */
+PORT_W_INLINE int PORT_W(sample_flat_levels)(struct port_wide_read const *r, struct port_plan_level const *l,
+	wide_vec const place[2], struct PORT_W(level_filter) const *filter, int weighed, wide_vec out[4],
+	enum port_flat_read flat, int own)
+{
+	wide_vec next[4];
+	int part;
+	if (!PORT_W(flat_level)(r, l, place[0], place[1], filter->linear, filter->linear_bits, out, flat, own))
+		return 0;
+	if (!weighed)
+		return 1;
+	if (!PORT_W(flat_level)(r, l + 1, place[0], place[1], filter->linear, filter->linear_bits, next, flat, own))
+		return 0;
+	for (part = 0; part < 4; part++)
+		if ((own >> part) & 1)
+			out[part] = out[part] + (next[part] - out[part]) * filter->rest;
+	return 1;
+}
+
 /* Sample a flat texture at each lane's mip level and blend in the next
    level where needed. FLAT selects the reader. OWN marks the channels
    to compute before filling in copies and constant alpha.
-   Return 1 with the result in OUT. Return 0 if the caller must retry
-   with PORT_W(sample_of). On failure OUT may change but the counts
-   stay unchanged. */
+   Return 1 with the result in OUT, or 0 if this reader cannot take the
+   span. PORT_W(sample_of) takes any. On failure OUT may change but the
+   counts stay unchanged. */
 static inline __attribute__((always_inline)) int PORT_W(flat_of)(struct port_wide_read const *r,
 	struct port_plan_level const *l, wide_vec u, wide_vec v, wide_vec lod, int live, wide_vec out[4],
 	enum port_flat_read flat, int own)
 {
 	struct PORT_W(level_filter) filter;
-	wide_vec next[4];
-	int weighed, part;
-	if (!PORT_W(choose_filter)(r->sampler, lod, &filter))
-	{
-		if (!PORT_W(flat_level)(r, l, u, v, filter.linear, filter.linear_bits, out, flat, own))
-			return 0;
-		goto scale;
-	}
-	weighed = port_w_bits(filter.rest > port_w_splat(0.0f));
-	if (__builtin_expect(port_w_bits(filter.first != port_w_splati(filter.first[0])) != 0, 0))
+	wide_vec const place[2] = { u, v };
+	int weighed;
+	if (!PORT_W(common_level)(r->sampler, lod, &l, &filter, &weighed))
 		return PORT_W(flat_two)(r, l, u, v, &filter, weighed & live, out, flat);
-	l += filter.first[0];
-	if (!PORT_W(flat_level)(r, l, u, v, filter.linear, filter.linear_bits, out, flat, own))
+	if (!PORT_W(sample_flat_levels)(r, l, place, &filter, weighed, out, flat, own))
 		return 0;
 	if (weighed)
-	{
-		if (!PORT_W(flat_level)(r, l + 1, u, v, filter.linear, filter.linear_bits, next, flat, own))
-			return 0;
-		for (part = 0; part < 4; part++)
-			if ((own >> part) & 1)
-				out[part] = out[part] + (next[part] - out[part]) * filter.rest;
 		r->state->counts->mip_weighed += (unsigned long)__builtin_popcount((unsigned)(weighed & live));
-	}
-scale:
 	PORT_W(flat_end)(r->texture, own, out);
 	return 1;
 }
 
-/* a function a kind: compressed blocks, a swizzled level's texels, rows, a swizzled level's pairs. In the first two,
-   which nearly every texture is, the steps are made for all four parts and for the colors alone too: those then need
-   not ask at each part (SPECIALIZE) */
+#define PORT_PARTS_RGBA 15
+
+/* One reader for each kind of texture: compressed blocks, a swizzled level's texels, rows, a swizzled level's pairs. Nearly
+   every texture is of the first two. Their readers (SPECIALIZE) have the steps once more for a texture with all four
+   channels of its own and for one with the three colors, so that the compiler can leave out the question at each channel. */
 #define PORT_WIDE_FLAT(name, flat, specialize) \
 	static __attribute__((noinline)) int name(struct port_wide_read const *r, struct port_plan_level const *l, \
 		wide_vec u, wide_vec v, wide_vec lod, int live, wide_vec out[4]) \
 	{ \
 		int const own = r->texture->own; \
-		if (specialize && own == 15) \
-			return PORT_W(flat_of)(r, l, u, v, lod, live, out, flat, 15); \
-		if (specialize && own == 7) \
-			return PORT_W(flat_of)(r, l, u, v, lod, live, out, flat, 7); \
+		if (specialize && own == PORT_PARTS_RGBA) \
+			return PORT_W(flat_of)(r, l, u, v, lod, live, out, flat, PORT_PARTS_RGBA); \
+		if (specialize && own == PORT_PARTS_RGB) \
+			return PORT_W(flat_of)(r, l, u, v, lod, live, out, flat, PORT_PARTS_RGB); \
 		return PORT_W(flat_of)(r, l, u, v, lod, live, out, flat, own); \
 	}
 PORT_WIDE_FLAT(PORT_W(flat_blocks), PORT_FLAT_BLOCKS, 1)
@@ -362,6 +394,11 @@ PORT_WIDE_FLAT(PORT_W(flat_swizzled), PORT_FLAT_SWIZZLED, 1)
 PORT_WIDE_FLAT(PORT_W(flat_rows), PORT_FLAT_ROWS, 0)
 PORT_WIDE_FLAT(PORT_W(flat_pairs), PORT_FLAT_PAIRS, 0)
 #undef PORT_WIDE_FLAT
+
+/* Sample a flat texture or one cube face, whose levels start at L, with the
+   reader for its kind. Return 1 with the result in OUT, or 0 if the lanes
+   need the general reader. The caller first checks that the texture's FLAT
+   is not PORT_FLAT_NONE. */
 
 static inline __attribute__((always_inline)) int PORT_W(flat)(struct port_wide_read const *r,
 	struct port_plan_level const *l, wide_vec u, wide_vec v, wide_vec lod, int live, wide_vec out[4])
@@ -382,42 +419,31 @@ static inline __attribute__((always_inline)) int PORT_W(flat)(struct port_wide_r
    read fails. PORT_W(spread) then handles one sample at a time. */
 static inline __attribute__((always_inline)) int PORT_W(flat_spread_of)(struct port_wide_read const *r,
 	wide_vec const place[2], wide_vec const *level, wide_vec const how[3], int live, wide_vec out[4],
-	enum port_flat_read flat, int own)
+	enum port_flat_read flat)
 {
 	struct port_plan_texture const *t = r->texture;
 	struct port_plan_level const *l = t->level;
+	int const own = t->own;
 	wide_vec const none = port_w_splat(0.0f);
 	struct PORT_W(level_filter) filter;
-	wide_vec read[4], next[4], first[4], sum[4], over;
+	wide_vec read[4], first[4], sum[4], over;
 	wide_ivec count = (wide_ivec)how[0], on = port_w_splati(-1);
-	int weighed = 0, part, i;
+	int weighed, part, i;
 	unsigned long counted = 0;
-	if (PORT_W(choose_filter)(r->sampler, *level, &filter))
-	{
-		if (port_w_bits(filter.first != port_w_splati(filter.first[0])))
-			return 0;
-		weighed = port_w_bits(filter.rest > none);
-		l += filter.first[0];
-	}
+	if (!PORT_W(common_level)(r->sampler, *level, &l, &filter, &weighed))
+		return 0;
 	for (i = 0; i < (int)t->most; i++)
 	{
-		wide_vec along, u, v;
+		wide_vec along, at[2];
 		if (i && !port_w_bits(on = count > port_w_splati(i)))
 			break;
 		along = PORT_W(spread_pick)(port_spread_at[i], count);
-		u = place[0] + how[1] * along;
-		v = place[1] + how[2] * along;
-		if (!PORT_W(flat_level)(r, l, u, v, filter.linear, filter.linear_bits, read, flat, own))
+		at[0] = place[0] + how[1] * along;
+		at[1] = place[1] + how[2] * along;
+		if (!PORT_W(sample_flat_levels)(r, l, at, &filter, weighed, read, flat, own))
 			return 0;
 		if (weighed)
-		{
-			if (!PORT_W(flat_level)(r, l + 1, u, v, filter.linear, filter.linear_bits, next, flat, own))
-				return 0;
-			for (part = 0; part < 4; part++)
-				if ((own >> part) & 1)
-					read[part] = read[part] + (next[part] - read[part]) * filter.rest;
 			counted += (unsigned long)__builtin_popcount((unsigned)(weighed & live & port_w_bits(on)));
-		}
 		for (part = 0; part < 4; part++)
 			if ((own >> part) & 1)
 			{
@@ -443,13 +469,18 @@ static inline __attribute__((always_inline)) int PORT_W(flat_spread_of)(struct p
 	static __attribute__((noinline)) int name(struct port_wide_read const *r, wide_vec const place[2], \
 		wide_vec const *level, wide_vec const how[3], int live, wide_vec out[4]) \
 	{ \
-		return PORT_W(flat_spread_of)(r, place, level, how, live, out, flat, r->texture->own); \
+		return PORT_W(flat_spread_of)(r, place, level, how, live, out, flat); \
 	}
 PORT_WIDE_SPREAD(PORT_W(flat_spread_blocks), PORT_FLAT_BLOCKS)
 PORT_WIDE_SPREAD(PORT_W(flat_spread_swizzled), PORT_FLAT_SWIZZLED)
 PORT_WIDE_SPREAD(PORT_W(flat_spread_rows), PORT_FLAT_ROWS)
 PORT_WIDE_SPREAD(PORT_W(flat_spread_pairs), PORT_FLAT_PAIRS)
 #undef PORT_WIDE_SPREAD
+
+/* Average several samples a pixel, as PORT_W(flat_spread_of) does, with the
+   reader for the texture's kind. Return 1 with the result in OUT, or 0 if
+   the lanes need PORT_W(spread)'s single samples. The caller first checks
+   that the texture's FLAT is not PORT_FLAT_NONE. */
 
 static inline __attribute__((always_inline)) int PORT_W(flat_spread)(struct port_wide_read const *r,
 	wide_vec const place[2], wide_vec const *level, wide_vec const how[3], int live, wide_vec out[4])

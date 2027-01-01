@@ -6,18 +6,19 @@ from itertools import chain
 
 from driver import watches
 from driver.conditions import At, StepKey, device_value
-from driver.geometry import box, centre, flat, inside, unit_inside
+from driver.geometry import box, center, flat, inside, unit_inside
 from driver.later_rides import OFFER
 from driver.level_changes import KEPT
-from driver.levels import later
+from driver.levels import later, level_of, volume_number
 from driver.look import LET_GO
 
 # ticks inside a volume before its wait counts as passed: a script asks once a second by default
 INSIDE = 45
 VOLUME_STEP_TICKS = 12      # of a push toward a volume's center, down from what stands under its top
-SHIP, SHIP_GOAL = 86, 6031  # the ninth level's first ship, and the goal behind its ride
+SHIP, SHIP_GOAL = 86, 6031  # the first ship on level 9 and the first goal after the ride
 BEGINS_ANEW = ("again", "lost", "dropped")              # conditions after which a wait goes back to its first step
-WITH_PLACE = ("use", "stand", "fall", "leap", "spring", "board", "aboard", "take", "fly", "land")
+# the steps that name a target after their action: a place, a route, objects or squads ("wait" and "hold" name none)
+WITH_PLACE = ("use", "stand", "keep", "fall", "leap", "spring", "board", "aboard", "take", "fly", "land")
 EXACT = ("use", "fall", "leap", "spring")               # steps that lead to one place exactly
 
 
@@ -59,7 +60,7 @@ class LaterPlay:
         for k in [k for k in s if k not in KEPT]:
             del s[k]
         i = level["goals"].index(goal) if goal in level["goals"] else 0
-        s.update({"level": level["thousand"] // 1000 + 3, "later": count, "play": seconds, "max_tick": tick, "goal": i,
+        s.update({"level": level_of(level["thousand"]), "later": count, "play": seconds, "max_tick": tick, "goal": i,
                   "passed": [(g, 0) for g in level["goals"][:i]], "fixed": None, "start_facing_settled": True, "moved_once": True,
                   "origin": (0.0, 0.0, 0.0), "start_facing": 0.0, "planner": planner})
         self.send(["+0 stick left 0 0", "+0 stick right 0 0"])
@@ -123,8 +124,8 @@ class LaterPlay:
                 self.log("t%d: device %d at %.2f" % (tick, n, v))
 
     def tell_scripts(self, tick, scripts):
-        """Which of the level's scripts run, in s["later_threads"], and to the log what began and ended: that is how
-        far the level has come."""
+        """Record scripts with frames in s["later_threads"] and log which began and ended.
+        Keep the previous readings if the thread list is missing or empty."""
         s = self.s
         was = s.setdefault("later_threads", {})
         _, running = scripts or (None, None)
@@ -139,7 +140,9 @@ class LaterPlay:
     # ---- one goal
 
     def later_walk(self, seconds, tick, reads, pos, fw, goal):
-        """One sample's work toward a goal of these levels, once no fight and no low shield keeps the unit."""
+        """Advance the current goal by one sample on levels eight through fifteen.
+        On foot, the driver checks for a fight or a low shield first. For take, fly and land,
+        later_air calls this method before those checks if the unit is in the pilot's seat."""
         if str(goal).startswith("over"):
             self.level_over(seconds, tick, goal)
         elif goal == SHIP_GOAL and (device_value(reads, SHIP) or 0.0) > 0.5:
@@ -175,11 +178,12 @@ class LaterPlay:
 
     def to_volume(self, seconds, tick, reads, pos, fw, goal):
         """Walk to the goal's volume and stay inside for INSIDE ticks.
-        The last volume before the level ends and those marked "at once" count on entry.
-        While a scene plays, the scene itself completes the last volume. For other volumes,
+        A volume immediately before the end goal and those marked "at once" count on entry.
+        While a scene plays, the scene itself completes a volume immediately before the end goal. For other volumes,
         stop any active route and wait. Outside a scene, an unread volume counts as passed."""
         s, level = self.s, self.later_level()
-        last, at_once, volume = goal == level["goals"][-2], goal in level.get("at once", ()), box(reads, goal % 1000)
+        last, at_once, number = goal == level["goals"][-2], goal in level.get("at once", ()), volume_number(goal)
+        volume = box(reads, number)
         if at_once and self.taken_away(seconds, tick, pos, goal, volume):
             return
         if self.scene_plays(reads):
@@ -193,11 +197,11 @@ class LaterPlay:
             self.passed(seconds, tick, pos, "volume not read")
         elif not inside(pos, volume):
             s["inside_since"] = None
-            self.later_go(seconds, tick, reads, pos, fw, goal, {"volume": goal % 1000})
+            self.later_go(seconds, tick, reads, pos, fw, goal, {"volume": number})
         elif not unit_inside(pos, volume):
             # (it stands on something just under the volume's top: down from that, and on)
             s["inside_since"] = None
-            self.step_to(pos, fw, centre(volume), VOLUME_STEP_TICKS, tick)
+            self.step_to(pos, fw, center(volume), VOLUME_STEP_TICKS, tick)
         else:
             if s.get("inside_since") is None or s["inside_since"] > tick:
                 s["inside_since"] = tick
@@ -214,7 +218,7 @@ class LaterPlay:
         was_goal, was_tick, was_at = self.s.get("at_once") or (None, tick, pos)
         self.s["at_once"] = goal, tick, pos
         if was_goal != goal or not 0 < tick - was_tick < 90 or math.dist(was_at, pos) <= 6.0 or not volume or \
-                flat(was_at, centre(volume)) >= max(volume.extent[:2]):
+                flat(was_at, center(volume)) >= max(volume.extent[:2]):
             return False
         self.passed(seconds, tick, pos, "its scene has put the unit %.0f away" % math.dist(was_at, pos))
         return True
@@ -222,13 +226,10 @@ class LaterPlay:
     # ---- the steps of a wait
 
     def step_now(self, goal, tick):
-        """The step a wait is at, as (its index, since when). After a set back the waits begin again, as does one
-        whose step is past the end of its list after the files are loaded again."""
-        s, at = self.s, self.s.setdefault("later_step", {})
-        if s.get("step_tick", tick) > tick + 50:
-            at.clear()
-            self.forget(("stepped_at", "used_at", "leapt_at", "later_hop"))
-        s["step_tick"] = tick
+        """The step a wait is at, as (its index, since when): the first, since now, where the goal has none yet. A wait
+        begins again if its step is past the end of its list after the files are loaded again. A set back begins them all
+        again (set_backs.LATER_MARKS)."""
+        at = self.s.setdefault("later_step", {})
         n, since = at.get(goal, (0, tick + 1))
         if since > tick or n >= len(self.later_level()["waits"][goal]):
             at[goal] = (0, tick)
@@ -247,6 +248,7 @@ class LaterPlay:
         if self.step_ends(seconds, tick, pos, goal, conditions, At(tick, reads, pos, since)):
             return
         if what == "use":
+            # (a control with a known front, right after a fall or another use, rides on the lift plate under the unit)
             on_plate = bool(front and n and steps[n - 1][0] in ("fall", "use"))
             self.use_control(seconds, tick, reads, pos, fw, StepKey(goal, n), about, front, on_plate)
         elif what == "fall":
@@ -257,6 +259,8 @@ class LaterPlay:
             self.later_spring(seconds, tick, reads, pos, fw, goal, about, front, edge)
         elif what == "stand":
             self.stand_near(seconds, tick, reads, pos, fw, StepKey(goal, n), about)
+        elif what == "keep":
+            self.keep_to(seconds, tick, reads, pos, fw, goal, about)
         elif what == "board":
             self.later_board(seconds, tick, reads, pos, fw, about)
         elif what == "aboard":
@@ -286,13 +290,14 @@ class LaterPlay:
         self.later_stop()
         s.pop("later_way", None)
         if name == "afoot":
-            s["other_car"] = None           # (the wingman's vehicle is done with too, once that one is out of it)
+            s["other_car"] = None           # (forget the wingman's vehicle when the first player counts as on foot)
         if name in BEGINS_ANEW:
             s["later_step"][goal] = (0, tick)
         elif n + 1 < len(steps):
             s["later_step"][goal] = (n + 1, tick)
         else:
             s["later_step"].pop(goal)
+            # (the last step of a later.plug: its piston can bring the unit up again, see carried_up)
             if steps[n][0] == "fall" and name == "below" and conditions[-1][0] == "again":
                 s["later_shaft"] = (goal, steps[n][1], tick)
             self.passed(seconds, tick, pos, why)
@@ -329,7 +334,8 @@ class LaterPlay:
         return str(self.goal).startswith("over") or self.step_name() == "board"
 
     def step_name(self):
-        """What the step that the goal's wait is at does, or None where the goal is none."""
+        """Return the action of the step that the goal's wait is at ("use", "board" and so on), or None where the goal
+        has no wait."""
         goal, level = self.goal, self.later_level()
         steps = level["waits"].get(goal) if level and isinstance(goal, str) else None
         n, _ = self.s.get("later_step", {}).get(goal, (0, 0))

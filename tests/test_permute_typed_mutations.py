@@ -1,5 +1,9 @@
 """Check type-aware C++ rewrites against the declarations in permute_samples.HEADER.
 
+Start with CASES for examples. test_typed_mutation_gives_the_intended_rewrites
+compares the distinct results over 40 seeds with each case's expected set.
+See test_typed_mutations_leave_alone_what_they_must for rewrites to decline.
+
 Run with pytest tests/test_permute_typed_mutations.py. Only the final syntax
 check needs the Xbox SDK. The first two tests exercise the default mutation
 selection, which uses the untyped mutations.
@@ -13,8 +17,11 @@ from matching.permute import context, helpers, mutations, typed_mutations
 from permute_samples import HEADER, PARAMS, body, outputs, parses, rng, sample_context
 
 
-def test_mutate_favours_the_edits_that_worked_before():
-    """Argument swaps have weight 6. Require them in over a quarter of 300 single-edit trials."""
+def test_mutate_favors_the_edits_that_worked_before():
+    """Check that mutate frequently picks the heavily weighted argument swap.
+
+    The swap has weight 6. Require it in over a quarter of 300 single-edit trials.
+    """
     body = '\n\tlong a = 1;\n\tlong b = 2;\n\tx = a + b;\n\tf(a, b);\n'
     firsts = [typed_mutations.mutate(body, random.Random(s), count=1) for s in range(300)]
     swapped = sum(1 for out in firsts if out is not None and 'f(b, a);' in out)
@@ -81,7 +88,7 @@ CASES = [
     (typed_mutations.mut_volatile_local, '\n\tlong a = index;\n\ts_point *p = thing->point;\n\treturn a + p->x;\n',
      {'\n\tvolatile long a = index;\n\ts_point *p = thing->point;\n\treturn a + p->x;\n',
       '\n\tlong a = index;\n\ts_point *volatile p = thing->point;\n\treturn a + p->x;\n'}),
-    # the local's own qualifier comes off; what a pointer points to stays volatile (mut_volatile_pointer's)
+    # Remove volatile from the local itself. Leave the pointed-to type for mut_volatile_pointer.
     (typed_mutations.mut_volatile_local, '\n\tvolatile long a = index;\n\ts_point volatile *volatile p = 0;\n\treturn a;\n',
      {'\n\tlong a = index;\n\ts_point volatile *volatile p = 0;\n\treturn a;\n',
       '\n\tvolatile long a = index;\n\ts_point volatile *p = 0;\n\treturn a;\n'}),
@@ -107,12 +114,12 @@ CASES = [
      {'\n\treturn ((bool)((((s_thing *)thing)->flags & ((word)4)) != 0));\n'}),
     # an unused parameter whose argument is a name: nothing is lost
     (helpers.mut_inline_helper, '\n\treturn first(index, count);\n', {'\n\treturn ((long)(((long)index)));\n'}),
-    # a PRIVATE helper (file-local, defined empty) is inlined too
+    # a PRIVATE helper (intended for use in its own file, with PRIVATE defined empty) is inlined too
     (helpers.mut_inline_helper, '\n\treturn halved(index);\n', {'\n\treturn ((real)(((real)index) * 0.5f));\n'}),
     # 'v>limit' reads limit (once), though '>' comes right before it
     (helpers.mut_inline_helper, '\n\treturn above(index, helper(index, count));\n',
      {'\n\treturn ((bool)(((long)index)>((long)(helper(index, count)))));\n'}),
-    # a pointer alias of a parameter, read through '*'; a reference to a field; a pointer to a field, passed on
+    # pointer aliases of parameters and fields, read through '*', and a reference to an element of a field's array
     (typed_mutations.mut_remove_alias, '\n\tlong const *reference = &index;\n\tif (*reference != NONE)\n\t\treturn helper(*reference, count);\n\treturn 0;\n',
      {'\n\tif (index != NONE)\n\t\treturn helper(index, count);\n\treturn 0;\n'}),
     (typed_mutations.mut_remove_alias, '\n\ts_thing *const *reference = &thing;\n\treturn helper((*reference)->value, count);\n',
@@ -150,6 +157,8 @@ CASES = [
     (typed_mutations.mut_narrow_scope, '\n\tlong total = 0;\n\tif (thing)\n\t{\n\t\ttotal = thing->value;\n\t\tindex = total;\n'
      '\t}\n\treturn index;\n',
      {'\n\tif (thing)\n\t{\n\t\tlong total = 0;\n\t\ttotal = thing->value;\n\t\tindex = total;\n\t}\n\treturn index;\n'}),
+    (typed_mutations.mut_narrow_scope, '\n\tlong x = 0;\n\tif (thing) { use(x); }\n',
+     {'\n\tif (thing) { long x = 0; use(x); }\n'}),
 ]
 
 
@@ -172,12 +181,12 @@ def test_do_while_round_trip():
 
 def test_typed_mutations_leave_alone_what_they_must():
     ctx = sample_context()
-    # reads the field the other writes; two calls; pairs mut_reorder already takes
+    # Skip dependent field accesses, pairs of calls and declarations handled by mut_reorder.
     assert typed_mutations.mut_reorder_fields('\n\tthing->value = 0;\n\tindex = thing->value;\n', rng(), ctx) is None
     assert typed_mutations.mut_reorder_fields('\n\tstore(thing->value, true);\n\tstore(thing->value, false);\n', rng(),
                                       ctx) is None
     assert typed_mutations.mut_reorder_fields('\n\tlong a = 1;\n\tlong b = 2;\n', rng(), ctx) is None
-    # the middle statement reads what the first writes, so neither end can pass it; two calls
+    # Neither assignment can move past the read. The next case keeps two calls in order.
     assert typed_mutations.mut_move_statement('\n\tindex = 1;\n\tthing->value = index;\n\tindex = 2;\n', rng(), ctx) is None
     assert typed_mutations.mut_move_statement('\n\tstore(index, true);\n\tthing->value = 0;\n\tstore(index, false);\n', rng(),
                                       ctx) is None
@@ -201,7 +210,7 @@ def test_typed_mutations_leave_alone_what_they_must():
     # a's address is taken, so only p can be volatile
     assert typed_mutations.mut_volatile_local('\n\tlong a = 0;\n\tlong *p = &a;\n', rng(), ctx) == \
         '\n\tlong a = 0;\n\tlong *volatile p = &a;\n'
-    # a local read once is the inline mutations' business
+    # Leave a local read only once to the inlining mutations.
     assert typed_mutations.mut_uncache_field('\n\tword flags = thing->flags;\n\treturn flags;\n', rng(), ctx) is None
     # one exit already; the last return is a local (mut_early_return's case); a void function
     assert typed_mutations.mut_single_exit('\n\treturn index + 2;\n', rng(), ctx) is None
@@ -236,6 +245,28 @@ def test_typed_mutations_leave_alone_what_they_must():
     assert typed_mutations.mut_remove_alias('\n\tlong const &value = thing->count;\n\treturn value;\n', rng(), ctx) is None
     assert typed_mutations.mut_remove_alias('\n\t{\n\t\tlong *v = &index;\n\t\tstore(*v, 1);\n\t}\n\tlong *v = &thing->value;\n'
                                     '\treturn *v;\n', rng(), ctx) is None
+
+
+def test_removing_an_alias_preserves_the_address_it_captured():
+    ctx = sample_context()
+    remove_alias = typed_mutations.mut_remove_alias
+    # The loop changes thing before the next iteration.
+    loop = ('\n\tlong *value = &thing->value;\n\twhile (count--)\n\t{\n'
+            '\t\tstore(*value, true);\n\t\tthing = g_thing;\n\t}\n\treturn 0;\n')
+    assert remove_alias(loop, rng(), ctx) is None
+
+    # The earlier pointer can go, but writing through it changes the index used to capture value.
+    taken = '\n\tlong *at = &index;\n\tlong *value = &thing->point[index].x;\n\t*at = 0;\n\treturn *value;\n'
+    variants = outputs(remove_alias, taken)
+    assert variants and all('long *value' in out for out in variants)
+
+    for index in ('index++', 'helper(index, 0)'):
+        body = f'\n\tlong *value = &thing->point[{index}].x;\n\tstore(*value, true);\n\treturn *value;\n'
+        assert remove_alias(body, rng(), ctx) is None
+    unbraced = '\n\tif (index)\n\t\tlong *value = &thing->value;\n\treturn *value;\n'
+    commented = '\n\tlong *value = &thing->value;\n\t// value: the count\n\treturn *value;\n'
+    assert remove_alias(unbraced, rng(), ctx) is None
+    assert remove_alias(commented, rng(), ctx) is None
 
 
 def test_a_declaration_in_a_switch_gets_braces():

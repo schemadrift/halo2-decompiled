@@ -1,9 +1,9 @@
 """The host tests of the drawing: C programs in host/, built with the drawing's files and run in several forms at once."""
 import collections
+import concurrent.futures
 import os
 import re
 import subprocess
-import threading
 
 from measure.folders import HOST as SOURCES
 from measure.folders import ROOT
@@ -14,15 +14,15 @@ GRAPHICS = os.path.join(ROOT, "port", "graphics")
 DRAWING_FILES = ["graphics_%s.c" % name for name in (
     "triangles", "triangles_cut", "triangles_named", "planes", "raster", "raster_plain", "raster_list", "raster_hidden",
     "queue", "queue_triangles", "queue_state", "queue_rows", "queue_visibility", "bands", "meets", "threads", "census",
-    "pixel", "samplers", "texel_reads", "pixel_colour", "plan", "plan_colour", "plan_levels", "plan_unchanged", "wide",
+    "pixel", "samplers", "texel_reads", "pixel_colors", "plan", "plan_color", "plan_levels", "plan_unchanged", "wide",
     "combiners", "combiners_eight", "kept", "texels")]
 # and the one of the device's other files that it takes a hash from
 SHARED_FILES = ["graphics_files.c"]
-# what three of those files take in: the steps for several pixels at once, the wide file's texels and passes, and the
+# what six of those files take in: the steps for several pixels at once, the wide file's texels and passes, and the
 # ways a color program for eight is written and kept
 DRAWING_LANES = ["graphics_%s.h" % name for name in (
     "raster_lanes", "raster_lanes_finish", "raster_lanes_spans", "pixel_lanes", "pixel_lanes_reads", "pixel_lanes_flat",
-    "pixel_lanes_levels", "pixel_lanes_dots", "pixel_lanes_passes", "wide_texels", "wide_passes",
+    "pixel_lanes_levels", "pixel_lanes_dots", "pixel_lanes_dark", "pixel_lanes_passes", "wide_texels", "wide_passes",
     "combiners_eight_code", "combiners_eight_list", "combiners_eight_kept")]
 STAND_INS = "stand_ins.c"       # in place of the rest of the port
 CFLAGS = ["-std=c99", "-w", "-D_FILE_OFFSET_BITS=64", "-D_TIME_BITS=64", "-ffunction-sections", "-fdata-sections",
@@ -30,7 +30,7 @@ CFLAGS = ["-std=c99", "-w", "-D_FILE_OFFSET_BITS=64", "-D_TIME_BITS=64", "-ffunc
 ARM_HEADERS = "/usr/aarch64-linux-gnu/include"
 ARM_FILES = os.path.join(ROOT, "port", "compat", "not_x86")
 
-Host = collections.namedtuple("Host", "name cc link start settings")      # how a test is built and started
+Host = collections.namedtuple("Host", "name cc link start settings")      # how a test is built and started; start(number) gives the words before the program of that run
 Run = collections.namedtuple("Run", "form code line numbers text")        # one run: its last line beginning with the test's name, and the numbers in it
 
 
@@ -52,7 +52,12 @@ ARM = Host("arm", ["clang", "--target=aarch64-linux-gnu", "-O2", "-fsigned-char"
            ["clang", "--target=aarch64-linux-gnu", "-fuse-ld=lld", "-no-pie"], emulated, {"HALO2_PORT_RASTER_THREADS": "4"})
 CHOSEN = [PC]                   # the host the tests are for
 
-# the drawing's settings by the words the checks use
+# the drawing's settings by the words the checks use (port/docs/settings.md has each setting). Columns are pixels of a
+# row worked out at once. "by halves": eight as two groups of four if supported, otherwise four.
+# "one": walk one column at a time. The plain walk can still shade four pixels together.
+# "each band both ways": draw each eligible band with the plain walk and then the wide walk, and compare the two.
+# It skips the comparison if it cannot save the rows. "no level kept":
+# texture levels are not kept unpacked.
 FORMS = {
     "as set": {},
     "eight or four columns at a time": {"HALO2_PORT_PIXEL_WIDE": "1"},
@@ -68,7 +73,8 @@ FORMS = {
     "every second row": {"HALO2_PORT_RASTER_HALF": "1"},
     "every second row and column": {"HALO2_PORT_RASTER_HALF": "2"},
 }
-OBJECTS, OBJECTS_LOCK = {}, threading.Lock()        # {host: (the drawing's objects, what the compiler said)}
+JOBS = 8
+OBJECTS = {}        # {host: (the drawing's objects, what the compiler said)}
 
 
 def lacks_arm():
@@ -79,20 +85,23 @@ def lacks_arm():
 
 
 def compile_all(host, sources, folder, words=()):
-    """SOURCES compiled at once into FOLDER: (their objects, what the compiler said)."""
+    """Compile up to JOBS files at once. Return objects and diagnostics in source order."""
+    def compile_one(source, obj):
+        return subprocess.run(host.cc + CFLAGS + list(words) + ["-c", source, "-o", obj],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True).stderr
+
     objects = [os.path.join(folder, os.path.basename(source)[:-2] + ".o") for source in sources]
-    going = [subprocess.Popen(host.cc + CFLAGS + list(words) + ["-c", source, "-o", built], stdout=subprocess.DEVNULL,
-                              stderr=subprocess.PIPE, text=True) for source, built in zip(sources, objects)]
-    return objects, "".join(p.communicate()[1] for p in going)
+    with concurrent.futures.ThreadPoolExecutor(JOBS) as pool:
+        return objects, "".join(pool.map(compile_one, sources, objects))
 
 
 def drawing_objects(host):
     """Return the object paths and compiler messages for the drawing files and stand-ins.
     Compile each file once per host. Tests link the objects they need."""
-    with OBJECTS_LOCK:
-        if host.name not in OBJECTS:
-            OBJECTS[host.name] = compile_all(host, [os.path.join(GRAPHICS, name) for name in DRAWING_FILES + SHARED_FILES] +
-                                             [os.path.join(SOURCES, STAND_INS)], scratch("objects-" + host.name))
+    if host.name not in OBJECTS:
+        sources = [os.path.join(GRAPHICS, name) for name in DRAWING_FILES + SHARED_FILES]
+        sources.append(os.path.join(SOURCES, STAND_INS))
+        OBJECTS[host.name] = compile_all(host, sources, scratch("objects-" + host.name))
     return OBJECTS[host.name]
 
 
@@ -132,33 +141,36 @@ def host_test(what, source, forms, name=None, words=(), host=None, without=()):
     if not os.path.exists(program):
         check(what + ": the test builds", False, said[-300:] or "no program")
         return []
-    going = []
-    for number, (*arguments, form) in enumerate(forms):
+
+    def run_form(numbered):
+        number, (*arguments, form) = numbered
         label, settings = (form, FORMS[form]) if isinstance(form, str) else form
-        going.append((label, subprocess.Popen(
-            host.start(number) + [program] + [str(x) for x in arguments], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, env=dict(os.environ, **dict(host.settings, **settings)))))
-    runs = []
-    for label, p in going:
-        text = p.communicate()[0]
-        line = next((line for line in reversed(text.splitlines()) if line.startswith(title + ":")), "")
-        runs.append(Run(label, p.returncode, line, numbers_in(line), text))
-    return runs
+        p = subprocess.run(host.start(number) + [program] + [str(x) for x in arguments],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                           env={**os.environ, **host.settings, **settings})
+        line = next((line for line in reversed(p.stdout.splitlines()) if line.startswith(title + ":")), "")
+        return Run(label, p.returncode, line, numbers_in(line), p.stdout)
+
+    with concurrent.futures.ThreadPoolExecutor(JOBS) as pool:
+        return list(pool.map(run_form, enumerate(forms)))
 
 
 def compared_wrong(run):
-    """What the drawing said of its own comparison, which the test's last line does not count: the line that tells of a
-    difference, or that a form that draws each band both ways compared none. Empty when all is right."""
+    """Return what was wrong with the drawing's own comparison in a run, or an empty string.
+    That is its last line that tells of a difference, or "no band was compared" for a form that draws each band both
+    ways. The test's own last line does not count these."""
     compared = [line for line in run.text.splitlines() if re.match(r"graphics: .* \d+ different\b", line)]
-    differ = [line for line in compared if not re.search(r" 0 different\b", line)]
+    # A pixel plan reports differences before packing and again for the packed bytes.
+    differ = [line for line in compared if re.search(r" [1-9]\d* different\b", line)]
     if not differ and "each band both ways" in run.form and not any("bands drawn both ways" in line for line in compared):
         return "no band was compared"
     return "".join(differ[-1:])
 
 
 def right(runs, begins, size=None):
-    """(whether every run drew all right, those that did not): its exit, a line that BEGINS so after the test's name,
-    with SIZE numbers in it when given, none wrong, and no difference in the drawing's own comparison."""
+    """Return (whether every run drew all right, the text of those that did not).
+    A run is right when it exits with 0, its line goes on with BEGINS after the test's name and says 0 wrong, the line
+    has SIZE numbers if SIZE is given, and compared_wrong finds nothing."""
     bad = ["%s: %s" % (r.form, compared_wrong(r) or r.line) for r in runs if r.code != 0 or " 0 wrong" not in r.line or
            not r.line.partition(": ")[2].startswith(begins) or (size and len(r.numbers) != size) or compared_wrong(r)]
     return not bad, "; ".join(bad)

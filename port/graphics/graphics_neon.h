@@ -5,7 +5,7 @@
    supplies the common ones in C. This header supplies the SSE4.1 operations
    that graphics_halves.h needs and replaces some lane-by-lane operations
    with NEON instructions. The same code processes eight pixels in two
-   groups of four on 64-bit ARM and on PCs without AVX2.
+   groups of four on 64-bit ARM and on PCs with SSE4.1 but without AVX2.
 
    For the inputs the renderer uses, the results match x86 bit for bit
    except for the sign of a NaN produced by an operation. The renderer
@@ -20,6 +20,10 @@
 
 #include <arm_neon.h>
 
+/* Define the 256-bit vectors that graphics_halves.h splits into two
+   128-bit halves. Each half holds four floats or two doubles. The
+   integer operations determine the size of each integer lane.
+   On a PC the compiler's own headers supply these types. */
 typedef float __m256 __attribute__((__vector_size__(32), __aligned__(32), __may_alias__));
 typedef double __m256d __attribute__((__vector_size__(32), __aligned__(32), __may_alias__));
 typedef long long __m256i __attribute__((__vector_size__(32), __aligned__(32), __may_alias__));
@@ -56,7 +60,7 @@ PORT_NEON __m128i port_neon_max_epi32(__m128i a, __m128i b) { return (__m128i)vm
 PORT_NEON __m128i port_neon_set1_epi8(int x) { return (__m128i)vdupq_n_u8((unsigned char)x); }
 PORT_NEON __m128i port_neon_add_epi8(__m128i a, __m128i b) { return (__m128i)vaddq_u8((uint8x16_t)a, (uint8x16_t)b); }
 PORT_NEON __m128i port_neon_sub_epi8(__m128i a, __m128i b) { return (__m128i)vsubq_u8((uint8x16_t)a, (uint8x16_t)b); }
-/* the products of two neighbours, added */
+/* the products of two neighbors, added */
 PORT_NEON __m128i port_neon_madd_epi16(__m128i a, __m128i b)
 {
 	return (__m128i)vpaddq_s32(vmull_s16(vget_low_s16((int16x8_t)a), vget_low_s16((int16x8_t)b)),

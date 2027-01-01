@@ -1,6 +1,7 @@
-/* Case-insensitive comparisons fold only ASCII capitals. On ELF
-   supply the wide string functions too, since the game uses 16-bit
-   characters and the host uses 32.
+/* Supply Microsoft's case-insensitive string comparisons. They fold
+   only ASCII capitals. On ELF supply the wide string and character
+   functions too, since the game uses 16-bit characters and the host
+   uses 32.
    Part of msvc_runtime.c. */
 
 static unsigned int port_lower(unsigned int c)
@@ -96,7 +97,7 @@ unsigned short port_towlower(unsigned short c)
 
 int port_iswspace(unsigned short c)
 {
-	return c == ' ' || (c >= 0x09 && c <= 0x0d);
+	return c == ' ' || (c >= '\t' && c <= '\r');
 }
 
 /* Return true for ASCII digits and letters and for the virtual

@@ -87,8 +87,9 @@ def reach_rows(commands, out, jobs):
 
 
 def game_address(name):
-    """(a global's plain name, where the console's image has it) from its name in an object, or None (inside.py,
-    address_said)."""
+    """Return (plain name, address in the console's image) for a global's name in an object, or None.
+    In a name with a word before the number the number may be no address. Such a name gives None unless
+    config/globals.csv lists it (inside.py, address_said)."""
     m = re.match(r"\?(g_\w+)@@", name)
     said = inside.address_said(m.group(1)) if m else None
     return (m.group(1), said[1]) if said and not said[0] else None
@@ -97,7 +98,7 @@ def game_address(name):
 def after_global(dsyms, name, size, reached):
     """Compare the globals in the accessed range with their offsets in the console game.
     A negative reached counts back from the start. Otherwise the range runs from size up to reached.
-    Return (match, description). A match requires at least one neighbour and the original offset for each.
+    Return (match, description). A match requires at least one neighbor and the original offset for each.
     dsyms contains (address, size, object symbol) tuples from the linked image."""
     here = [a for a, _, n in dsyms if n == name]
     own = game_address(name)
@@ -128,8 +129,8 @@ def reach_demangled(rows):
 
 
 # What --reach has found before, each with why it is or is not a fault (port/link/docs/checks.md, "Variables shorter
-# than their use"). reach.tsv is marked by it, and port/link/link_test.py fails on a variable it lacks or one reached
-# farther.
+# than their use"). reach.tsv is marked by it, and port/link/link_test.py checks the game's files alone for variables
+# it lacks or ones reached farther. Either fails the test.
 REACH_KNOWN_FILE = "port/link/reach_known.tsv"
 
 
@@ -220,7 +221,7 @@ def list_reach(link):
         unconfirmed += not same
         seen[(raw.kind == "global", raw.access)] += 1
         listed.append(row + (("as in the game: " if same and after else "") + after, word))
-    link.list("reach.tsv", ReachRow._fields + ("after it in the image", "in the known list"), listed)
+    link.write_list("reach.tsv", ReachRow._fields + ("after it in the image", "in the known list"), listed)
     link.tell("loops", "variables reached past their end through their address: locals and by-value parameters %d written, %d "
               "read; globals %d written, %d read, %d of these %d not shown to have the game's variables after them (reach.tsv; "
               "%s); %s" % (
@@ -239,7 +240,7 @@ def list_loops(link):
         link.tell("loops", "loops: not listed (%s)" % why_not)
         return None
     plain, kinds = demangle_all(set(r[2] for r in rows)), collections.Counter(r[0] for r in rows)
-    link.list("loops.tsv", ("kind", "file", "function", "mangled", "at", "instructions", "listing"), (
+    link.write_list("loops.tsv", ("kind", "file", "function", "mangled", "at", "instructions", "listing"), (
         (kind, source, plain.get(name, name), name, at, n, text) for kind, source, name, at, n, text in rows))
     link.tell("loops", "loops with no call that end only by another thread's write: %d; that nothing ends: %d (loops.tsv)" % (
         kinds["wait"], kinds["endless"]))
@@ -247,8 +248,10 @@ def list_loops(link):
 
 
 def compare_loops(old_file, rows):
-    """What became of an earlier run's waits and endless loops (its loops.tsv): one summary line and its details, by file and
-    function."""
+    """Compare the rows of list_loops with an earlier run's loops.tsv, old_file.
+    Return one summary line and its details, by file and function. Report functions with waits but no endless loops
+    that now have endless loops, and functions with endless loops that now have no listed loops.
+    Return (None, []) if old_file cannot be read."""
     try:
         with open(old_file) as stream:
             old_rows = list(csv.reader(stream, delimiter="\t", quoting=csv.QUOTE_NONE))[1:]

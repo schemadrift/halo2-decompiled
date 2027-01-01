@@ -2,8 +2,8 @@
 // The game assumes 733,333,333 ticks per second. The port supplies that rate through msvc.h.
 // @with port/runtime/clock_threads.c port/runtime/game_waits.c port/compat/msvc_runtime.c
 
-#include "../../../src/timing_counters_and_fixups.cpp"
-#include "../../../include/texture_cache_allocation_retry.h"
+#include "../../../src/base/timing_counters_and_fixups.cpp"
+#include "../../../include/rendering/texture_cache_allocation_retry.h"
 #include "check.h"
 
 /* Give the cache one page and make every request for memory fail. */
@@ -31,6 +31,7 @@ static void port_test(void)
 {
 	long const port_requested_bytes = 64 * 1024;
 	double const retry_tolerance_seconds = 0.001;
+	double const counter_sample_seconds = 0.05;
 	double const counter_tolerance_seconds = 1.0e-6;
 	/* After this many cache updates, retries check the time elapsed since the first request. */
 	static struct { long updates_before_time_check; real seconds; } const waits[] = {
@@ -59,7 +60,7 @@ static void port_test(void)
 	double const start = port_seconds();
 	timing_counter_start(&counter);
 	double const inside = port_seconds();
-	while (port_seconds() < inside + 0.05)
+	while (port_seconds() < inside + counter_sample_seconds)
 		;
 	double const least = port_seconds() - inside, counted = timing_ticks_to_seconds(timing_counter_stop(&counter));
 	double const most = port_seconds() - start;

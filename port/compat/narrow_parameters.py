@@ -26,8 +26,10 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.append(str(ROOT / "tools"))
+import source_tree  # noqa: E402
 
-# The bytes of the narrow types. All others count as four.
+# The bytes of the narrow types. All others count as four, but void as none (width).
 WIDTHS = {"bool": 1, "char": 1, "signed char": 1, "unsigned char": 1, "byte": 1,
           "short": 2, "unsigned short": 2, "word": 2, "wchar_t": 2}
 NARROW = "|".join(re.escape(name) for name in sorted(WIDTHS, key=len, reverse=True))
@@ -40,17 +42,18 @@ WIDE_PARAMETER = re.compile(r"^(?:const\s+)?((?:unsigned\s+)?(?:long|int)|dword|
 READ_AS = r"\*\s*\(\s*" + QUALIFIERS + r"(?:%s)\s*(?:(?:const|volatile)\s*)*\*\s*\)\s*&\s*(\w+)\b(?!\s*(?:\[|\.|->))"
 READ_AS_WIDE = re.compile(READ_AS % r"(?:unsigned\s+)?(?:long|int)|dword|real|float|\w+\s*\*")
 READ_AS_NARROW = re.compile(READ_AS % NARROW)
-# The end of a function's first line: its name and its parameters, which may have brackets of their own
+# Match the function name and parameters at the end of the declaration that functions_of joins into one line.
+# The parameters can contain parentheses of their own.
 SIGNATURE = re.compile(r"([~\w:]+)\s*\(([^()]*(?:\([^()]*\)[^()]*)*)\)\s*(?:const\s*)?$")
-# clang's warning of a cast: the file, the line, the old type and the new one, each with the type behind its name if it has one
+# clang reports the file, line and both types in a cast warning. An alias may be followed by its underlying type.
 CAST = re.compile(r"^(\S+?):(\d+):\d+: warning: cast from '([^']*)'(?: \(aka '([^']*)'\))? to '([^']*)'"
                   r"(?: \(aka '([^']*)'\))? converts to incompatible function type", re.M)
 
 
 def functions_of(lines):
-    """Yield (index of the line with the opening brace, the text before it that may be a function's first line, index of the
-    line with the closing brace) for each block between braces in the first column. A block without an end goes on to
-    len(lines)."""
+    """Yield (opening line, head, closing line) for each block between braces that stand alone in the first column.
+    The lines are given by their indices from 0. head has the lines right before the block, joined by spaces: a function's
+    name and parameters, if the block is one. For a block without an end the closing line is len(lines)."""
     end = 0
     for begin, line in enumerate(lines):
         if begin < end or line.rstrip() != "{":
@@ -111,6 +114,7 @@ def width(kind):
 
 def width_differences(old, new):
     """Compare the original function type with the type used to call it.
+    Ignore the result if the caller expects void.
     Return descriptions of width differences, an empty list for a match,
     or None if the parameter counts differ."""
     if len(old[1]) != len(new[1]):
@@ -124,7 +128,8 @@ def width_differences(old, new):
 
 
 def casts_of(probe, args, path):
-    """Return (whether a file compiles, clang's warnings of casts between function types in it as CAST finds them)."""
+    """Return (whether a file compiles, clang's warnings of casts between function types in it as CAST finds them).
+    probe is the module port/probe.py, and args are the compiler options from its settings()."""
     command = [word for word in probe.command(args, path, ROOT / "build" / "port") if word != "-w"]
     done = subprocess.run(command[:-1] + ["-Wno-everything", "-Wcast-function-type-strict", command[-1]], cwd=ROOT,
                           capture_output=True, text=True, errors="replace")
@@ -167,7 +172,7 @@ def report_casts(files, jobs):
             rows.append("  %s:%d %s" % (where, line, "; ".join(differences)))
     failed = sum(not compiles for compiles, _ in results)
     summary = ("casts between function types: %d (%d to or from a type with another number of parameters, %d not read); a "
-               "parameter or the result narrow on one side only: %d" %
+               "parameter or the result has another width: %d" %
                (len(casts), different_counts, unparsed_casts, len(rows)))
     if failed:
         rows.append("%d of %d files do not compile: some of their casts may be missing here" % (failed, len(files)))
@@ -177,10 +182,10 @@ def report_casts(files, jobs):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--casts", action="store_true", help="the casts between function types too")
-    ap.add_argument("--files", nargs="+", metavar="FILE", help="only these (default: src/*.cpp)")
+    ap.add_argument("--files", nargs="+", metavar="FILE", help="only these (default: every game file)")
     ap.add_argument("--jobs", type=int, default=8, help="files compiled at once (default: 8)")
     args = ap.parse_args()
-    files = args.files or sorted(str(path.relative_to(ROOT)) for path in (ROOT / "src").glob("*.cpp"))
+    files = args.files or source_tree.sources()
     print("\n".join(report_reads(files)))
     lines, failed = report_casts(files, args.jobs) if args.casts else ([], 0)
     print("\n".join(lines), end="\n" if lines else "")

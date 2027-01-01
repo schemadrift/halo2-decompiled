@@ -65,8 +65,10 @@ static long __stdcall record_task(s_async_task *task)
 	return 1;
 }
 
-/* queues a task with its first word set (async_task_submit, the game's own
-   queueing call) */
+/* Queues a task with its first word set and returns the task's id
+   (async_task_submit, the game's own queueing call). The low 8 bits of an id
+   are the index of the task's node. The bits above count the tasks queued
+   before it, so they are 0 for the first one. */
 static long queue(long priority, async_work_callback callback, long word, long category, bool volatile *done)
 {
 	s_async_task task;
@@ -235,15 +237,17 @@ static void resized_and_closed(s_file_handle file)
 		resize_done && success && wait_done(&done) && size == resized_bytes);
 
 	done = false;
-	async_flush_file(file, 0, 0, &done);
-	TEST_CHECK("async_file_tasks.cpp", "async_flush_file", wait_done(&done));
+	async_flush_queue_task(file, 0, 0, &done);
+	TEST_CHECK("async_file_tasks.cpp", "async_flush_queue_task", wait_done(&done));
 	done = false;
 	async_close_queue_task(file, 0, 0, &done);
 	TEST_CHECK("async_file_tasks.cpp", "async_close_queue_task closes the file",
 		wait_done(&done) && GetFileSize(file.handle, NULL) == INVALID_FILE_SIZE);
 }
 
-/* The shortened file still holds the beginning of the original data. */
+/* Checks that the game reads a whole file by its path and reports a missing
+   one as a failure. The file is the one that resized_and_closed shortened. It
+   still holds the beginning of the original data. */
 static void read_by_its_path()
 {
 	dword volatile whole = 0;

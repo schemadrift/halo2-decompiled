@@ -1,6 +1,6 @@
 /* port/window/window.h declares the C calls that show the game's frames and
    handle window events. Start with port_window_present, which the graphics
-   device calls for each frame. Below it are the calls for mouse aiming,
+   device calls for each frame it sends to the window. Below it are the calls for mouse aiming,
    checks for free address space and port_window_read_status for tests and reports.
 
    Without HALO2_PORT_WINDOW=1 nothing is loaded and no window opens. On Android
@@ -23,11 +23,12 @@
 extern "C" {
 #endif
 
-/* the device's linear 32-bit colour formats (the back buffer's, as
+/* the device's linear 32-bit color formats (the back buffer's, as
    port/graphics/graphics_target.c works on them): four bytes a pixel,
-   blue, green, red and a fourth byte the window does not show */
-#define PORT_WINDOW_FORMAT_LINEAR_A 0x12u
-#define PORT_WINDOW_FORMAT_LINEAR_B 0x1eu
+   blue, green, red and a fourth byte the window does not show. In ARGB8888
+   the fourth byte is alpha. In XRGB8888 it is unused. */
+#define PORT_WINDOW_FORMAT_LINEAR_ARGB8888 0x12u
+#define PORT_WINDOW_FORMAT_LINEAR_XRGB8888 0x1eu
 
 /* Shows a frame and handles the window's events, opening the window on the first valid frame if enabled.
    The presenting thread calls this once per frame it passes to the window. Rows run top first, with pitch
@@ -35,7 +36,8 @@ extern "C" {
    on each axis. Pitch must cover at least four bytes per pixel. On Windows it
    must also be a multiple of four bytes.
 
-   HALO2_PORT_WINDOW_SCALE sets the window's initial scale. The keyboard and mouse act as a gamepad.
+   On desktops HALO2_PORT_WINDOW_SCALE sets the window's initial scale. The keyboard and mouse act as a gamepad.
+   On Android the app supplies the window and the gamepads.
    After drawing, the window handles input, focus, resizing, the full-screen key and closing.
    Closing ends the run as Ctrl+C does (docs/closing.md).
 
@@ -61,7 +63,8 @@ int PORT_WINDOW_CALL port_window_wanted(void);
 /* Handles window events and updates the title while the presenting thread waits
    within a frame. Call this every few milliseconds of the wait.
 
-   The presenting thread normally handles events when it presents a frame or
+   On Windows the window normally has its own event thread. Otherwise the
+   presenting thread handles desktop events when it presents a frame or
    the game reads the window's gamepad on that thread. A slow graphics card can
    delay the next such call for seconds. The desktop may then report that the
    window is not responding.
@@ -69,36 +72,74 @@ int PORT_WINDOW_CALL port_window_wanted(void);
    The waiting events are taken as a frame's are, and the title is kept up to date.
    Nothing is drawn: a window resized meanwhile gets the next frame at its new size.
 
-   1 when the events were taken now. 0, at once and with nothing done, on any other
-   thread, when no window is open, or within 50 ms of the last time they were taken
-   (under Wine that costs a few milliseconds). Cheap. */
+   1 when this call runs the event check, even if the window's own thread handles messages.
+   0, at once and with nothing done, on any other
+   thread, when no window is open, or within 50 ms of the last event check,
+   even if it skipped the backend's pump. Under Wine the pump costs a few milliseconds. Cheap. */
 int PORT_WINDOW_CALL port_window_answer(void);
+
+/* How many times the player asked to log the draws at the center of the picture.
+   The device takes one request at a time, between pictures. */
+unsigned PORT_WINDOW_CALL port_window_look_presses(void);
+
+enum { PORT_WINDOW_MENU, PORT_WINDOW_TITLE_SCREEN, PORT_WINDOW_TYPING, PORT_WINDOW_PLAY };
+
+/* Switch between play and menu controls only for the keyboard's current
+   controller. Return 1 if that controller is in play and the game thread
+   should report its action buttons with port_window_set_actions. */
+int PORT_WINDOW_CALL port_window_report_input_mode(int controller, int menu_or_pause);
+
+/* Return PORT_WINDOW_TITLE_SCREEN for the title, PORT_WINDOW_TYPING for
+   name entry and PORT_WINDOW_MENU for any other or missing front screen. */
+int PORT_WINDOW_CALL port_window_menu_screen(void);
+
+/* One gamepad button per play action, or -1 while the action does not
+   apply. A seat change also ends a press when both seats have the same
+   controls. Only the game thread reads the player and vehicle records. */
+enum
+{
+	PORT_WINDOW_ZOOM, PORT_WINDOW_GRENADE, PORT_WINDOW_LEFT_WEAPON,
+	PORT_WINDOW_BOOST, PORT_WINDOW_BRAKE, PORT_WINDOW_HANDBRAKE, PORT_WINDOW_SECONDARY,
+	PORT_WINDOW_TRICK, PORT_WINDOW_ACTION_COUNT
+};
+struct port_window_actions
+{
+	short seat;
+	signed char button[PORT_WINDOW_ACTION_COUNT];
+};
+void PORT_WINDOW_CALL port_window_set_actions(const struct port_window_actions *actions);
 
 /* port_window_mouse_aims returns 1 if the player at the game's controller
    number PORT aims with the mouse (HALO2_PORT_WINDOW_MOUSE_AIM=1,
    docs/mouse_aim.md). Use the controller number that mouse_look.cpp gets
    from the game. It can differ from the port the window claims.
-   port_window_mouse_turn gives the turn from mouse motion between the game's
-   last two reads of that controller, in radians, right and down positive.
+   port_window_mouse_turn reports zoom for the mouse's controller. In
+   stick mode it remembers the zoom for the next read and returns 0.
+   With direct aim it returns 1 and gives the turn between the last two
+   reads in radians, right and down positive. Other controllers return 0.
    Each read's turn is available once and expires at the next read. */
 int PORT_WINDOW_CALL port_window_mouse_aims(int port);
-void PORT_WINDOW_CALL port_window_mouse_turn(float *right, float *down);
+int PORT_WINDOW_CALL port_window_mouse_turn(int controller, int zoomed, float *right, float *down);
 
 /* port_window_room returns the state of the window's check for free address
    space (window_room.c, docs/closing.md, "When the addresses run out").
    The check is off in a 64-bit program or with HALO2_PORT_WINDOW_ROOM=0.
    When enabled, port_window_present normally checks once a second whether
-   another block fits. If space runs short, the window releases its reserve
-   and tries to end the game safely. It tells the player before it exits.
+   another block fits. If space runs short, the window releases its reserve.
+   A shared game can continue while a smaller block fits and no allocation failure
+   is reported. Otherwise the window tries to end the game safely.
+   It tells the player before it exits.
    A campaign can end without a save if the level takes too long to close. */
 enum
 {
 	PORT_WINDOW_ROOM_ENOUGH = 0,
-	PORT_WINDOW_ROOM_SHORT = 1, /* the held piece is given back; the game is on its way to an end */
+	PORT_WINDOW_ROOM_SHORT = 1, /* the reserve is released. A shared game can continue */
 	PORT_WINDOW_ROOM_ENDED = 2  /* the last word is said and the end asked for */
 };
 int PORT_WINDOW_CALL port_window_room(void);
-/* a part of the port was refused an allocation it cannot do without: any thread */
+/* Reports that a part of the port was refused an allocation it cannot do without.
+   Any thread may call it. The next check, at a presented frame, treats it as
+   address space running short. It has no effect while the check is off. */
 void PORT_WINDOW_CALL port_window_room_refused(void);
 /* port_window_room_driver registers the graphics driver's callback for address
    space checks. Pass NULL to remove it. The window calls it on the presenting
@@ -122,6 +163,11 @@ enum
 typedef int(PORT_WINDOW_CALL *port_window_room_call)(int what, unsigned megabytes);
 void PORT_WINDOW_CALL port_window_room_driver(port_window_room_call call);
 
+/* Lets the game leave a session with other machines when the system ends the program
+   (docs/closing.md). The first call asks for that, and the next frames do it. Returns 0
+   meanwhile, and 1 when there is nothing to wait for. Not for a signal handler. */
+int PORT_WINDOW_CALL port_window_others_told(void);
+
 /* ---- what the window is doing, for tests and reports ---- */
 
 enum
@@ -129,7 +175,8 @@ enum
 	PORT_WINDOW_OFF = 0,    /* none is asked for, or no frame came yet */
 	PORT_WINDOW_OPEN = 1,   /* on screen, or on the library's off-screen driver */
 	PORT_WINDOW_FAILED = 2, /* asked for, but no library or no display: the run goes on without */
-	PORT_WINDOW_CLOSED = 3  /* closed by the player: hidden, its gamepad nothing held; the run is ending */
+	PORT_WINDOW_CLOSED = 3  /* the run is ending. The window releases its gamepad controls.
+	                           See hidden_at_close for the result of hiding the window */
 };
 
 /* where the events were taken: at a frame (port_window_present), at a read of the
@@ -163,20 +210,21 @@ enum
    correct difference for a shorter interval. */
 struct port_window_status
 {
-	int state; /* one of the four above */
+	int state; /* PORT_WINDOW_OFF, _OPEN, _FAILED or _CLOSED (above) */
 
 	/* ---- the picture ---- */
 	unsigned width, height;                 /* the window's inside in the display's pixels, as the last
 	                                           frame was drawn into it */
-	unsigned scale;                         /* the current whole scale of the window's natural size */
+	unsigned scale;                         /* the whole scale used to request the window's height
+	                                           in window units. The drawing height in pixels can differ */
 	unsigned frame_width, frame_height;     /* the latest frame size used to track window resizing.
 	                                           A minimized window outside full screen keeps the previous
 	                                           size until it can report its inside size again. */
 	unsigned picture_x, picture_y;          /* the picture's place in the window's inside (the rest is bars) */
 	unsigned picture_width, picture_height; /* and its size */
-	int fullscreen;                         /* 1 while the window covers the display */
+	int fullscreen;                         /* 1 if the program last switched to full screen */
 	unsigned long switches;                 /* full-screen switches made (on and off) */
-	unsigned long redraws; /* frames shown again at once, as the window changed size or was uncovered */
+	unsigned long redraws; /* frames tried again at once, as the window changed size, was uncovered or came back */
 	unsigned long refits;  /* full screen put over its display again, which had changed its size, or which the window
 	                          was left off (Windows alone; docs/desktops.md, "Full screen and the display's size") */
 
@@ -200,14 +248,15 @@ struct port_window_status
 	unsigned long read_microseconds;        /* the calls before the game's reads of the port */
 	unsigned long worst_frame_microseconds; /* the longest single frame (its showing and events) */
 	char backend[96];      /* which window calls, and the library's video driver */
-	unsigned long undrawn; /* frames handed to the open window but not drawn, as it was hidden or minimised or the
+	unsigned long undrawn; /* frames handed to the open window but not drawn, as it was hidden or minimized or the
 	                          drawing failed; not counted in frames */
 
 	/* ---- the wait for the display's refresh (HALO2_PORT_WINDOW_VSYNC=1) ---- */
-	int refresh_wait;                /* 1 while each drawn frame's hand-over waits for it */
+	int refresh_wait;                /* 1 while the renderer accepts the wait, even when the window
+	                                    temporarily turns it off on Wayland */
 	int refresh_hertz;               /* the display's refresh rate the backend told then, 0 when not known */
-	unsigned long wait_microseconds; /* the hand-overs' whole time while that wait was on: the wait, and the drawing
-	                                    that a renderer leaves to its hand-over (a part of show_microseconds) */
+	unsigned long wait_microseconds; /* the hand-overs' whole time while refresh_wait is 1, including any wait and
+	                                    drawing that a renderer leaves to its hand-over (a part of show_microseconds) */
 
 	/* ---- the title ---- */
 	int title_rate;                   /* 1 when it shows the game's frame rate (HALO2_PORT_WINDOW_TITLE_RATE=1) */
@@ -238,8 +287,8 @@ struct port_window_status
 	unsigned long event_part_microseconds[PORT_WINDOW_SOURCES][PORT_WINDOW_EVENT_PARTS];
 	unsigned long takings[PORT_WINDOW_SOURCES];
 	unsigned long messages[PORT_WINDOW_SOURCES][PORT_WINDOW_MESSAGE_KINDS];
-	unsigned long left_to_read; /* frames whose events were left to the game's next read, as it reads the window's
-	                               port every frame and the system's queue held nothing (Windows alone) */
+	unsigned long left_to_read; /* frames that skip the pump after a gamepad read because the queue appears
+	                               empty or the window's own thread handles messages (Windows alone) */
 
 	/* ---- time between calls to the event pump at a frame, a read or an answer.
 	   These measurements stay at zero when the window has its own event thread.

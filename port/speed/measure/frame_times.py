@@ -6,9 +6,9 @@ from measure.scenes import Window, in_scene
 from measure.text_table import table
 
 LATE_MS = 41.7                  # half way between two blanks (33.3 ms) and three (50 ms)
-WAITS = ("pace",)               # Exclude the wait for the presentation interval from frame work.
+WAITS = ("pace",)               # Exclude the presentation interval wait and the game's own wait for a blank.
 PARTS_SHOWN, PART_LEAST = 4, 0.05       # Maximum parts to show and minimum mean time in ms.
-PROCESSOR_USAGE = "got"         # Key printed with the frame summary in the speed checks.
+PROCESSOR_USAGE = "got"         # The key of a summary's processor use (processors_in). The speed checks print it.
 TIMES, LOOKS, SETTINGS = "times.tsv", "looks.tsv", "settings.txt"
 
 
@@ -16,6 +16,8 @@ TIMES, LOOKS, SETTINGS = "times.tsv", "looks.tsv", "settings.txt"
 
 def read_times(path):
     """Read the graphics device's timing file and return the part names and a row per frame.
+    The file's columns are "frame", "us" (the frame's time), a time for each part, then "waits", "draws" and other
+    counts. Times are in microseconds.
     Each row gives total and part times in ms, draws and, if present, CPU ms. Skip an unfinished last line."""
     with open(path) as f:
         head, *lines = f.read().split("\n")
@@ -46,7 +48,7 @@ def read_looks(path):
 def set_times(rows, looks):
     """Set each row's "at" to the frame's end in seconds from the start of the run.
     Each frame count gives an estimate of when the first frame began. Use the earliest estimate
-    to minimise the delay from writing the timings. Without a usable count, start at zero."""
+    to minimize the delay from writing the timings. Without a usable count, start at zero."""
     total, ends = 0.0, []
     for r in rows:
         total += r["ms"] / 1000.0
@@ -120,7 +122,7 @@ def quantile(values, part):
 
 def summary(name, parts, rows, looks):
     """Summarize the selected frames, or return None if there are none.
-    Frame work excludes the wait for the next presentation.
+    Frame work excludes the wait for the next presentation and the game's own wait for a blank.
     For processor use, take the first and last readings between the end of the first selected frame
     and the end of the last. This includes time between separate groups of selected frames.
     Processor use is None if fewer than two readings fall in that interval."""
@@ -174,7 +176,8 @@ def plain_table(looks, windows, by):
 
 
 def settings_line(folder, looks):
-    """What the run was held to, as its folder says."""
+    """Return the line above a table: the run's program, drawing path, processors, host load and what counts as late.
+    A blank line follows it. Return an empty list if the folder has no settings.txt."""
     path = os.path.join(folder, SETTINGS)
     if not os.path.exists(path):
         return []
@@ -188,7 +191,8 @@ def settings_line(folder, looks):
 
 def frame_table(folder, windows=(), by=None, most=None):
     """Return a table for the named windows and each BY-second interval, or for the whole run if neither is given.
-    With frame timings, MOST limits other programs' processor use. Without timings, only time windows apply."""
+    With frame timings, MOST limits other programs' processor use. Without timings, only time windows apply.
+    Without timings or a positive final frame count, return a message instead of a table."""
     looks, windows = read_looks(os.path.join(folder, LOOKS)), list(windows)
     if not os.path.exists(os.path.join(folder, TIMES)):
         if looks and looks[-1]["frames"] > 0:

@@ -9,7 +9,8 @@
    looks, and kept until its time has come: the delay and a random part of
    the jitter, so a datagram can overtake an earlier one. Some are dropped.
    With the same setting the far end's copy does the same with what this
-   one sends, so the way there and back takes twice the delay. With PORT_NET_LAG_ROOM datagrams
+   one sends, so the round trip adds twice the fixed delay plus the jitter
+   from each end. With PORT_NET_LAG_ROOM datagrams
    kept, what comes stays in the host's buffer, and is lost when that is
    full, as on a real link. */
 
@@ -101,7 +102,11 @@ static unsigned int port_net_lag_random(unsigned int range)
 	return port_net_lag_seed % range;
 }
 
-/* everything the host has for a socket is kept, or dropped, until the list is full */
+/* Takes every datagram the host has for a socket. Some are dropped. The rest go
+   into the list, each with the time it is due. It ends when the host has no
+   more, when the list is full or when the socket fails. The calling thread's
+   last failure tells why: WOULD_BLOCK for the first two, the socket's own
+   reason for the third. The caller holds the lock. */
 static void port_net_lag_take(int s, unsigned int now)
 {
 	static unsigned char data[PORT_NET_LAG_DATAGRAM_BYTES];
@@ -109,7 +114,7 @@ static void port_net_lag_take(int s, unsigned int now)
 	struct port_net_address from;
 	for (;;)
 	{
-		struct port_net_lag_item *item, **at;
+		struct port_net_lag_item *item, *later, **at;
 		int length;
 		if (port_net_lag_kept >= PORT_NET_LAG_ROOM)
 		{
@@ -142,9 +147,11 @@ static void port_net_lag_take(int s, unsigned int now)
 		item->next = *at;
 		*at = item;
 		port_net_lag_kept++;
-		for (item = item->next; item && item->s != s; item = item->next)
+		/* Datagrams later in the list arrived earlier. The new datagram
+		   overtakes any of them bound for the same socket. */
+		for (later = item->next; later && later->s != s; later = later->next)
 			;
-		if (item)
+		if (later)
 			port_net_lag_seen.overtaking++;
 	}
 }

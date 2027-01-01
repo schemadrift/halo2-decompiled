@@ -9,7 +9,9 @@ import tempfile
 import textwrap
 
 from harness import outcome, pad_script, script_copy
-from tests.common import HERE, ROOT, Skip, check, scratch, scripts
+from tests.common import ROOT, Skip, check, check_rejected, scratch, scripts
+
+MIN_BUNDLED_SCRIPTS = 13  # A partial set can pass every check on the remaining files.
 
 
 @check
@@ -34,10 +36,15 @@ def scripts_read():
             assert all(ord(c) < 128 for c in first + f.read()), "%s is not plain ASCII" % name
 
 
+def bundled_script(name):
+    """Return the path to the bundled script even if find_script would pick a local file of the same name."""
+    return os.path.join(pad_script.SCRIPTS, name + ".txt")
+
+
 def waiting_steps(name):
     """Check a script of untimed waits and return (wait kind, screen number or player count, row, action, words)
     for each step. A missing row is None. Each focus must be followed by a tap on the chosen row."""
-    steps, problems = pad_script.read_script(os.path.join(pad_script.SCRIPTS, name + ".txt"))
+    steps, problems = pad_script.read_script(bundled_script(name))
     assert not problems, (name, problems)
     out = []
     for s in steps:
@@ -95,7 +102,7 @@ def scripts_campaign_order():
     on the name keyboard, A on every other screen, at least 20 s apart (a menu frame takes up to a second in software
     and a press during a screen's change is lost), and nothing that goes back (B or back)."""
     for name in ("campaign-timed", "campaign-slow"):
-        campaign_order(os.path.join(pad_script.SCRIPTS, name + ".txt"))
+        campaign_order(bundled_script(name))
 
 
 def campaign_order(path):
@@ -128,7 +135,7 @@ def scripts_resume():
     list (its first entry makes a new profile), then A on the profile, the main menu and the campaign screen's
     first entry, each held and apart as the campaign script's presses are, and one A more, for the online sign-in
     that a build with the network offers after the profile (the driver plays on)."""
-    steps, _ = pad_script.read_script(os.path.join(HERE, "scripts", "resume.txt"))
+    steps, _ = pad_script.read_script(bundled_script("resume"))
     assert [(s["action"], s["words"][0]) for s in steps] == \
         [("press", "start-button"), ("tap", "dpad-down")] + [("press", "a-button")] * 4, steps
     held = [s for s in steps if s["action"] == "press"]
@@ -140,12 +147,13 @@ def scripts_resume():
 
 @check
 def scripts_level_list():
-    """The script for a run from the start of the last level a kept profile has come to: resume.txt's steps
-    to the campaign screen, one step down there to the level list (its first entry is the saved game), then A on the
-    entry, on the level the list opens on and on the difficulty; run.py's --difficulty finds its line."""
-    path = os.path.join(HERE, "scripts", "level-list.txt")
-    steps, resume = pad_script.read_script(path)[0], \
-            pad_script.read_script(os.path.join(HERE, "scripts", "resume.txt"))[0]
+    """The script starts a kept profile's level from the beginning. It follows resume.txt to the campaign screen,
+    moves down one entry to the level list (the first entry is the saved game), then presses A on the entry,
+    on the level the list opens on and on the difficulty. This assumes no online sign-in offer after the profile.
+    run.py's --difficulty finds the difficulty line."""
+    path = bundled_script("level-list")
+    steps, _ = pad_script.read_script(path)
+    resume, _ = pad_script.read_script(bundled_script("resume"))
     what = [(s["action"], s["words"][0], s["time"]) for s in steps]
     assert what[:4] == [(s["action"], s["words"][0], s["time"]) for s in resume[:4]], what
     assert [w[:2] for w in what[4:]] == [("tap", "dpad-down")] + [("press", "a-button")] * 3, what
@@ -175,7 +183,7 @@ def scripts_end_the_film():
     assert script_copy.film_files(data), "a name in capitals, as some copies of a disc have them"
     unchanged = ("clock", "pad", "action", "words", "note")
     paths = scripts()
-    assert len(paths) >= 13, [os.path.basename(path) for path in paths]
+    assert len(paths) >= MIN_BUNDLED_SCRIPTS, [os.path.basename(path) for path in paths]
     for path in paths:
         name = os.path.basename(path)
         with open(path, encoding="ascii") as f:
@@ -205,9 +213,9 @@ def scripts_end_the_film():
 @check
 def scripts_main_menu():
     """The main-menu script presses start on the title, A on the profile choice and start on the name
-    keyboard, each held longer than a slow menu frame and 30 s apart or more, and nothing after that: the game
-    then waits on the main menu."""
-    path = os.path.join(pad_script.SCRIPTS, "main-menu.txt")
+    keyboard, each held longer than a slow menu frame and 30 s apart or more, and nothing after that.
+    The game then waits on the main menu unless it offers online sign-in first."""
+    path = bundled_script("main-menu")
     steps, problems = pad_script.read_script(path)
     assert not problems, problems
     presses = [s for s in steps if s["action"] == "press"]
@@ -226,9 +234,9 @@ def scripts_lobbies():
     """The split-screen and system-link scripts begin with main-menu.txt's three presses at its times, then move the
     focus with d-pad downs held 3 s or more and press A, 30 s apart or more, and end with A on the pregame lobby's first
     tab; the system-link one answers the native build's sign-in offer before its first d-pad step."""
-    first = pad_script.read_script(os.path.join(pad_script.SCRIPTS, "main-menu.txt"))[0]
+    first, _ = pad_script.read_script(bundled_script("main-menu"))
     for name, downs in (("split-screen", 2), ("system-link", 3)):
-        steps, problems = pad_script.read_script(os.path.join(pad_script.SCRIPTS, name + ".txt"))
+        steps, problems = pad_script.read_script(bundled_script(name))
         assert not problems, (name, problems)
         assert all(s["action"] == "press" for s in steps), name
         head = [(s["time"], s["words"]) for s in steps[:3]]
@@ -254,8 +262,8 @@ def scripts_two_copies_slow():
     a refresh can reset the focus. The host allows time for the other player to join before starting.
     The main menu wraps from the first entry to the last, so two moves up reach system link.
     The joining copy uses the d-pad because a short stick push can fall between two reads of the list."""
-    host = pad_script.read_script(os.path.join(pad_script.SCRIPTS, "system-link-host-slow.txt"))
-    join = pad_script.read_script(os.path.join(pad_script.SCRIPTS, "system-link-join-slow.txt"))
+    host = pad_script.read_script(bundled_script("system-link-host-slow"))
+    join = pad_script.read_script(bundled_script("system-link-join-slow"))
     for steps, problems in (host, join):
         assert not problems, problems
         assert all(s["action"] == "press" for s in steps)
@@ -304,52 +312,57 @@ def write_script(folder, name, text):
     return path
 
 
-@check
-def scripts_runtime_reader():
-    """Build the runtime's C reader and compare its step count with the Python reader's for each script.
-    Include files that mix valid and invalid lines. A press counts as two runtime steps."""
+def runtime_reader(work):
+    """Build the runtime's C reader in the folder work, with a main that prints how many steps it makes of each file.
+    Return the program's path. Skip the check if it does not build here."""
     clang = shutil.which("clang")
     src = os.path.join(ROOT, "port", "runtime", "gamepad_script.c")
     if not clang or not os.path.exists(src):
         raise Skip("no clang or no port/runtime/gamepad_script.c")
+    cc = [clang, "--target=i686-linux-gnu", "-std=c99", "-O1", "-w", "-D_FILE_OFFSET_BITS=64",
+          "-Iport/platform", "-Iport/runtime"]
+    obj, main, exe = (os.path.join(work, name) for name in ("gamepad_script.o", "check.c", "check"))
+    p = subprocess.run(cc + ["-c", src, "-o", obj], cwd=ROOT, capture_output=True, text=True)
+    if p.returncode:
+        raise Skip("the runtime's reader does not build here: %s" % p.stderr.strip()[-200:])
+    nm = subprocess.run(["nm", "-u", obj], capture_output=True, text=True).stdout.split()
+    with open(main, "w") as f:
+        f.write("/* the runtime's script reader on each file named; the gamepad calls the\n"
+                "   reader never makes are empty */\n#include <stdio.h>\n"
+                "int port_gamepad_script_check(const char *path);\n")
+        for stub in sorted(n for n in nm if n.startswith("port_")):
+            f.write("void %s(void) {}\n" % stub)
+        f.write("int main(int argc, char **argv)\n{\n\tint i;\n\tfor (i = 1; i < argc; i++)\n"
+                "\t\tprintf(\"%d\\n\", port_gamepad_script_check(argv[i]));\n\treturn 0;\n}\n")
+    p = subprocess.run(cc + [main, obj, "-o", exe, "-pthread"], cwd=ROOT, capture_output=True, text=True)
+    if p.returncode:
+        raise Skip("the reader's check does not link here: %s" % p.stderr.strip()[-200:])
+    return exe
+
+
+BAD_LINES = "1 press a-button\n2 press z-button\nlater press a-button\n3 press a-button 0\n" \
+            "4 stick left 2 0\n5 jump\n6 down left-trigger 0.5\n+1 up left-trigger\n"
+
+
+@check
+def scripts_runtime_reader():
+    """Compare the step count of the runtime's C reader with the Python reader's for each script.
+    Include files that mix valid and invalid lines. A press counts as two runtime steps."""
     with tempfile.TemporaryDirectory(prefix="reader-", dir=scratch()) as work:
-        cc = [clang, "--target=i686-linux-gnu", "-std=c99", "-O1", "-w", "-D_FILE_OFFSET_BITS=64",
-              "-Iport/platform", "-Iport/runtime"]
-        obj = os.path.join(work, "gamepad_script.o")
-        p = subprocess.run(cc + ["-c", src, "-o", obj], cwd=ROOT, capture_output=True, text=True)
-        if p.returncode:
-            raise Skip("the runtime's reader does not build here: %s" % p.stderr.strip()[-200:])
-        nm = subprocess.run(["nm", "-u", obj], capture_output=True, text=True).stdout.split()
-        stubs = sorted(n for n in nm if n.startswith("port_"))
-        with open(os.path.join(work, "check.c"), "w") as f:
-            f.write("/* the runtime's script reader on each file named; the gamepad calls the\n"
-                    "   reader never makes are empty */\n#include <stdio.h>\n"
-                    "int port_gamepad_script_check(const char *path);\n")
-            for n in stubs:
-                f.write("void %s(void) {}\n" % n)
-            f.write("int main(int argc, char **argv)\n{\n\tint i;\n\tfor (i = 1; i < argc; i++)\n"
-                    "\t\tprintf(\"%d\\n\", port_gamepad_script_check(argv[i]));\n\treturn 0;\n}\n")
-        exe = os.path.join(work, "check")
-        p = subprocess.run(cc + [os.path.join(work, "check.c"), obj, "-o", exe, "-pthread"], cwd=ROOT,
-                           capture_output=True, text=True)
-        if p.returncode:
-            raise Skip("the reader's check does not link here: %s" % p.stderr.strip()[-200:])
-        bad = write_script(work, "bad.txt",
-                           "1 press a-button\n2 press z-button\nlater press a-button\n3 press a-button 0\n"
-                           "4 stick left 2 0\n5 jump\n6 down left-trigger 0.5\n+1 up left-trigger\n")
-        reads = write_script(work, "reads.txt", READ_FORMS_GOOD)
-        pads = write_script(work, "pads.txt", PAD_FORMS_GOOD)
-        waits = write_script(work, "waits.txt", WAIT_FORMS_GOOD + WAIT_FORMS_BAD)
-        paths = scripts() + [bad, reads, pads, waits]
+        exe = runtime_reader(work)
+        bad = write_script(work, "bad.txt", BAD_LINES)
+        paths = scripts() + [bad] + [write_script(work, name + ".txt", text) for name, text in (
+            ("reads", READ_FORMS_GOOD), ("pads", PAD_FORMS_GOOD), ("waits", WAIT_FORMS_GOOD + WAIT_FORMS_BAD),
+            ("offsets", OFFSETS), ("plug", PLUG_WAITS))]
         p = subprocess.run([exe] + paths, capture_output=True, text=True)
         assert p.returncode == 0, "the runtime reader exited with %d: %s" % (p.returncode, p.stderr)
         counts = [int(x) for x in p.stdout.split()]
         assert len(counts) == len(paths), "expected %d step counts, got %d" % (len(paths), len(counts))
         for path, count in zip(paths, counts):
-            steps, problems = pad_script.read_script(path)
+            steps, _ = pad_script.read_script(path)
             assert count == runtime_steps(steps), "%s: the runtime makes %d steps, run.py counts %d" % (
                 os.path.relpath(path, ROOT), count, runtime_steps(steps))
-        steps, problems = pad_script.read_script(bad)
+        _, problems = pad_script.read_script(bad)
         assert [n for n, _ in problems] == [2, 3, 4, 5, 6], problems
 
 
@@ -362,6 +375,7 @@ def temporary_script(text):
 
 @check
 def reader_refusals():
+    """Check what the Python reader makes of good lines, which lines it refuses, and that a script is found by name."""
     text = textwrap.dedent("""\
         # a comment line
         8 press start-button 6   # title
@@ -388,12 +402,31 @@ def reader_refusals():
                                  ("down", "0", True), ("down", "1", True), ("down", "nan", False)):
         steps, problems = pad_script.script_steps(["0 %s a-button %s" % (action, value)])
         assert bool(steps) == valid and bool(problems) != valid, (action, value, problems)
-    assert pad_script.find_script("campaign") == os.path.join(pad_script.SCRIPTS, "campaign.txt")
+    assert pad_script.find_script("campaign") == bundled_script("campaign")
     try:
         pad_script.find_script("no-such-script")
         raise AssertionError("an unknown script was found")
     except SystemExit:
         pass
+
+
+OFFSETS = "now+-1 mark\nnow+0 mark\nnow+0.5 mark\n5 mark\n+-1 mark\n"
+PLUG_WAITS = "screen:9 plug\nmaybe:9:2 pad 1 plug\nplayers:2 plug\nscreen:9 pad 2 plug\nplayers:2 pad 3 plug\n"
+
+
+@check
+def reader_time_offsets():
+    """An offset must be nonnegative even when its sum with the preceding time is positive or unknown."""
+    check_rejected(pad_script.read_when, ["now+-1", "+-1"])
+    steps, problems = pad_script.script_steps(OFFSETS.splitlines())
+    assert [n for n, _ in problems] == [1, 5] and [s["line"] for s in steps] == [2, 3, 4], (steps, problems)
+
+
+@check
+def reader_plug_after_wait():
+    """Screen and player waits count reads of pad 1. Only the other pads can plug in on such a wait."""
+    steps, problems = pad_script.script_steps(PLUG_WAITS.splitlines())
+    assert [n for n, _ in problems] == [1, 2, 3] and [s["pad"] for s in steps] == [2, 3], (steps, problems)
 
 
 # Examples with times measured in gamepad reads. Both readers get the valid lines.
@@ -484,8 +517,10 @@ WAIT_FORMS_BAD = textwrap.dedent("""\
 
 @check
 def reader_waits():
-    """The lines that wait for a screen, for a row of its list or for players: no time before the run, the word they
-    wait by kept; a screen with no number, row 0, no players and a focus on no row are refused."""
+    """Check the lines that wait for a screen, for a row of its list or for players.
+    Their time is not known before the run, and each step keeps the word it waits by. A screen with no number, row 0,
+    no players and a focus on no row are refused. The report's pattern must also match the runtime's log line that
+    names the screen."""
     with temporary_script(WAIT_FORMS_GOOD + WAIT_FORMS_BAD) as path:
         steps, problems = pad_script.read_script(path)
     assert [(s["clock"], s["time"], s["wait"]) for s in steps] == [
@@ -517,14 +552,14 @@ def reader_pads_and_ticks():
         assert problems[0][1] == problems[1][1] == "pad takes a number from 1 to 4"
         assert "plug takes a time in seconds" in problems[6][1]
         assert pad_script.script_steps(["43t pad 1 plug"])[1] == []
-        assert pad_script.read_script(os.path.join(pad_script.SCRIPTS, "campaign.txt"))[0][0]["pad"] == 1
+        assert pad_script.read_script(bundled_script("campaign"))[0][0]["pad"] == 1
         # 'level' alone as the script's first line: the next level, the first after the start
         with open(path, "w") as f:
             f.write("level mark\n+3t tap a-button\n")
         steps, problems = pad_script.read_script(path)
         assert not problems and [(s["time"], s["clock"]) for s in steps] == [(1, "levels"), (None, "ticks")]
-        # now and now+TIME: from the moment the line is read, so with no time before the run, nor
-        # has a +TIME after one
+        # now and now+TIME count from the moment the line is read. The time of such a line is not known before the
+        # run, and neither is that of a +TIME after it.
         with open(path, "w") as f:
             f.write("5 mark\nnow drop\n+0.4 tap a-button\nnow+30t mark\n+2t mark\nnow+2r tap a-button\n7 mark\n+1 "
                     "mark\nnow+ mark\nnowt mark\nnow+1.5t mark\n")

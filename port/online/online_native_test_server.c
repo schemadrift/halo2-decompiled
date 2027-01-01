@@ -29,8 +29,9 @@
    - PORT_TEST_SERVER_OVERFLOW, on a POSIX host: "recording" or "playing". A stream
      of that kind runs its thread's stack out at its first read or write, which shows
      how a stack overflow on that thread ends the program.
-   - PORT_TEST_WAVE_GONE, on Windows: a device that goes away, while it is set.
-     "refuse" is a headset pulled out, "stuck" a driver that hangs
+   - PORT_TEST_WAVE_GONE, on Windows: no new device opens while it is set.
+     "refuse" is a headset pulled out, "stuck" a driver that hangs.
+     A device that hangs stays hung after the setting clears
      (online_native_test_server_windows.h says what each does). */
 #ifdef PORT_ONLINE_NATIVE
 
@@ -114,7 +115,7 @@ static long long stand_in_time(void)
 	return now;
 }
 
-/* puts a stream that is now open in the list, or with waits NULL takes it out */
+/* puts an open stream in the list if there is room, or with waits NULL takes it out */
 static void stand_in_listed(void *stream, stand_in_waits *waits)
 {
 	int i;
@@ -129,14 +130,15 @@ static void stand_in_listed(void *stream, stand_in_waits *waits)
 	pthread_mutex_unlock(&stand_in_clock_lock);
 }
 
-/* 1: the clock stands still from now on, for stand_in_go_on to move. 0: it goes on
-   from there with the PC's, so that a stream which is to end does not wait for ever */
-void stand_in_clock(int tests)
+/* Gives the streams' clock to the test (1) or back to the PC (0). With 1 it stands
+   still from now on, for stand_in_go_on to move. With 0 it goes on from there with
+   the PC's, so that a stream which is to end does not wait for ever. */
+void stand_in_clock(int own)
 {
 	long long now = stand_in_time();
 	pthread_mutex_lock(&stand_in_clock_lock);
-	stand_in_moment = tests ? now : stand_in_pc_time() - now;
-	stand_in_tests_clock = tests;
+	stand_in_moment = own ? now : stand_in_pc_time() - now;
+	stand_in_tests_clock = own;
 	pthread_mutex_unlock(&stand_in_clock_lock);
 }
 
@@ -162,16 +164,16 @@ static int stand_in_waiting_count_matches(int streams)
    the count never matches. */
 int stand_in_go_on(int milliseconds, int streams)
 {
-	const struct timespec moment = { 0, 300000 };
-	long long most = stand_in_pc_time() + 60000000000LL;
+	const struct timespec pause = { 0, 300000 };       /* 0.3 ms between checks */
+	const long long deadline = stand_in_pc_time() + 60000000000LL;
 	pthread_mutex_lock(&stand_in_clock_lock);
 	stand_in_moment += (long long)milliseconds * 1000000;
 	pthread_mutex_unlock(&stand_in_clock_lock);
 	while (!stand_in_waiting_count_matches(streams))
 	{
-		if (stand_in_pc_time() > most)
+		if (stand_in_pc_time() > deadline)
 			return -1;
-		nanosleep(&moment, NULL);
+		nanosleep(&pause, NULL);
 	}
 	return 0;
 }

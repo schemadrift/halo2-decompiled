@@ -1,5 +1,4 @@
 """Measure processor use and host load. Choose processors for a run and reserve them where possible."""
-import fcntl
 import glob
 import os
 import re
@@ -73,6 +72,8 @@ def quietest(before, after, count, free, nodes=()):
 def hold(folder, count, free, choose):
     """Return (chosen processors, open lock files by processor). Keep the files open for the duration of the run.
     Pass CHOOSE the processors we can lock, or all of FREE if we can lock fewer than COUNT."""
+    import fcntl    # Windows has none; imported here so that it can import the rest of the module
+
     os.makedirs(folder, exist_ok=True)
     held = {}
     for c in free:
@@ -105,7 +106,11 @@ def own_processors(free, count, number, nodes=()):
     groups = [[c for c in node if c in free] for node in nodes]
     if not groups or max(len(g) for g in groups) < count:
         groups = [list(free)]
-    sets = [g[len(g) - count * (k + 1):len(g) - count * k] for g in reversed(groups) for k in range(len(g) // count)]
+    sets = []
+    for group in reversed(groups):
+        _, leftover = divmod(len(group), count)
+        for end in range(len(group), leftover, -count):
+            sets.append(group[end - count:end])
     if number >= len(sets):
         raise ValueError("%d runs of %d processors need more than the host has" % (number + 1, count))
     return set(sets[number])

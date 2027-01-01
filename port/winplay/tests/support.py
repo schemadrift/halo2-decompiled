@@ -1,5 +1,6 @@
 """port/winplay/tests/support.py: the list of checks for test.py and the helpers the checks share to create scratch
-folders, run the harness and temporarily replace its module and class attributes."""
+folders, run the harness and temporarily replace its module and class attributes.
+Start with @check, which registers a function when test.py imports its module."""
 
 import contextlib
 import os
@@ -7,13 +8,15 @@ import subprocess
 import sys
 import tempfile
 
-import run as command  # noqa: F401  (port/winplay/run.py: test.py's folder is on the path)
-from winplay.paths import HERE, OUT, ROOT, load_script  # noqa: F401
+import run  # noqa: F401  (load the modules of port/winplay/run.py for harness())
+from winplay.paths import HERE, OUT, ROOT
 
 CHECKS = []
 
 
 def check(fn):
+    """Add FN to the checks that test.py runs, and return it. FN passes when it returns.
+    If FN returns a truthy value, test.py prints it after the function's name. An exception fails it, and Skip skips it."""
     CHECKS.append(fn)
     return fn
 

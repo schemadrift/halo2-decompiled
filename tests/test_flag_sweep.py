@@ -1,3 +1,7 @@
+"""Test how matching.flag_sweep edits @flags lines, varies one flag at a time and parses scores.
+
+The Git status test checks that the command refuses a file with uncommitted changes.
+"""
 from matching import flag_sweep
 
 
@@ -35,7 +39,7 @@ def test_variants_do_not_repeat_an_axis():
 
 def test_results_reads_match_and_diff_lines():
     output = (
-        'DIFF   000a6430 simulation_object_state_take_over at +0x1 (549 bytes, retail 548), score 14\n'
+        'DIFF   000a6430 simulation_object_apply_state at +0x1 (549 bytes, retail 548), score 14\n'
         'MATCH  0011e5e0 segment_intersects_sphere\n'
     )
     assert flag_sweep.results(output) == {0xa6430: ('DIFF', 14), 0x11e5e0: ('MATCH', 0)}

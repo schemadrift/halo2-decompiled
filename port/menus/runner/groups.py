@@ -44,6 +44,7 @@ def last_join(script, group_start):
 
 def group_clocks(scripts):
     """Return (level start, {line: second}) for each copy on a clock starting at the group's first level.
+    If no copy has a timed lobby start press outside its level offsets, return (0.0, {}) for each copy.
     Each script supplies steps from read_steps and offsets from level_offsets. Before the level mark,
     subtract the group's start from script time. After the mark, count from this copy's own level start,
     which can be later if it joined after the first press of A on the lobby's start entry."""
@@ -54,10 +55,11 @@ def group_clocks(scripts):
     group_start = min(before) + LEVEL_START_AFTER
     starts = sorted(x["offsets"][s["line"]] + LEVEL_START_AFTER for x in scripts for s in x["steps"]
                     if starts_game(s) and s["line"] in x["offsets"])
-    clocks, ends = [None for _ in scripts], []      # ENDS: where a copy leaves a game's statistics
+    clocks, ends = [None for _ in scripts], []      # ENDS holds timed statistics presses from copies processed so far
     joined = [last_join(script, group_start) for script in scripts]
     late = [at is not None and at > -LEVEL_START_AFTER for at in joined]
-    # (first the copies that are in from the first game on, by whose ends the later ones' levels are known)
+    # (On this clock the first A on the start entry is at -LEVEL_START_AFTER, so a copy that joins after it is late. The
+    # copies that are in from the first game on come first: by their ends the later ones' levels are known.)
     for i in sorted(range(len(scripts)), key=lambda i: late[i]):
         steps, offsets, level = scripts[i]["steps"], scripts[i]["offsets"], 0.0
         if late[i]:

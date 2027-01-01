@@ -3,27 +3,34 @@
 
    states.py gives this file to port/link.py in the place of the port's
    start-up, which it includes as it is; nothing here is in the port's own
-   program, and with HALO2_PORT_CHECKS_STATES unset nothing here does
-   anything. The linker puts these functions of this file in front of the
-   game's (states.py has their names, and does it for a Windows program):
+   program. HALO2_PORT_CHECKS_STATES is the path of the file that the lines
+   go to, and with it unset nothing here does anything. The linker puts
+   functions of this file in front of the game's.
+   states.py reads their names out of this file (the __wrap_ names and those
+   given to STATES_OWN_SEED), and states_windows.py does the linker's part
+   for a Windows program. They are, by their names in this file:
 
-   - the one that says how long the last frame took. It says one tick,
+   - states_frame_time says how long the last frame took. It says one tick,
      whatever the clock says, so that every frame runs one tick and a run
      on a busy machine goes the way of one on a quiet machine;
-   - the one that takes a map's options before the map begins. From there to
+   - states_options takes a map's options before the map begins. From there to
      the end of the map's first tick the two random seeds are set to the same
      two numbers before every frame: the game's come from the clock, the
      screens shown while a map loads draw from the second as often as they
      are drawn. A game of several players draws its starting places from the
      number the game itself gets by chance, which is set to one number too;
-   - the one that ends a tick. After it the line is written.
-   - those by which the clock would reach the play all the same: the one that
-     reads the gamepads, with the clock it asks; the two that are an object's
-     part of a tick, before the physics and after them; the one that fires a
-     tick's shots; the two by which a voice moves its speaker's face and
-     hands; and those that draw random numbers from the seed that pictures
+   - states_tick_end stands in front of a function that the game calls near the
+     end of each tick (resource_loading_start_requested_waits in
+     src/main/game_loop.cpp). After it the line is written;
+   - those by which the clock would reach the play all the same: states_input
+     reads the gamepads, and states_clock is the clock it asks;
+     states_run_ticks runs the ticks of a frame; states_object and
+     states_object_after are an object's part of a tick, before the physics and
+     after them; states_shots fires a tick's shots; by states_voice_weight and
+     states_voice_curves a voice moves its speaker's face and hands; and those
+     made by STATES_OWN_SEED draw random numbers from the seed that pictures
      draw from. What each of them holds still is said where it stands below;
-   - the one that waits for the screen between two frames. In a level it does
+   - states_wait waits for the screen between two frames. In a level it does
      not wait: as many ticks a second as the processor makes.
 
    A line holds the tick, the map's number, the random seed the game draws
@@ -34,8 +41,8 @@
    help with the aim measures from them. A sum is of whole words, in the
    records' order, and says only whether two states are the same.
 
-   A level's ticks begin again from 1 when a level starts, when it goes back
-   to a checkpoint and when an opening ends. Each such beginning counts one
+   The tick is the game's own count. It falls when a level starts, when the
+   game goes back to a checkpoint and when an opening ends. Each such beginning counts one
    more 100,000 in the first column, and the seeds are set again there.
 
    HALO2_PORT_CHECKS_STATES_PLAY=PADS has the first PADS gamepads play in the
@@ -62,9 +69,12 @@
    so on the standard error.
 
    HALO2_PORT_CHECKS_STATES_DUMP=KEY writes the whole state once, after the
-   tick with that first column, to the file's name with .state behind it.
+   tick with that first column, to the file's name with .state appended.
    It holds what the game made of the player's data: states.py reads it,
-   says which fields differ, and deletes it. */
+   says which fields differ, and deletes it.
+
+   Begin at states_tick_end, the last function: it has all that happens
+   after a tick, in its order. */
 
 #include "../../link/start.cpp"
 #include "base_definitions.h"
@@ -120,6 +130,9 @@ enum { STATES_NEW_FILE = 01 | 0100 | 01000 };
 #else
 enum { STATES_NEW_FILE = 0x1 | 0x100 | 0x200 | 0x8000 };
 #endif
+/* STATES_POOLS: the most tables that are written. STATES_BEGINNING: what each beginning adds to the first column.
+   STATES_PASSED: the ticks of a level that comes before the one HALO2_PORT_CHECKS_STATES_MAP names. STATES_SETTLED: the
+   tick of a level from which the tour runs. STATES_STANDARD_ERROR: the number of the standard error's file. */
 enum { STATES_POOLS = 96, STATES_BEGINNING = 100000, STATES_PASSED = 30, STATES_SETTLED = 300, STATES_STANDARD_ERROR = 2 };
 
 static int states_file = -2;		/* -2: the setting is not read yet; -1: nothing is written */
@@ -127,12 +140,17 @@ static s_record_pool *states_pools[STATES_POOLS];
 static long states_pool_count;
 static bool states_first_tick;		/* a map has its options and has not run a tick */
 static long states_key = -1;		/* the first column of the last line */
-static long states_map = -2, states_ticks;	/* the level, and how many ticks it has run, those that a return to a checkpoint took back too */
+static long states_map = -2, states_ticks;	/* the level (-2: none yet), and how many ticks it has run, those that a return to a checkpoint took back too */
 static long states_games;		/* the games of several players that have begun */
 static bool states_pads_held;		/* the gamepads that play hold what the last tick gave them */
 static char states_line[16384];
 static int states_used;
 
+/* Two names for each function of the game's that this file stands in front of. The one with states_real_ is the
+   game's own,
+   which the linker calls __real_ and the game's name. The one without it is defined below and takes the calls that
+   come from
+   the game's other files. */
 real states_real_frame_time(void) __asm__("__real_?main_time_advance_frame@@YIMXZ");
 real states_frame_time(void) __asm__("__wrap_?main_time_advance_frame@@YIMXZ");
 void states_real_options(const void *options) __asm__("__real_?game_options_apply@@YIXPBUs_game_options@@@Z");
@@ -164,7 +182,7 @@ void states_run_ticks(long count, real *elapsed) __asm__("__wrap_?game_loop_run_
 void states_real_wait(void) __asm__("__real_?main_time_wait_for_vblank@@YIXXZ");
 void states_wait(void) __asm__("__wrap_?main_time_wait_for_vblank@@YIXXZ");
 extern __int64 g_main_time_wait_begin_vblank_count, g_main_time_wait_end_vblank_count;
-/* src/main_frame_timing.cpp, whose third field says that a frame waits for the screen's next blank */
+/* src/main/main_frame_timing.cpp, whose third field says that a frame waits for the screen's next blank */
 struct s_frame_timing
 {
 	short frame_interval, requested_interval;
@@ -182,7 +200,9 @@ static bool states_wanted(void)
 	return states_file >= 0;
 }
 
-/* the game's state in memory, without its last part, which the graphics device writes */
+/* Where the game's state lies in memory. states_size gives its bytes without the last part, 0x40000 bytes that the
+   graphics
+   device writes. */
 static byte *states_memory(void)
 {
 	return (byte *)g_game_state_cache.memory;
@@ -196,7 +216,7 @@ static long states_size(void)
 static void states_seeds(void)
 {
 	g_random_seeds->deterministic_seed = 0x12345678;
-	g_random_seeds->seed = 0x9abcdef0;
+	g_random_seeds->local_seed = 0x9abcdef0;
 }
 
 real states_frame_time(void)
@@ -213,10 +233,12 @@ real states_frame_time(void)
 static bool states_in_level(void)
 {
 	return g_current_game && g_current_game->is_running &&
-		(g_current_game->game_type == _game_state_campaign || g_current_game->game_type == _game_state_multiplayer);
+		(g_current_game->game_mode == _game_mode_campaign_level || g_current_game->game_mode == _game_mode_multiplayer);
 }
 
-/* The menus keep the screen's pace, since a script's presses come at their seconds. */
+/* Lets the frames of a level follow each other without a wait for the screen. The two counts are set as after a wait that
+   was over at once, and no frame is due. The menus keep the screen's pace, since a script's presses come at their seconds,
+   and so do the frames before a map's first tick. */
 void states_wait(void)
 {
 	if (!states_wanted() || !states_in_level() || states_first_tick)
@@ -241,9 +263,9 @@ void states_options(const void *options)
 	}
 }
 
-/* How long a button is held the game counts in the clock's milliseconds, a frame at a time, and a held button does its
-   work (another weapon taken, a seat) at a number of them. Here a frame is always as long as a tick: while the frame's
-   gamepads are read, its clock stands still for the thread that reads them, one tick after the last reading. */
+/* While a frame's gamepads are read, the clock stands still for the thread that reads them, one tick after the last
+   reading. The game counts in the clock's milliseconds how long a button is held, a frame at a time, and a held button does
+   its work (another weapon taken, a seat) at a number of them. So here a frame is always as long as a tick. */
 enum { STATES_FRAME_MS = 33 };
 static bool states_reading;
 static unsigned long states_reader;
@@ -260,7 +282,7 @@ void states_input(void)
 {
 	if (states_wanted())
 	{
-		/* (behind a level come menus, where only the script presses) */
+		/* (after a level come menus, where only the script presses) */
 		if (states_pads_held && !states_in_level())
 			states_play(NONE);
 		states_reader = states_thread();
@@ -272,16 +294,20 @@ void states_input(void)
 	states_reading = false;
 }
 
-/* The second seed is meant for what is only seen and heard. Pictures draw from it, as many times as the clock lets
+/* Sets the second random seed from the last tick written and the number of the part of a tick that comes next, so that the
+   part draws the same numbers in every run. Before the first line is written it does nothing.
+
+   The second seed is meant for what is only seen and heard. Pictures draw from it, as many times as the clock lets
    them, and so do the ticks: for the particles, for which of several like animations a unit plays, and for which of its
    recordings a line of speech is. A line's length is what the actors wait for, so left alone it takes two runs of a
    campaign level apart. It is set from the tick before each tick runs, again for each object before the physics and
-   after them, and for the shots: the draws before an object's own are as many as there are particles. Within an object's
-   part the same goes for one draw behind another, so the calls below have a seed of their own. */
+   after them, and for the shots: how many draws come before an object's own changes with the number of particles.
+   Within
+   an object's part the number of earlier draws can change too, so the calls below have a seed of their own. */
 static void states_seed(dword part)
 {
 	if (states_key >= 0 && states_wanted())
-		g_random_seeds->seed = states_second_seed((unsigned)states_key, part);
+		g_random_seeds->local_seed = states_second_seed((unsigned)states_key, part);
 }
 
 void states_run_ticks(long count, real *elapsed)
@@ -309,8 +335,13 @@ void states_shots(void)
 	states_real_shots();
 }
 
-/* A voice moves its speaker's face and hands, by where in it the device is and once its data is read from the disk: by the
-   clock, both. The head goes with them, and what an actor sees of another is a line to its head. So nobody's face moves. */
+/* How strongly a speaker's body follows its voice: always 0, so that nobody's face moves. states_voice_curves leaves
+   out the
+   voice's curves for the same reason. A voice moves its speaker's face and hands by where in it the device is and
+   once its
+   data is read from the disk, and both are the clock's doing. The head goes with them, and what an actor sees of
+   another is
+   a line to its head. */
 real states_voice_weight(long tag_index, short set_index, short permutation_index, long sample_index)
 {
 	return states_wanted() ? 0.0f : states_real_voice_weight(tag_index, set_index, permutation_index, sample_index);
@@ -322,17 +353,20 @@ void states_voice_curves(long object_index, long tag_index, s_sound_animation_cu
 		states_real_voice_curves(object_index, tag_index, curves, time);
 }
 
-/* A function of the game's that draws from the second seed, with one of this file's in front of it: for the length of the
-   call the seed is the call's own, and then it is as it was. */
+/* Gives the second seed a value of its own for as long as this object lives, and then puts the old one back. STATES_OWN_SEED
+   makes a function in front of one of the game's that holds such an object for the length of the call. Its symbol is the
+   game's function by its name for the linker, and its part is the number for states_seed: that of the animation, the unit,
+   the player or the sound that the call is about, else 1 for the effects, 2 to 4 for the particles and 5 for the marks on
+   the ground. */
 struct states_own_seed
 {
 	dword before;
 
-	states_own_seed(dword part) : before(g_random_seeds->seed) { states_seed(part); }
+	states_own_seed(dword part) : before(g_random_seeds->local_seed) { states_seed(part); }
 	~states_own_seed()
 	{
 		if (states_wanted())
-			g_random_seeds->seed = before;
+			g_random_seeds->local_seed = before;
 	}
 };
 #define STATES_OWN_SEED(result, name, symbol, parameters, arguments, part) \
@@ -373,23 +407,24 @@ STATES_OWN_SEED(long, effect_from_impact, "?effect_new_from_impact@@YIJPBTpoint3
 	(point3f const *point, vector3f const *direction, vector3f const *normal, long tag, long mode, long deterministic),
 	(point, direction, normal, tag, mode, deterministic), 1)
 STATES_OWN_SEED(long, effect_at_position, "?effect_start_at_object_position@@YIJJPBUs_effect_owner@@JMMPBTpoint3f@@PBTvector3f@@@Z",
-	(long tag, struct s_effect_owner const *owner, long object, real a, real b, point3f const *origin, vector3f const *direction),
-	(tag, owner, object, a, b, origin, direction), 1)
+	(long tag, struct s_effect_owner const *owner, long object, real scale_a, real scale_b,
+		point3f const *tint_color, vector3f const *direction), (tag, owner, object, scale_a, scale_b, tint_color, direction), 1)
 STATES_OWN_SEED(long, effect_attachment, "?effect_new_as_object_attachment@@YIJJJJJF@Z",
 	(long object, long tag, long scale_a, long scale_b, short color), (object, tag, scale_a, scale_b, color), 1)
 STATES_OWN_SEED(void, effect_at_marker, "?effect_start_at_named_marker@@YIXPBUs_effect_owner@@JJMJFMPBTpoint3f@@PBTvector3f@@@Z",
-	(struct s_effect_owner const *owner, long object, long marker, real a, long tag, short node, real b, point3f const *origin,
-		vector3f const *direction), (owner, object, marker, a, tag, node, b, origin, direction), 1)
+	(struct s_effect_owner const *owner, long object, long marker_name, real scale_a, long tag, short node, real scale_b,
+		point3f const *tint_color, vector3f const *direction),
+	(owner, object, marker_name, scale_a, tag, node, scale_b, tint_color, direction), 1)
 STATES_OWN_SEED(void, effect_on_node,
 	"?effect_new_on_object_node@@YIXPBUs_effect_owner@@MJJFFPAUs_effect_marker@@MPBTpoint3f@@PBTvector3f@@_N@Z",
-	(struct s_effect_owner const *owner, real a, long tag, long object, short node, short count, struct s_effect_marker *markers,
-		real b, point3f const *origin, vector3f const *direction, bool follows),
-	(owner, a, tag, object, node, count, markers, b, origin, direction, follows), 1)
+	(struct s_effect_owner const *owner, real scale_a, long tag, long object, short node, short count,
+		struct s_effect_marker *markers, real scale_b, point3f const *tint_color, vector3f const *direction, bool follows),
+	(owner, scale_a, tag, object, node, count, markers, scale_b, tint_color, direction, follows), 1)
 STATES_OWN_SEED(void, effect_moving,
 	"?effect_new_at_markers_with_velocity@@YIXPBUs_effect_owner@@PBTvector3f@@JPAUs_effect_marker@@JJMMPBTpoint3f@@1J@Z",
 	(struct s_effect_owner const *owner, vector3f const *velocity, long count, struct s_effect_marker *markers, long tag,
-		long object, real a, real b, point3f const *origin, vector3f const *direction, long mode),
-	(owner, velocity, count, markers, tag, object, a, b, origin, direction, mode), 1)
+		long marker_name, real scale_a, real scale_b, point3f const *tint_color, vector3f const *direction, long mode),
+	(owner, velocity, count, markers, tag, marker_name, scale_a, scale_b, tint_color, direction, mode), 1)
 STATES_OWN_SEED(void, effect_at_markers, "?effect_new_at_markers@@YIXPBUs_effect_owner@@JPAUs_effect_marker@@JJ@Z",
 	(struct s_effect_owner const *owner, long count, struct s_effect_marker *markers, long mode, long tag),
 	(owner, count, markers, mode, tag), 1)
@@ -400,12 +435,13 @@ STATES_OWN_SEED(long, particles_new, "?particle_system_create@@YIJPAUs_effect_pa
 	(definition, effect, tag, index, event), 2)
 STATES_OWN_SEED(void, particles_emitted,
 	"?particle_system_emit_at_transform@@YIXPAUs_particle_system_datum@@PAUs_particle_system_spawn@@PBUtransform4x3f@@_N@Z",
-	(struct s_particle_system_datum *system, struct s_particle_system_spawn *spawn, transform4x3f const *place, bool flag),
-	(system, spawn, place, flag), 3)
+	(struct s_particle_system_datum *system, struct s_particle_system_spawn *spawn, transform4x3f const *place,
+		bool for_first_person), (system, spawn, place, for_first_person), 3)
 STATES_OWN_SEED(void __stdcall, particles_tick, "?particle_systems_advance_roots@@YGXM@Z", (real dt), (dt), 4)
 STATES_OWN_SEED(void, decal, "?decal_place_at_point@@YIXPBTpoint3f@@PAUs_effect_source@@JPBTvector3f@@M_NJJ@Z",
-	(point3f const *point, struct s_effect_source *source, long tag, vector3f const *direction, real radius, bool deterministic,
-		long a, long b), (point, source, tag, direction, radius, deterministic, a, b), 5)
+	(point3f const *point, struct s_effect_source *source, long tag, vector3f const *trace_vector, real radius_scale,
+		bool deterministic, long sequence_index, long quad_points),
+	(point, source, tag, trace_vector, radius_scale, deterministic, sequence_index, quad_points), 5)
 
 static dword states_sum(dword sum, const void *data, long size)
 {
@@ -415,7 +451,8 @@ static dword states_sum(dword sum, const void *data, long size)
 	return sum;
 }
 
-/* the sum goes on from *at to a piece of the object that is left out, and *at behind the piece (one without a size is not there) */
+/* Adds the object's bytes from *at up to a piece that is left out, and moves *at past that piece. Returns the new sum. A
+   piece with no size is not there: the sum and *at stay as they are. The pieces must be given in the order they lie in. */
 static dword states_sum_to(dword sum, const byte *object, long *at, long offset, long size)
 {
 	if (size <= 0)
@@ -425,7 +462,8 @@ static dword states_sum_to(dword sum, const byte *object, long *at, long offset,
 	return sum;
 }
 
-/* An object's memory but for what is only seen and heard: its row in the cache of light (lighting_cache_index), which it
+/* Adds an object's memory to the sum, but for what is only seen and heard: its row in the cache of light
+   (lighting_cache_index), which it
    gets when a picture first shows it; the numbers of the lights, sounds and effects on it; its bones and the list of those
    it blends from (root_node in the header), some of which the game works out only for a picture
    (object_nodes_complete_for_rendering); and what a biped or a vehicle says, with the sound that plays. And but for two
@@ -470,7 +508,8 @@ static void states_line_end(void)
 	states_used = 0;
 }
 
-/* the tables of the state, by the mark each has in its head, and the first line: their names. (The search goes over free
+/* Finds the tables of the state by the mark each has in its head, and writes the first line, which has their names.
+   (The search goes over free
    records too, which a checked program has closed.) */
 __attribute__((no_sanitize("address"))) static void states_find_pools(void)
 {
@@ -478,7 +517,7 @@ __attribute__((no_sanitize("address"))) static void states_find_pools(void)
 	for (long at = 0; at + (long)sizeof(s_record_pool) <= states_size() && states_pool_count < STATES_POOLS; at += 4)
 	{
 		s_record_pool *pool = (s_record_pool *)(states_memory() + at);
-		if (pool->signature != 0x64407440 || !pool->data || pool->size <= 0 || pool->size > 0x10000 ||
+		if (pool->signature != DATA_ARRAY_SIGNATURE || !pool->data || pool->size <= 0 || pool->size > 0x10000 ||
 			pool->maximum_count > 0x2000)
 			continue;
 		states_pools[states_pool_count++] = pool;
@@ -512,7 +551,8 @@ static long states_number_of(const char *name)
 	return text ? states_number(text) : 0;
 }
 
-/* the gamepads that play: what each holds in the tick after this one, or nothing (key NONE) */
+/* Gives each gamepad that plays what it holds in the tick after this one. The key is the first column of this tick's line,
+   from which states_hold works it out. With the key NONE each of them lets everything go. */
 static void states_play(long key)
 {
 	static long pads = -1;
@@ -537,7 +577,7 @@ static long states_length(bool *last)
 		only = states_number_of("HALO2_PORT_CHECKS_STATES_MAP");
 		games = states_number_of("HALO2_PORT_CHECKS_STATES_GAMES");
 	}
-	if (g_current_game->game_type == _game_state_multiplayer)
+	if (g_current_game->game_mode == _game_mode_multiplayer)
 	{
 		*last = states_games == games;
 		return length;
@@ -547,13 +587,15 @@ static long states_length(bool *last)
 	return only && !*last ? STATES_PASSED : length;
 }
 
-/* The first column of this tick's line. A tick that is not behind the last one begins something: a level, a game, or the
-   way on from a checkpoint. */
+/* Brings states_map, states_ticks and states_games up to this tick and returns the first column of its line. A tick
+   with a
+   lower number than the last one begins something: a level, a game, or the way on from a checkpoint. The seeds are set
+   again there. */
 static long states_new_key(void)
 {
 	static long last = -1, beginnings = -1;
 	long tick = g_game_time_globals->game_time;
-	bool begins = beginnings < 0 || tick < last, several = g_current_game->game_type == _game_state_multiplayer;
+	bool begins = beginnings < 0 || tick < last, several = g_current_game->game_mode == _game_mode_multiplayer;
 	if (begins)
 	{
 		beginnings++;
@@ -561,7 +603,7 @@ static long states_new_key(void)
 		states_games += several;
 	}
 	last = tick;
-	/* (a level's ticks go on behind a checkpoint, so its map's number tells it from the next; a game of several players
+	/* (a level's ticks continue after a checkpoint, so its map's number tells it from the next; a game of several players
 	   has no checkpoints, and the next may be on the same map) */
 	bool goes_on = g_current_game->map_id == states_map && !(several && begins);
 	states_ticks = goes_on ? states_ticks + 1 : 1;
@@ -589,7 +631,7 @@ static void states_put_objects(void)
 	static bool aimed[4];
 	for (long i = 0; i < 4; i++)
 	{
-		bool aims = camera_get_view_type(i) <= 1;
+		bool aims = camera_get_view_type(i) <= _camera_view_following;
 		if (aims && aimed[i])
 			cameras = states_sum(cameras, &g_camera_observer_cameras[i].view.position, sizeof(point3f));
 		aimed[i] = aims;
@@ -622,8 +664,10 @@ static void states_put_tables(void)
 	}
 }
 
-/* The unit put into the middle of a trigger volume, half a unit above its floor or, where that has no room, at another
-   height. False when it stays where it is. */
+/* Moves a unit into the middle of a trigger volume and returns true. The first height tried is 0.5 above the volume's
+   floor,
+   or the middle of a volume less than 1 high. Where that has no room, other heights follow. Returns false when the unit
+   stays where it is. */
 static bool states_put_into_volume(long unit_index, long volume_index)
 {
 	const vector3f *size = &g_scenario->trigger_volume_entries[volume_index].extents;
@@ -671,7 +715,7 @@ static void states_tour(void)
 	}
 }
 
-/* ends a level that has run its ticks; behind the last one the program */
+/* Ends a level that has run its ticks. After the last level it ends the program. */
 static void states_end_level(void)
 {
 	bool is_last;

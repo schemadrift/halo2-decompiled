@@ -13,7 +13,8 @@
      layers. The lighter way uses the card's own cube maps and volumes and may round texels to bytes;
    - in the exact way, one sampler for every stage (the nearest texel, the edges clamped). The shader
      does the filter, the address modes and the border color itself (graphics_shader_texture.c), at the
-     level of detail the software path works out. The lighter way can use the card's filters (light_reads.h);
+     level of detail the triangle supplies or the shader calculates. The lighter way can use the card's
+     filters (light_reads.h);
    - its constants (the program's, the fog color, the coordinate scales, the alpha reference, the depth
      clip planes) in a uniform slot of its own;
    - one pipeline per shape and state, made ahead or when needed. The blend color and the stencil's
@@ -22,18 +23,20 @@
      blend unit rounds in its own way;
    - with a depth or stencil test, the depth buffer's image beside the color image, or alone if no color is written.
 
-   Every such draw comes here first, so the depths a later equal-depth test compares were all
-   written by one rasterizer. What the backend cannot take (a shader the driver refused, a texture
-   larger than the staging ring, a target larger than the depth buffer or overlapping it in a color pass)
-   goes to the software path, counted by its reason. */
+   While the backend is on, every such draw comes here first to keep draws that compare depths for equality
+   on one rasterizer when possible. What the backend cannot take (a shader with no usable pipeline, a texture
+   upload larger than the staging ring, a target larger than the depth buffer or overlapping it in a color pass
+   except for a draw into its stencil bytes) goes to the software path. The backend counts the reason if it stays on. */
 
 #define PORT_VULKAN_TEXTURES 1024                /* the most kept (port_vk_texture_rooms) */
-#define PORT_VK_TEXTURE_MB_MASK ((1u << 12) - 1)  /* low twelve bits of the requested megabytes */
+#define PORT_VK_TEXTURE_MB_MASK ((1u << 12) - 1)  /* the requested megabytes keep twelve bits, so that their
+                                                    number of bytes fits in 32 (port_vk_texture_over) */
 #define PORT_VULKAN_TEXTURE_BYTES (768u << 20)   /* the limit used to make room for texture images */
-/* the same where the processor draws, whose memory is the program's own addresses: past this many
-   bytes those textures go that no draw has read for ten seconds. What a view reads stays, up to the
-   bound above: a level may read 700 MB, and with a lower bound for all they would be made again in
-   every frame */
+/* This is the default lower limit when the processor draws and texture images use the program's
+   address space. Above it, a texture can go if its last read is no later than both the next-to-last
+   present with draws and the first present of the tenth previous second with a present.
+   The higher limit above applies regardless of age. A level may read 700 MB of textures.
+   A lower limit for all textures would force the backend to make some again every frame. */
 #define PORT_VULKAN_TEXTURE_BYTES_PROCESSOR (384u << 20)
 #define PORT_VULKAN_STAGING_BYTES (32u << 20)    /* the ring the textures' texels pass through */
 #define PORT_VULKAN_UNIFORM_SLOTS 4096           /* one for each draw that is not joined to the one before (like_draws.h):
@@ -42,14 +45,15 @@
                                                     vectors for the stipple pattern's 32 rows, rounded up to 256 bytes, the
                                                     largest alignment a host may ask of a slot */
 #define PORT_VULKAN_PIPELINES 4096
-/* a pixel stage triangle in the corners' buffer: its three corners (the place, the two colours,
+/* a pixel stage triangle in the corners' buffer: its three corners (the place, the two colors,
    four coordinates, the fog factor, one over w, the place as the software path takes it) and its
    record (four levels of detail, its depth plane or its plane of 1/w, its first float, its flag,
    one over its area, the planes of each coordinate over w, the window z's plane):
    PORT_PIXEL_TRIANGLE_FLOATS */
 #define PORT_VULKAN_TRIANGLE_FLOATS PORT_PIXEL_TRIANGLE_FLOATS
-/* and one of the lighter way: its corners alone */
-#define PORT_VULKAN_LIGHT_FLOATS (3 * PORT_PIXEL_CORNER_FLOATS)
+/* Local room for one triangle before a cut. Only the vectors in
+   port_light_layout go into the ring. */
+#define PORT_VULKAN_LIGHT_FLOATS (3 * 4 * (1 + PORT_LIGHT_PARTS))
 #if PORT_PIXEL_CORNER_FLOATS % 4 || PORT_PIXEL_RECORD_FLOATS % 4 || \
 	PORT_PIXEL_RECORD_Z_PLANE + 4 > PORT_PIXEL_RECORD_FLOATS
 #error "a pixel stage triangle's floats are not graphics_shader.h's"
@@ -67,12 +71,15 @@ struct port_vulkan_texture
 	int cube, swizzled;
 	int volume;                          /* a volume: its slices as layers in the exact way, depth of them at level 0 */
 	DWORD depth;
-	uint32_t layers;                     /* the image's layers: 6 a cube map, depth a volume in the exact way, else 1 */
+	uint32_t layers;                     /* 0 for a target's own image, 6 for a cube map,
+	                                        depth for a volume in the exact way, otherwise 1 */
 	unsigned char *kept;                 /* a copy of the bytes its image was filled from, which the
 	                                        next draw in a new epoch compares with the memory, or sooner if marked, */
 	size_t kept_size;                    /* and their count */
 	unsigned long compared_epoch;        /* the memory's epoch at which the kept copy was last found the
-	                                        memory's bytes (compared, or filled); 0 none */
+	                                        memory's bytes (compared, or filled); 0 none. The epoch is a
+	                                        count that moves on whenever the game may have written
+	                                        textures (port_memory_epoch) */
 	BYTE const *kept_low, *kept_high;    /* the memory the kept copy was taken from, from the first byte
 	                                        of level 0 to past the last level of the last face (palette apart):
 	                                        port_vulkan_memory_marked */
@@ -85,15 +92,15 @@ struct port_vulkan_texture
 	struct port_vulkan_image *target;    /* a render target's own image, read as it is: the view alone is this
 	                                        entry's (image and layout are the target's) */
 	int depth_copy;                      /* an image that holds the depth buffer's words as color
-	                                        bytes or its raw depths, made on the host device (port_vk_depth_colour) */
+	                                        bytes or its raw depths, made on the host device (port_vk_depth_color) */
 	int snapshot;                        /* an image of a render target's format that holds a copy of
 	                                        a target, made on the host device for a draw into that target,
 	                                        or, with levels, of the targets its levels are */
 	struct port_vulkan_image const *snapshot_of;  /* the target it was last copied from (level 0's), */
-	uint64_t snapshot_at;                /* and the last draw that took the copy */
+	uint64_t snapshot_at;                /* and the last draw that made or reused the copy */
 	unsigned long snapshot_changes;      /* the change stamp for a depth copy or the latest of the mip levels' */
 	int raw_depths;                      /* a shadow map's raw depths (a float a texel, read in all
-	                                        four parts: port_vk_depth_colour) */
+	                                        four parts: port_vk_depth_color) */
 	DWORD texel_bytes;                   /* a texture's image: 4 bytes a texel (each channel a whole
 	                                        number the shaders divide by its divisor), 16 four floats,
 	                                        PORT_VK_FOURS four texels' bytes (16 bytes a texel too:
@@ -107,30 +114,31 @@ struct port_vulkan_texture
 };
 static struct port_vulkan_texture port_vk_textures[PORT_VULKAN_TEXTURES];
 static size_t port_vk_texture_total;
-/* the textures kept. The fourth level reads more than 512; with room for
-   fewer than a view reads, some are let go and made again at every frame.
-   HALO2_PORT_VULKAN_TEXTURE_ROOM: how many the backend keeps (8 to 1,024;
-   unset, 1,024) and, after a comma, the megabytes of images past which
-   those go that no draw has read lately (port_vk_texture_over). On a
-   software host device their images lie in the game's own address space
-   (about 1 MB each: a texel of an image of fours is 16 bytes); where that
-   runs out the textures no draw needs are let go and the memory asked for
-   again (port_vk_allocate). Most searches go to port_vk_texture_top,
-   past the last entry used so far. The counts for the notes: the most
-   bytes of their images, those let go to make room for another */
+/* port_vk_texture_top is one past the last entry used so far. Most searches stop there.
+   port_vk_room_counts is for the notes: the most bytes of the textures' images, and the
+   textures let go to make room for another */
 static int port_vk_texture_top;
 static unsigned long long port_vk_room_counts[2];
 
 static size_t port_vk_texture_megabytes;         /* HALO2_PORT_VULKAN_TEXTURE_ROOM's, after its comma */
+/* Returns the maximum number of textures the table can hold. The first call reads
+   HALO2_PORT_VULKAN_TEXTURE_ROOM. The first number sets the capacity, from 8 to 1,024.
+   The default is 1,024. The low 12 bits of a number after a comma set the limit in megabytes
+   above which the backend can discard images it has not read lately (port_vk_texture_over).
+   A value of zero after masking selects the default limit.
+   The fourth level reads more than 512. With room for fewer than a view reads, some are let go and
+   made again at every frame. On a software host device their images lie in the game's own address
+   space (about 1 MB each: a texel of an image of fours is 16 bytes). Where that runs out the
+   textures no draw needs are let go and the memory asked for again (port_vk_allocate). */
 static int port_vk_texture_rooms(void)
 {
 	static int rooms = 0;
 	if (!rooms)
 	{
 		char const *v = getenv("HALO2_PORT_VULKAN_TEXTURE_ROOM");
-		char const *bytes = v ? strchr(v, ',') : NULL;
+		char const *comma = v ? strchr(v, ',') : NULL;
 		rooms = v && *v ? atoi(v) : PORT_VULKAN_TEXTURES;
-		port_vk_texture_megabytes = bytes ? strtoul(bytes + 1, NULL, 10) & PORT_VK_TEXTURE_MB_MASK : 0;
+		port_vk_texture_megabytes = comma ? strtoul(comma + 1, NULL, 10) & PORT_VK_TEXTURE_MB_MASK : 0;
 		rooms = rooms < 8 ? 8 : rooms > PORT_VULKAN_TEXTURES ? PORT_VULKAN_TEXTURES : rooms;
 	}
 	return rooms;
@@ -156,7 +164,14 @@ static unsigned long port_vk_compare_count[3];
 static VkSampler port_vk_the_sampler;    /* every stage's default (draw_states.h) */
 
 /* These pass numbers are part of the pipeline key saved with each shape. */
-enum { PORT_VK_PASS_COLOUR, PORT_VK_PASS_COLOUR_DEPTH, PORT_VK_PASS_DEPTH, PORT_VK_PASS_STENCIL_BYTES };
+enum { PORT_VK_PASS_COLOR, PORT_VK_PASS_COLOR_DEPTH, PORT_VK_PASS_DEPTH, PORT_VK_PASS_STENCIL_BYTES };
+/* The kind of a draw's pass: into the stencil bytes' image, into the depth image alone, or into a color image with a depth
+   image beside it or without one. */
+static int port_vk_pass_kind(int stencil_bytes, int depth_only, int has_depth)
+{
+	return stencil_bytes ? PORT_VK_PASS_STENCIL_BYTES : depth_only ? PORT_VK_PASS_DEPTH :
+		has_depth ? PORT_VK_PASS_COLOR_DEPTH : PORT_VK_PASS_COLOR;
+}
 
 /* a pipeline's shape and state */
 struct port_vulkan_pipeline_key
@@ -293,7 +308,7 @@ static int port_vk_pixel_draw_ready(void)
 	sizes[2].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 	sizes[2].descriptorCount = PORT_VULKAN_UNIFORM_SLOTS;
 	sizes[3].type = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
-	sizes[3].descriptorCount = 2 * PORT_VULKAN_UNIFORM_SLOTS;   /* the colour image's and the depth's */
+	sizes[3].descriptorCount = 2 * PORT_VULKAN_UNIFORM_SLOTS;   /* the color image's and the depth's */
 	memset(&pool_info, 0, sizeof(pool_info));
 	pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
 	pool_info.maxSets = PORT_VULKAN_UNIFORM_SLOTS;

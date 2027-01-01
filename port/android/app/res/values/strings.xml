@@ -8,8 +8,8 @@
     <string name="instructions">Choose the image of your disc, a file whose name mostly ends in .iso, or the folder containing default.xbe and maps. The game plays from an image where it lies and copies the files of a folder. Everything stays on this phone.</string>
     <string name="films">Films play if you include the optional bink folder. Tap anywhere to skip a film.</string>
     <string name="no_decoder">This build leaves out music and films.</string>
-    <string name="licences">Licences</string>
-    <string name="port_licence">Halo 2 (native port) · GPL-3.0-or-later\nhttps://github.com/kirklandsig/halo2-decompiled</string>
+    <string name="licenses">Licenses</string>
+    <string name="port_license">Halo 2 (native port) · GPL-3.0-or-later\nhttps://github.com/kirklandsig/halo2-decompiled</string>
     <string name="missing">This copy is missing %1$s or the file is empty. Choose the folder that contains default.xbe and the whole maps folder.</string>
     <string name="level">The maps folder has no levels. Copy the whole maps folder from your disc.</string>
     <string name="ready">Your copy is ready. Use touch or a gamepad. At the title, press Start. In menus, use the arrows, A to choose and B to go back.</string>
@@ -17,8 +17,9 @@
     <string name="ready_image">The game plays straight from your disc image, %1$s (%2$s). It is whole and %3$s. Keep the image on this phone where it is. Use touch or a gamepad. At the title, press Start. In menus, use the arrows, A to choose and B to go back.</string>
     <string name="with_films">has the films</string>
     <string name="without_films">has no films, which the game leaves out</string>
-    <string name="still_copied">The files you copied earlier are still on this phone and are not needed now. To make room, tap Delete game files.</string>
+    <string name="still_copied">The files you copied earlier are still on this phone and are not needed now. To make room, delete the app’s copy of the game with the button below.</string>
     <string name="image_gone">Your disc image is not where it was, or this app may not read it any more. Put it back or choose it again.</string>
+    <string name="no_picker">This device has no app to choose files with. Copy the files of your disc over by cable instead, into Android/data/io.github.kirklandsig.halo2port/files/game.</string>
     <string name="image_unread">This file could not be read. Keep the disc image in the phone’s own storage, for example in Download, and choose it there.</string>
     <string name="image_not_kept">This file can be read only now and not at the next start. Copy the disc image into the phone’s own storage, for example into Download, and choose it there.</string>
     <string name="choose_another">Choose another file.</string>
@@ -47,20 +48,55 @@
     <string name="play">Play</string>
     <string name="replace">Replace game files\n(map packs among them replace all the old packs)</string>
     <string name="packs">Add map packs\n(a folder with the same name is replaced)</string>
-    <string name="packs_ready">Map packs: %1$d. Look for their maps in the list of a custom game. The game hides some until you reach the last campaign level, and one made for another version may not start.</string>
+    <string name="packs_ready">Map packs: %1$d. Look for their maps in the list of a custom game. The game hides some until you have finished the last campaign level, and one made for another version may not start.</string>
     <string name="no_packs">This folder has no map pack that the game can read. Choose the folder that has one folder for each pack, each with all the files of its pack.</string>
     <string name="packs_left_out">Map packs copied: %1$d. Something else in the folder looks like a pack and was left out.</string>
     <string name="packs_faults">The game could not use all of your map packs.</string>
     <string name="pack_too_deep">%1$s: this pack lies too many folders deep. Move its folder straight into the folder content.</string>
     <string name="pack_packed">%1$s: a file in this folder is still packed, such as a ZIP. If it is a map pack, unpack it into a folder of its own.</string>
-    <string name="pack_no_list">%1$s: this folder has maps but no patch.lvl. Copy the pack again, with all its files.</string>
+    <string name="pack_no_list">%1$s: this folder has maps but neither patch.lvl nor patch_v3.lvl. Copy the pack again, with all its files.</string>
     <string name="pack_no_map">%1$s: this pack has no map in it. Copy the pack again, with all its files.</string>
     <string name="settings">Settings</string>
     <string name="settings_about">A change counts from the next start of the game.</string>
+    <string name="system_link">System Link in your Wi-Fi</string>
+    <string name="system_link_about">Off at first. Turn it on to play on a local network you trust. Everyone needs the same build. The app sends no reports on its own.</string>
+    <string name="no_wifi">To play System Link, join a Wi-Fi network or turn on your hotspot.</string>
     <string name="wide_picture">Wide picture, 16:9</string>
     <string name="wide_picture_about">A level shows more to the sides, and menus and letters get wider, as on the console.</string>
     <string name="stretched_picture">Stretch over the whole screen</string>
     <string name="stretched_picture_about">The picture fills the screen without bars around it, and on a long phone everything in it looks wider. The bars of a story scene stay, unless the picture is wide too.</string>
+    <string name="language">The game\'s language</string>
+    <string name="language_button">The game\'s language\n%1$s</string>
+    <string name="language_about">If your disc has no text in the language you choose, some menu items may be blank.</string>
+    <!-- In console order, with the phone first. See LanguageChoice. -->
+    <string-array name="languages">
+        <item>The phone\'s language</item>
+        <item>English</item>
+        <item>日本語</item>
+        <item>Deutsch</item>
+        <item>Français</item>
+        <item>Español</item>
+        <item>Italiano</item>
+        <item>한국어</item>
+        <item>中文</item>
+    </string-array>
+    <string name="shading">How the game draws</string>
+    <string name="shading_about">The faster way leaves the colors to the graphics chip, and some may be a hair lighter or darker than on the console. The exact way works out every dot as the console did. That is many times the work, and even a strong phone gets slow with it in places. Automatic takes the faster way on Qualcomm\'s chips (Adreno) and on small ones. If the game is jerky everywhere, choose Faster.</string>
+    <string name="shading_automatic">Automatic (faster or exact, by the kind of graphics chip)</string>
+    <string name="shading_faster">Faster</string>
+    <string name="shading_exact">Exact</string>
+    <string name="simpler_models">Simpler models</string>
+    <string name="simpler_models_about">Use the look of the original game when four players share one screen, which may make play smoother on a slow phone.</string>
+    <string name="direct_window">Let the graphics chip show the picture (a try-out)</string>
+    <string name="direct_window_about">This can show each picture sooner by keeping it on the graphics chip.</string>
+    <string name="chip_corners">Let the graphics chip finish the triangles (a try-out)</string>
+    <string name="chip_corners_about">With Faster shading this can save the processor work on a slow phone. Exact shading ignores this choice.</string>
+    <string name="second_core">Second processor core for drawing (a try-out)</string>
+    <string name="second_core_about">The game and the drawing then have a processor core each, which may help a slow phone. The picture stays the same.</string>
+    <string name="fast_cores">Keep the game on the fast processor cores (a try-out)</string>
+    <string name="fast_cores_about">If your phone has at least two fast cores, the game and any separate drawing thread will try to use only those cores.</string>
+    <string name="slim_controller">Show the slim controller</string>
+    <string name="slim_controller_about">The console had a big controller first and a slimmer one later. The sign-in screen and the game’s settings show the big one until you tick this. Nothing else changes.</string>
     <string name="controller_buttons">Controller buttons</string>
     <string name="controller_buttons_about">Tap a line, then press the button on your controller that you want for it. If that button stood for another one, the two change places. The directions, the way the sticks move and the buttons on the screen stay as they are. This holds for every controller, from the next start of the game.</string>
     <string name="white_and_black">The console’s controller had a white and a black button, and today’s controllers do not. The left shoulder button, L1 or LB, stands for white and the right one, R1 or RB, for black, until you change them here.</string>
@@ -102,6 +138,40 @@
         <item>Mode (the button in the middle)</item>
     </string-array>
     <string name="numbered_button">Button %1$d</string>
+    <string name="arrange">Arrange the touch buttons</string>
+    <string name="arrange_about">Move, resize or hide buttons. Choose which ones stay down after a tap.</string>
+    <string name="arrange_help">Drag to move. Tap beside the controls to hide or show these keys. With Tap to hold on, tap once to hold and again to let go. A double tap acts as the second touch lands.</string>
+    <string name="none_marked">Touch a button to change it</string>
+    <!-- A control or "All buttons", and its size in percent. -->
+    <string name="size">%1$s\n%2$d %%</string>
+    <string name="all">All buttons</string>
+    <string name="stick">Stick</string>
+    <string name="minus">−</string>
+    <string name="plus">+</string>
+    <string name="smaller">Make the marked one smaller</string>
+    <string name="larger">Make the marked one larger</string>
+    <string name="all_smaller">Make all smaller</string>
+    <string name="all_larger">Make all larger</string>
+    <string name="covered">These lie over each other: %1$s</string>
+    <string name="counter">Counter</string>
+    <string name="hide_button">Hide button</string>
+    <string name="show_button">Show button</string>
+    <string name="hold_on">Tap to hold: on</string>
+    <string name="hold_off">Tap to hold: off</string>
+    <string name="arrange_reset">All as at first</string>
+    <string name="arrange_done">Done</string>
+    <string name="arrange_leave">Do you want to keep the buttons as they are now?</string>
+    <string name="arrange_keep">Keep</string>
+    <string name="arrange_drop">Don\'t keep</string>
+    <string name="tap_to_crouch">Tap to crouch</string>
+    <string name="tap_to_crouch_about">Tap Crouch once to crouch and again to stand. This also sets Tap to hold for Crouch.</string>
+    <string name="double_tap_left">Double tap on the left</string>
+    <string name="double_tap_right">Double tap on the right</string>
+    <string name="tap_nothing">Nothing</string>
+    <string name="double_tap_about">Tap twice quickly in the same free spot. The second touch presses at once, even if you drag. You can steer on the other half and hold a button on either half. Hidden buttons get a short press.</string>
+    <string name="touch">Look around by touch</string>
+    <string name="touch_about">How fast the view turns when you drag on the right side of the screen, also while your finger holds Fire or Grenade. Above 1.0 the view keeps turning for a moment after a quick flick, although your finger has left the screen. Touch a free place on the right side to stop it.</string>
+    <string name="touch_speed">Speed: %1$s\n(at 2.0 half the drag turns the view as far)</string>
     <string name="tilt">Aim by tilting the phone</string>
     <string name="tilt_about">The view turns as you turn the phone, together with your thumb or a gamepad. The gyroscope runs only while you play a level.</string>
     <string name="tilt_missing">This phone has no gyroscope, so the game cannot tell how you turn it.</string>
@@ -111,8 +181,10 @@
     <string name="tilt_speed">Speed: %1$s\n(at 1.0 the view turns as far as the phone)</string>
     <string name="tilt_invert_horizontal">Swap left and right</string>
     <string name="tilt_invert_vertical">Swap up and down</string>
-    <string name="delete">Delete game files</string>
-    <string name="confirm">Delete this app’s game files, including map packs, any files copied by cable and any unfinished copy? Your saves and a disc image you chose will stay.</string>
+    <!-- The first page's button, the question that it opens, and that question's own button. The first two say what goes and what stays. -->
+    <string name="delete">Delete the app’s copy of the game\n(your own disc image or folder, your saves and your settings stay)</string>
+    <string name="confirm_delete">Delete the copy of the game that this app keeps for itself?\n\nThis goes: the files the app copied, its map packs, what you put into the app’s own folder by cable, and an unfinished copy.\n\nThis stays: your own disc image or the folder you copied from, your saves and your settings.</string>
+    <string name="delete_copy">Delete the app’s copy</string>
     <string name="cancel">Cancel</string>
     <string name="checking">Checking the game files…</string>
     <string name="copying">Copying · %1$s left</string>
@@ -125,7 +197,8 @@
     <string name="share">Share report</string>
     <string name="privacy">The report includes the app build, phone model, Android version, graphics details and recent diagnostics. You choose where to send it.</string>
     <string name="paused">Sound was interrupted. Check your headphones and volume before continuing.</string>
-    <string name="leave">The game is paused. Ending it goes back to the last save.</string>
+    <string name="leave">The game is paused. If you end it in a campaign level that you play alone, it saves your last checkpoint first.</string>
+    <string name="closing">Ending the game. This can take some seconds.</string>
     <string name="resume">Resume</string>
     <string name="exit">End game</string>
     <string name="ended">The game ended.</string>

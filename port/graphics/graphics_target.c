@@ -4,7 +4,8 @@
 
    The software path clears the target's own memory. The drawing backend (graphics_vulkan.c) clears its own image.
    Before the game reads or writes the memory, it gets the image's newer pixels. Before the backend uses the image
-   again, it gets any changes from memory. With HALO2_PORT_GRAPHICS_CHECK the clear runs both ways.
+   again, it gets any changes from memory. With HALO2_PORT_GRAPHICS_CHECK the software path also
+   clears memory for comparison when the backend requests it.
 
    Start at port_raster_wait for queued draws and port_memory_changes for texture comparisons after a write.
    port_target_passed decides which draws and clears to keep in a skipped frame. */
@@ -23,9 +24,9 @@ struct port_target_counts port_target_counts;
 /* ---- targets ----
 
    A target is known by where its data is, not by its header: the game makes headers of its own over the frame buffers'
-   memory (frame_buffers_create has one over the depth buffer's data as a colour target). */
+   memory (frame_buffers_create has one over the depth buffer's data as a color target). */
 
-/* the colour formats in rows with 32 bits a pixel: 0x12 and 0x1e, the twins of the game's bitmap formats 11 and 10
+/* Return 1 for a color format in rows with 32 bits a pixel: 0x12 or 0x1e, the twins of the game's bitmap formats 11 and 10
    (g_texture_hardware_format_table). render_device_create_basic asks for the back buffer in 6, whose twin is 0x12, and
    frame_buffers_create's views of the frame buffers carry 0x12.
 
@@ -47,7 +48,7 @@ static int port_target_memory(DWORD physical, size_t bytes)
 {
 	if (port_video_contains(physical, bytes))
 		return 1;
-	return physical >= 0x61000u && physical < PORT_VIDEO_PHYSICAL_START && bytes <= PORT_VIDEO_PHYSICAL_START - physical;
+	return physical >= PORT_PHYSICAL_START && physical < PORT_VIDEO_PHYSICAL_START && bytes <= PORT_VIDEO_PHYSICAL_START - physical;
 }
 
 /* what the kinds of target below have in common: the surface's first level, its rows PITCH bytes apart */
@@ -65,7 +66,7 @@ static void port_target_describe_as(struct D3DPixelContainer const *surface, str
 }
 
 /* Return the format of a surface in rows, or zero if the header lacks a size or data.
-   Neither colour nor depth targets in rows use format zero. */
+   Neither color nor depth targets in rows use format zero. */
 static inline __attribute__((always_inline)) DWORD port_row_target_format(struct D3DPixelContainer const *surface)
 {
 	if (!surface || !surface->Size || !surface->Data)
@@ -131,13 +132,18 @@ int port_swizzled_describe(struct D3DPixelContainer const *surface, struct port_
 
 static struct port_step_counts port_step_counts;
 
-/* Every draw the software path has queued is drawn before the device reads or writes memory that one may still write
-   (graphics_queue.c's port_raster_finish) */
+/* Wait until every draw the software path has queued is drawn (graphics_queue.c's port_raster_finish), and count the
+   wait under this step. The device waits before it reads or writes memory a queued draw may still write.
+   For a known range it can instead call port_raster_wait_memory to wait for draws that touch that range. */
 void port_raster_wait(int step)
 {
-	uint64_t began = step == PORT_STEP_BACKEND ? 0 : port_time_clock(), took;
+	uint64_t began, took;
 	port_target_counts.raster_waits++;
 	port_step_counts.waits[step]++;
+	/* (There is nothing to wait for as long as the backend makes every draw. A level's frame asks some 2,000 times) */
+	if (port_raster_unused())
+		return;
+	began = step == PORT_STEP_BACKEND ? 0 : port_time_clock();
 	port_stop_begin();
 	port_raster_finish();
 	port_stop_end();
@@ -314,21 +320,24 @@ void port_swizzled_count(struct port_target const *swizzled, int clear)
    new run. In a skipped frame, keep the draws and clears for:
 
    - a swizzled target during the first PORT_LATE_SWIZZLED_LIMIT requests of a run, counting once per frame;
-   - a linear colour target on the first request, if neither of the last two drawn frames used it.
+   - a linear color target on the first request, if neither of the last two drawn frames used it.
      Some targets alternate between two buffers, so we check both frames.
 
-   The front and back buffers are always skipped. If the game keeps a picture after the limit, it may see
-   the last drawn frame's version, up to one drawing interval old. */
+   The front and back buffers are always skipped. After the limit, the game may see an older picture.
+   It can be more than one drawing interval old if drawn frames do not update the target.
+
+   A late target is one in the list below, port_late_targets: a target that a later frame may read. Its entry
+   holds the last frame that asked for it and the last drawn frame that asked for it. */
 #define PORT_LATE_SWIZZLED_LIMIT 32
 #define PORT_LATE_TARGETS 64
 static struct port_late_target
 {
 	DWORD low, bytes;       /* its memory */
-	unsigned long drawn;    /* the last drawn frame that drew into it, by the count of drawn frames; 0 none */
+	unsigned long drawn;    /* the last drawn frame that asks for it, by the count of drawn frames. 0 means none. */
 	int swizzled;
 	unsigned long asked;    /* the last frame that asked for it, drawn or left out, by its present; 0 none */
 	unsigned previous_request_frames;  /* in this run, allowing a one-frame gap */
-	int made;               /* whether that frame makes it if it is left out */
+	int made;               /* whether draws and clears into it are kept if that frame is skipped */
 } port_late_targets[PORT_LATE_TARGETS];
 static unsigned port_late_count;
 
@@ -375,7 +384,7 @@ static int port_late_target_asked(struct port_target const *target, unsigned lon
 	return late->made;
 }
 
-/* whether the target is the back or the front buffer's memory, which every drawn frame begins anew */
+/* whether the target is the back or the front buffer's memory. A swap exchanges the two. */
 static int port_target_is_the_frame(struct port_target const *target)
 {
 	struct port_resource const *back = port_graphics.back_buffer, *front = port_graphics.front_buffer;
@@ -402,16 +411,16 @@ int port_target_passed(int clear)
 
 /* ---- the clear ----
 
-   A clear covers the viewport; every caller passes no rectangles. With a letterboxed picture
-   (g_frame_storage.scaled) on the frame buffer, render_target_clear first calls render_target_clear_full_screen,
-   which sets the viewport to
+   A clear covers the viewport; every caller passes no rectangles. When g_frame_storage.scaled requests
+   viewport scaling and the main target is the frame buffer, render_target_clear first calls
+   render_target_clear_full_screen, which sets the viewport to
    the whole 640 x 480, clears, and puts the saved viewport back.
 
    The flags are the graphics unit's clear word. render_target_clear makes it of the game's own flags: bit 0 gives 0xf0
-   (the colour), bits 1 to 4 give 0x10, 0x20, 0x40 and 0x80 (a channel each), bits 5 and 6 give 1 (the depth) and 2 (the
+   (the color), bits 1 to 4 give 0x10, 0x20, 0x40 and 0x80 (a channel each), bits 5 and 6 give 1 (the depth) and 2 (the
    stencil). */
 
-/* the bytes of a pixel's word that the colour flags cover, by the channels that the public register descriptions of the
+/* the bytes of a pixel's word that the color flags cover, by the channels that the public register descriptions of the
    unit give them: red 0x10, green 0x20, blue 0x40, alpha 0x80 */
 static DWORD port_clear_mask(DWORD flags)
 {
@@ -498,7 +507,7 @@ static void port_depth_clear(DWORD flags, float z, DWORD stencil)
 	port_target_counts.depth_software_clears++;
 }
 
-/* The colour part on a swizzled target; 0 with no memory for its copy in rows. The backend clears its own image where
+/* The color part on a swizzled target; 0 with no memory for its copy in rows. The backend clears its own image where
    the clear writes the whole word. The copy in rows is for the check's twin, for a clear of some channels and for the
    software path */
 static int port_swizzled_clear(struct port_target const *target, DWORD mask, D3DCOLOR color)
@@ -561,7 +570,7 @@ void port_target_clear(DWORD flags, D3DCOLOR color, float z, DWORD stencil)
 	port_depth_clear(flags, z, stencil);
 	if (!mask || !port_target_describe(surface, &target))
 	{
-		/* (counted: no colour asked, or a target the device cannot work on, as a 16-bit render texture) */
+		/* Count a missing color request, an unsupported target or a failed allocation for swizzled rows. */
 		if (!mask || !port_swizzled_describe(surface, &target) || !port_swizzled_clear(&target, mask, color))
 			port_target_counts.uncleared++;
 		return;
@@ -669,15 +678,15 @@ void port_backend_draw_counts(unsigned long counts[10])
 	counts[3] = port_target_counts.triangles;
 	counts[4] = port_target_counts.pixels;
 	port_program_counts(&counts[5], &counts[6]);
-	counts[7] = port_target_counts.frames_near;
+	counts[7] = port_target_counts.frames_one_step_off;
 	port_push_counts(&counts[8], &counts[9]);
 }
 
-void port_backend_counts(unsigned long counts[8])
+void port_backend_counts(unsigned long counts[PORT_BACKEND_COUNTS])
 {
 	port_raster_wait(PORT_STEP_CHECK);
-	counts[6] = port_target_counts.frames_checked;
-	counts[7] = port_target_counts.frames_different;
+	counts[PORT_BACKEND_FRAMES_CHECKED] = port_target_counts.frames_checked;
+	counts[PORT_BACKEND_FRAMES_DIFFERENT] = port_target_counts.frames_different;
 	counts[0] = port_target_counts.software_clears;
 	counts[1] = port_target_counts.backend_clears;
 	counts[2] = port_target_counts.uncleared;

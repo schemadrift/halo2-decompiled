@@ -1,7 +1,9 @@
 /* port/runtime/memory_linux.h implements the Linux page operations
    that memory.c describes. A mapping can start at any page and replace
-   part of another mapping in one step. linux/mapping_test.c also includes
-   this header to test how older kernels handle fixed addresses. */
+   part of another mapping in one step. Start with port_pages_new for the
+   game's pages and port_twin_map_views for the two views of graphics memory.
+   linux/mapping_test.c also includes this header to test how older kernels
+   handle fixed addresses. */
 #ifndef PORT_MEMORY_LINUX_H
 #define PORT_MEMORY_LINUX_H
 
@@ -37,7 +39,8 @@ static int port_protection(DWORD protection)
    64 KB in an app. At the bottom it tries once more from the top so
    freed addresses come back into use.
 
-   When the caller supplies no address, port_pages_new first searches
+   With an address, port_pages_new maps exactly there or returns NULL
+   with errno set. When the caller supplies no address, it first searches
    below 0x80000000. If that fails, an app gives up, standalone ARM64
    searches a higher range and other builds let the host choose. */
 #ifdef PORT_APP
@@ -83,28 +86,10 @@ static void *port_pages_low(size_t length, int protection)
 	return port_pages_in(length, protection, PORT_VIRTUAL_START, PORT_VIRTUAL_END, &last);
 }
 
-static void *port_pages_new(void *address, size_t length, int protection)
+static void *port_pages_map(void *address, size_t length, int protection)
 {
-	void *result = address ? NULL : port_pages_low(length, protection);
-#ifdef PORT_APP
-	if (!address && !result)
-	{
-		port_app_no_room("virtual pages below 2 GB");
-		errno = ENOMEM;
-		return NULL;
-	}
-#elif defined(__aarch64__)
-	/* A free choice by the kernel would usually be above 4 GB. Leave
-	   the fixed places to their owners on either side. */
-	if (!address && !result)
-	{
-		static uintptr_t high = 0xf0000000u;
-		return port_pages_in(length, protection, 0x84000000u, 0xf0000000u, &high);
-	}
-#endif
-	if (result)
-		return result;
-	result = mmap(address, length, protection, MAP_PRIVATE | MAP_ANONYMOUS | (address ? MAP_FIXED_NOREPLACE : 0), -1, 0);
+	void *result = mmap(address, length, protection, MAP_PRIVATE | MAP_ANONYMOUS |
+		(address ? MAP_FIXED_NOREPLACE : 0), -1, 0);
 	if (result == MAP_FAILED)
 		return NULL;
 	if (address && port_unmap_misplaced(result, address, length))
@@ -122,6 +107,38 @@ static void *port_pages_new(void *address, size_t length, int protection)
 	}
 #endif
 	return result;
+}
+
+/* Where to try next when the low range is full. */
+#ifdef PORT_APP
+static void *port_pages_above_low(size_t length, int protection)
+{
+	port_app_no_room("virtual pages below 2 GB");
+	errno = ENOMEM;
+	return NULL;
+}
+#elif defined(__aarch64__)
+/* A free choice by the kernel would usually be above 4 GB. Leave
+   the fixed places to their owners on either side. */
+static void *port_pages_above_low(size_t length, int protection)
+{
+	static uintptr_t high = 0xf0000000u;
+	return port_pages_in(length, protection, 0x84000000u, 0xf0000000u, &high);
+}
+#else
+static void *port_pages_above_low(size_t length, int protection)
+{
+	return port_pages_map(NULL, length, protection);
+}
+#endif
+
+static void *port_pages_new(void *address, size_t length, int protection)
+{
+	void *result;
+	if (address)
+		return port_pages_map(address, length, protection);
+	result = port_pages_low(length, protection);
+	return result ? result : port_pages_above_low(length, protection);
 }
 
 static int port_pages_free(void *address, size_t length)
@@ -190,13 +207,26 @@ static int port_pages_to_reservation(void *address, size_t length)
 	return port_reserve(address, length, MAP_FIXED) == address;
 }
 
+/* a new mapping starts on a page boundary; protections for the twin
+   block's pages */
+#ifdef PORT_LOW_IMAGE
+/* On a phone's 16 KB pages the two views start 4 KB into a
+   page. Share that page with the game's tail as on Windows. */
+#define PORT_HOST_UNIT 0x4000u
+#else
+#define PORT_HOST_UNIT 0x1000u
+#endif
+#define PORT_HOST_READ_WRITE (PROT_READ | PROT_WRITE)
+#define PORT_HOST_NO_ACCESS PROT_NONE
+
 static int port_pages_protect(void *start, size_t length, int protection)
 {
 #ifdef PORT_LOW_IMAGE
-	/* The last 4 KB share a host page with live graphics memory.
-	   They cannot be protected separately on a 16 KB kernel. */
-	const uintptr_t tail = (PORT_PHYSICAL_BASE | PORT_PHYSICAL_END) & ~(uintptr_t)0x3fff;
-	if ((uintptr_t)start == tail && sysconf(_SC_PAGESIZE) == 0x4000 && length <= 0x4000)
+	/* The last 4 KB of the game's memory share a host page with live graphics
+	   memory. They cannot be protected separately on a 16 KB kernel, so they
+	   stay as they are and the call reports success. */
+	const uintptr_t tail = (PORT_PHYSICAL_BASE | PORT_PHYSICAL_END) & ~(uintptr_t)(PORT_HOST_UNIT - 1);
+	if ((uintptr_t)start == tail && sysconf(_SC_PAGESIZE) == PORT_HOST_UNIT && length <= PORT_HOST_UNIT)
 		return 0;
 #endif
 	return mprotect(start, length, protection);
@@ -219,17 +249,16 @@ static void port_heap_free(void *block)
 	free(block);
 }
 
-/* a new mapping starts on a page boundary; protections for the twin
-   block's pages */
-#ifdef PORT_LOW_IMAGE
-/* On a phone's 16 KB pages the two views start 4 KB into a
-   page. Share that page with the game's tail as on Windows. */
-#define PORT_HOST_UNIT 0x4000u
-#else
-#define PORT_HOST_UNIT 0x1000u
-#endif
-#define PORT_HOST_READ_WRITE (PROT_READ | PROT_WRITE)
-#define PORT_HOST_NO_ACCESS PROT_NONE
+/* Only Windows has a separate diagnostic for graphics addresses
+   beyond the system's limit for a 32-bit program. */
+static int port_twin_out_of_range(uintptr_t from, uintptr_t to, char *line, size_t size)
+{
+	(void)from;
+	(void)to;
+	(void)line;
+	(void)size;
+	return 0;
+}
 
 /* one view of the twin block's file at an address: 0,
    PORT_HOST_TWIN_TAKEN when something sits in the range, or -1. In a held
@@ -244,8 +273,9 @@ static int port_twin_view(int fd, uintptr_t address, size_t size, int held)
 	return port_unmap_misplaced(result, wanted, size) ? PORT_HOST_TWIN_TAKEN : 0;
 }
 
-/* a view taken away; in a held place the reservation replaces it in one
-   step (port_twin_place_close) */
+/* Unmaps a view outside a held place and returns 0 on success or -1 on failure.
+   In a held place, returns 0 and leaves the view mapped so that
+   port_twin_place_close can replace it with the reservation in one step. */
 static int port_twin_unmap_view(uintptr_t address, size_t size, int held)
 {
 	return held ? 0 : munmap((void *)address, size);

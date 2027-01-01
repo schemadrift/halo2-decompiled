@@ -64,7 +64,9 @@ int port_draw_room_for(unsigned count)
    change (its constants, the program itself). The results are the ones a
    vertex by itself gives, bit for bit; a program that writes constants or
    has an operation the blocks do not know runs each vertex as it ends.
-   HALO2_PORT_VERTEX_HELD: unset or 1, so; 0, each vertex as it ends */
+   HALO2_PORT_VERTEX_HELD=0 runs each vertex as it ends. Unset or any other
+   value allows blocks if HALO2_PORT_VERTEX_FOUR permits them and
+   HALO2_PORT_VERTEX_PLAN selects the decoded program without checks. */
 static float port_draw_held[PORT_PROGRAM_BLOCK][PORT_VERTEX_REGISTERS][4];
 static unsigned port_draw_held_count;          /* the last of the primitive's vertices, not run yet */
 static int port_draw_held_mode = -1;
@@ -108,7 +110,7 @@ void port_draw_begin(D3DPRIMITIVETYPE primitive)
 	port_graphics.in_begin = 1;
 	port_graphics.primitive = primitive;
 	port_graphics.primitives_begun++;
-	port_visibility_drawing();
+	port_visibility_mark_water();
 	if (port_frames_fewer && port_target_passed(0))
 		port_draw_mode = port_program_writes_constants() ? PORT_DRAW_VERTICES_ONLY : PORT_DRAW_SKIP;
 	else
@@ -200,12 +202,13 @@ static void port_vertex_data(int index, float a, float b, float c, float d)
 	}
 }
 
-/* D3DDevice_SetVertexData2f/2s/4f/4ub/Color(index, ...): between begin and end (and the
-   game's own push words), a register's two or four values. The two-value forms fill the
-   other two with 0 and 1. The colour and byte forms give each byte as a fraction of 255:
-   interface_quad_draw_corners gives its colour in register 9 as a colour word, and the
+/* D3DDevice_SetVertexData2f/2s/4f/4ub/Color(index, ...) sets two or four values in a register.
+   The game mixes these calls with push words between Begin and End. It also sets registers
+   before stream draws outside Begin and End. The two-value forms fill the
+   other two with 0 and 1. The color and byte forms give each byte as a fraction of 255:
+   interface_quad_draw_corners gives its color in register 9 as a color word, and the
    game's built-in program (g_vertex_shader_builtin_code) moves register 9 straight to the
-   colour output, whose parts run from 0 to 1. */
+   color output, whose parts run from 0 to 1. */
 PORT_GFX_CALL(D3DDevice_SetVertexData2f);
 void WINAPI port_D3DDevice_SetVertexData2f(int index, float a, float b)
 {
@@ -224,7 +227,9 @@ void WINAPI port_D3DDevice_SetVertexData4f(int index, float a, float b, float c,
 	port_vertex_data(index, a, b, c, d);
 }
 
-/* Divide under the draw's current rounding mode. The texel table uses the mode at startup. */
+/* Sets a register from four bytes, each as a fraction of 255. It divides here, under the draw's
+   current rounding mode. The texel table (port_over_255 in graphics_texel_reads.c) holds the same
+   fractions, but under the rounding mode at startup. */
 static inline __attribute__((always_inline)) void port_vertex_bytes(int index, BYTE a, BYTE b, BYTE c, BYTE d)
 {
 	port_vertex_data(index, (float)a / 255.0f, (float)b / 255.0f, (float)c / 255.0f, (float)d / 255.0f);
@@ -236,7 +241,7 @@ void WINAPI port_D3DDevice_SetVertexData4ub(int index, BYTE a, BYTE b, BYTE c, B
 	port_vertex_bytes(index, a, b, c, d);
 }
 
-/* a colour word: red, green, blue and alpha (the word has alpha in its
+/* a color word: red, green, blue and alpha (the word has alpha in its
    top byte, then red, green and blue: graphics_target.c) */
 PORT_GFX_CALL(D3DDevice_SetVertexDataColor);
 void WINAPI port_D3DDevice_SetVertexDataColor(int index, D3DCOLOR color)

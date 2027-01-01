@@ -1,5 +1,7 @@
-"""Check how the graphics tools report build failures and test results, and verify the frame checksum.
-The tests cover both runners without needing a console ABI or a driver."""
+"""Check how the graphics tools build tests, report results and compute the frame checksum.
+The build checks cover the order of objects, which warnings count as failures and when a failed build stops.
+The result checks cover run_built for a test built like the game and run_host_test for a host C test.
+The tests replace the calls that compile and start programs. They need no compiler or graphics driver."""
 
 import contextlib
 import io
@@ -17,6 +19,25 @@ class GraphicsToolsTest(unittest.TestCase):
         self.clean = SimpleNamespace(returncode=0, stderr="")
         self.warning = SimpleNamespace(returncode=0, stderr="warning\n")
         self.failed = SimpleNamespace(returncode=1, stderr="error\n")
+
+    def test_command_logs_keep_both_streams_in_order(self):
+        exe = tools.OUT / "example"
+        result = SimpleNamespace(stdout="out", stderr="err\n", returncode=0)
+        with patch.object(tools.subprocess, "run", return_value=result), patch.object(Path, "write_text"), \
+                patch.object(tools, "compile_and_link_test", return_value=exe), \
+                patch.object(tools, "run_test_program", return_value=(result.stdout, result.stderr, 0)):
+            tools.run(["cc", exe], self.log)
+            tools.run_built(exe, self.log, words=("levels", 2))
+            tools.run_host_test("example.c", [], self.log)
+        self.assertEqual(self.log, [f"$ cc {exe}\nouterr\n", f"$ {exe} levels 2\nouterr\n", f"$ {exe}\nouterr\n"])
+
+    def test_compile_diagnostic_keeps_last_3000_characters_after_stripping(self):
+        tail = "x" * 2999 + "!"
+        self.failed.stderr = "prefix" + tail + "\n "
+        with patch.object(tools, "game_cxx", return_value=[]), patch.object(tools, "run", return_value=self.failed), \
+                contextlib.redirect_stdout(io.StringIO()) as said:
+            self.assertIsNone(tools.build_test("example.c", [], self.log))
+        self.assertEqual(said.getvalue(), "example.c: the test did not compile\n" + tail + "\n")
 
     def test_device_keeps_failure_after_clean_compile(self):
         sources = [tools.GRAPHICS / name for name in ("a.c", "b.c", "c.c")]
@@ -62,7 +83,7 @@ class GraphicsToolsTest(unittest.TestCase):
             self.assertEqual(run.call_count, 2)
             self.assertEqual(said.getvalue(), "%s: %s failed\nerror\n" % (label, name))
 
-    def test_only_host_build_rejects_warnings(self):
+    def test_game_build_takes_warnings_and_host_build_does_not(self):
         with patch.object(tools, "game_cxx", return_value=["cxx"]), \
                 patch.object(tools, "run", side_effect=[self.warning, self.clean, self.warning]) as run, \
                 contextlib.redirect_stdout(io.StringIO()) as said:
@@ -97,12 +118,12 @@ class GraphicsToolsTest(unittest.TestCase):
         output = "done 1 failure\nPASS case first\nFAIL case second\nPASS incomplete\n"
         errors = "FAIL case diagnostic\n"
         checks = {"case": [("PASS", "first"), ("FAIL", "second")]}
-        for stdout, status, calls in ((output, 1, checks), ("", "timeout", {})):
+        for stdout, status, expected in ((output, 1, checks), ("", "timeout", {})):
             with patch.object(tools, "run", return_value=self.clean), patch.object(Path, "write_text"), \
                     patch.object(tools, "run_test_program", return_value=(stdout, errors, status)):
                 host = tools.run_host_test("example.c", [], self.log)
                 game = tools.run_built(tools.OUT / "example", self.log)
-            self.assertEqual(host, dict(calls=calls, done=bool(stdout), status=status, output=stdout))
+            self.assertEqual(host, dict(checks=expected, done=bool(stdout), status=status, output=stdout))
             self.assertEqual(game, dict(host, output=stdout + "stderr: " + errors))
 
     def test_frame_checksum(self):

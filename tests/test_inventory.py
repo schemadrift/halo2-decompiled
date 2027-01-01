@@ -5,14 +5,46 @@ and config/owners.json. The disassembly checks marked retail use RETAIL_XBE
 or orig/default.xbe and skip if the image is absent.
 """
 import hashlib
+import sys
 
 import pytest
 from capstone import CS_ARCH_X86, CS_MODE_32, Cs
 
-from inventory import COLUMNS, apply_owners, load_owners, check_retail, function_name, check_unique, \
-    fill_from_neighbours, is_eh_stub, library_hits, merge, owner, read_rows, write_rows
+from image_samples import build_xbe
+from inventory import COLUMNS, apply_owners, load_owners, check_retail, function_name, check_unique, main, \
+    fill_from_neighbors, is_eh_stub, library_hits, merge, owner, read_rows, write_rows
 from inventory import DATA_RANGES, KNOWN_STARTS, NOT_STARTS, OWNERS_JSON, in_data
 from xbe import FUNCTIONS_CSV
+
+
+@pytest.mark.parametrize('missing', ['xbe', 'xdk'])
+def test_missing_input_names_the_path_and_option(missing, tmp_path, monkeypatch, capsys):
+    xbe = tmp_path / 'sample.xbe'
+    sdk = tmp_path / 'sdk'
+    out = tmp_path / 'functions.csv'
+    if missing == 'xdk':
+        build_xbe(xbe)
+        monkeypatch.setattr('inventory.RETAIL_SHA256', hashlib.sha256(xbe.read_bytes()).hexdigest())
+        path, setting = sdk / 'lib' / 'libcmt.lib', 'XDK_DIR'
+    else:
+        path, setting = xbe, 'RETAIL_XBE'
+    monkeypatch.setattr(sys, 'argv', ['inventory.py', '--xbe', str(xbe), '--xdk', str(sdk), '--out', str(out)])
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 2 and not out.exists()
+    output = capsys.readouterr()
+    assert not output.out and len(output.err.splitlines()) == 1
+    assert str(path) in output.err and setting in output.err and '--' + missing in output.err
+
+
+def test_inventory_preserves_read_errors(monkeypatch):
+    def denied(path):
+        raise PermissionError(path)
+
+    monkeypatch.setattr('inventory.check_retail', denied)
+    monkeypatch.setattr(sys, 'argv', ['inventory.py', '--xbe', 'private.xbe'])
+    with pytest.raises(PermissionError, match='private.xbe'):
+        main()
 
 
 def test_inventory_rejects_wrong_xbe(tmp_path):
@@ -52,16 +84,16 @@ def test_owner_rules():
 def _fill(*owners):
     """Return the owners after filling gaps in a sequence of inventory rows."""
     rows = [dict(va=f'{0x1000 + i * 16:08x}', owner=o) for i, o in enumerate(owners)]
-    fill_from_neighbours(rows)
+    fill_from_neighbors(rows)
     return [r['owner'] for r in rows]
 
 
-def test_fill_from_neighbours():
-    assert _fill('third:havok', None, 'third:havok') == ['third:havok'] * 3
+def test_fill_from_neighbors():
+    assert _fill('third:physics_library', None, 'third:physics_library') == ['third:physics_library'] * 3
     assert _fill('xdk:xvoice', None, None, 'xdk:xvoice') == ['xdk:xvoice'] * 4
 
-    assert _fill('third:havok', None, 'game') == ['third:havok', 'game', 'game']
-    assert _fill(None, 'third:havok') == ['game', 'third:havok']
+    assert _fill('third:physics_library', None, 'game') == ['third:physics_library', 'game', 'game']
+    assert _fill(None, 'third:physics_library') == ['game', 'third:physics_library']
     assert _fill('xdk:xvoice', None) == ['xdk:xvoice', 'game']
     assert _fill('game', None, 'game') == ['game'] * 3
 
@@ -74,7 +106,6 @@ def test_fill_from_neighbours():
 def _eh(code, handlers=()):
     """Test for an exception-handling stub at 0x374000 given known frame handler addresses."""
     md = Cs(CS_ARCH_X86, CS_MODE_32)
-    md.detail = True
     return is_eh_stub(list(md.disasm(code, 0x374000)), set(handlers))
 
 
@@ -102,10 +133,12 @@ def test_is_eh_stub():
     assert not _eh(bytes.fromhex('b900104000') + jmp)
     assert not _eh(bytes.fromhex('8bc1') + jmp)
 
-    assert not _eh(bytes.fromhex('558bec33c05dc3'))
-    assert not _eh(bytes.fromhex('33c0c3'))
-    assert not _eh(bytes.fromhex('558bec') + jmp)
-    assert not _eh(bytes.fromhex('33c0') + jmp)
+    frame = bytes.fromhex('558bec')  # push ebp, then mov ebp, esp
+    zero = bytes.fromhex('33c0')     # xor eax, eax
+    assert not _eh(frame + zero + bytes.fromhex('5dc3'))  # pop ebp, then ret
+    assert not _eh(zero + b'\xc3')  # ret
+    assert not _eh(frame + jmp)
+    assert not _eh(zero + jmp)
 
 
 def test_check_unique():
@@ -133,9 +166,9 @@ TEXT = (0x10000, 0x400000)
 
 def test_game_end_turns_game_rows_above_it_into_library_code():
     rows = _rows((0x12000, 'game'), (0x2cb8bf, 'game'), (0x2cb8c0, 'game'), (0x2cb900, 'xdk:libcmt'),
-                 (0x2cc000, 'third:havok'), (0x2cd000, 'game'), (0x500000, 'game'))
+                 (0x2cc000, 'third:physics_library'), (0x2cd000, 'game'), (0x500000, 'game'))
     apply_owners(rows, {'game_end': '0x2cb8c0', 'ranges': []}, TEXT)
-    assert [r['owner'] for r in rows] == ['game', 'game', 'other:library', 'xdk:libcmt', 'third:havok',
+    assert [r['owner'] for r in rows] == ['game', 'game', 'other:library', 'xdk:libcmt', 'third:physics_library',
                                           'other:library', 'game']  # last: outside .text
 
 
@@ -190,27 +223,18 @@ def test_no_inventory_row_starts_in_data():
 
 
 @pytest.mark.retail
-def test_wmadec_code_reads_its_tables_as_data(retail_xbe):
-    from xbe import Xbe
-    image = Xbe(retail_xbe)
-    md = Cs(CS_ARCH_X86, CS_MODE_32)
-    ins = next(md.disasm(image.read(0x38d2be, 16), 0x38d2be))
-    assert (ins.mnemonic, ins.op_str) == ('mov', 'edx, dword ptr [edi*4 + 0x392830]')
-    assert in_data(0x392830)
-
-
-@pytest.mark.retail
-@pytest.mark.parametrize('va, op_str, target', [
-    (0x37a154, 'dword ptr [0x386b0c], 0', 0x386b0c),               # DSOUND
-    (0x3d9907, 'esi, dword ptr [0x3e02e8]', 0x3e02e8),             # XNET
-    (0x3fd840, 'eax, dword ptr [ecx*4 + 0x4039e8]', 0x4039e8),     # D3D
+@pytest.mark.parametrize('va, mnemonic, op_str, target', [
+    (0x38d2be, 'mov', 'edx, dword ptr [edi*4 + 0x392830]', 0x392830),   # WMADEC
+    (0x37a154, 'cmp', 'dword ptr [0x386b0c], 0', 0x386b0c),             # DSOUND
+    (0x3d9907, 'cmp', 'esi, dword ptr [0x3e02e8]', 0x3e02e8),           # XNET
+    (0x3fd840, 'cmp', 'eax, dword ptr [ecx*4 + 0x4039e8]', 0x4039e8),   # D3D
 ])
-def test_library_code_reads_its_section_tails_as_data(retail_xbe, va, op_str, target):
+def test_library_code_reads_its_section_tails_as_data(retail_xbe, va, mnemonic, op_str, target):
     from xbe import Xbe
     image = Xbe(retail_xbe)
     md = Cs(CS_ARCH_X86, CS_MODE_32)
     ins = next(md.disasm(image.read(va, 16), va))
-    assert (ins.mnemonic, ins.op_str) == ('cmp', op_str)
+    assert (ins.mnemonic, ins.op_str) == (mnemonic, op_str)
     assert in_data(target)
 
 

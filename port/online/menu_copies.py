@@ -15,8 +15,10 @@ import subprocess
 import sys
 import time
 import zlib
+from contextlib import contextmanager
 
-from menu_screens import Names, image_symbols, mapped_base, read_gamertag, read_wide_text
+from menu_screens import ALL_DATA_KINDS, MIN_POINTER, WRITABLE_DATA_KINDS, Names, image_symbols, mapped_base, \
+    read_gamertag, read_wide_text
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
@@ -24,6 +26,7 @@ LINK = os.path.join(ROOT, "port", "link.py")
 # how often the program of a copy on a desktop of its own is looked for, and how
 # long its status is waited for once the command that started it has ended
 DESKTOP_FIND_EVERY, DESKTOP_STATUS_WAIT = 0.5, 15.0
+STDERR_BLOCK_SIZE = 65536
 WINDOWS_END_LINE = "end"            # menu_pad.c: the copy ends itself
 
 
@@ -57,8 +60,8 @@ class DesktopCopy:
         """The program's process, or the command's while there is none."""
         if self.found is None and self.status is None and time.time() - self.searched >= DESKTOP_FIND_EVERY:
             self.searched = time.time()
-            got = self.link.windows_image_process(self.image, self.marker)
-            self.found = got and got[0]
+            process = self.link.windows_image_process(self.image, self.marker)
+            self.found = process and process[0]
         return self.found or self.starter.pid
 
     def poll(self):
@@ -89,14 +92,14 @@ class Copy:
         self.lines = []           # (seconds, line) of the standard error
         self.proc = None
         self.lead_log = []        # (seconds, whether the copy leads its session), each change (Session)
-        self.house_log = []       # (seconds, the session's machines, players, type and map), each change (Session)
+        self.session_details_log = []  # (seconds, the session's machines, players, type and map), each change (Session)
         self.guests = 0           # --guests: the gamepads beside the first
         self.made_guests = 0      # --make-guests
         self.fighter = None       # menu_fight.py's Fighter, with a "fight" step in the plan
-        self.frames = 0
+        self.snapshots_kept = 0
         self.frame_seen = None
         self.status = None
-        self.signalled = False
+        self.signaled = False
         self.planner = None
         self.screen_log = []      # (seconds, screens) each time they changed
         self.windows = None       # --windows: (the image, its preferred load address)
@@ -134,17 +137,22 @@ class Copy:
                 self.record_stderr(out, time.time() - start, line)
                 out.flush()
 
+    def record_windows_stderr(self, out, t, raw):
+        """Decode one Windows log line and record it at the batch's read time."""
+        self.record_stderr(out, t, raw.decode("utf-8", "replace").rstrip("\r"))
+
     def follower(self, path, start):
-        """A Windows copy's standard error, which goes to a file: its whole
-        lines as they come, each with the second it was read, until the
-        copy has ended and the file has no more."""
+        """Record a Windows copy's standard error from the file at PATH until
+        the copy has ended and the file has no more. Each whole line is
+        recorded as it comes, with the second it was read. A last line
+        without an end is recorded too."""
         pending = b""
         with open(os.path.join(self.folder, "stderr.txt"), "w") as out, open(path, "rb") as stream:
             while True:
-                data = stream.read(65536)
+                data = stream.read(STDERR_BLOCK_SIZE)
                 if not data:
                     if self.proc.poll() is not None:
-                        data = stream.read(65536)     # what came between the read and the end
+                        data = stream.read(STDERR_BLOCK_SIZE)     # what came between the read and the end
                         if not data:
                             break
                     else:
@@ -156,16 +164,15 @@ class Copy:
                     continue
                 t = time.time() - start
                 for raw in whole.split(b"\n"):
-                    line = raw.decode("utf-8", "replace").rstrip("\r")
-                    self.record_stderr(out, t, line)
+                    self.record_windows_stderr(out, t, raw)
                 out.flush()
             if pending:
-                line = pending.decode("utf-8", "replace").rstrip("\r")
-                self.record_stderr(out, time.time() - start, line)
+                self.record_windows_stderr(out, time.time() - start, pending)
 
     def ask_end(self):
-        """--windows: the pad's "end" line, once: the copy ends itself
-        (False for a copy without a pad file, which runs to its limit)."""
+        """Ask a Windows copy to end itself: write the pad's "end" line, once.
+        Return True, or False for a copy without a pad file, which runs to
+        its limit."""
         if not self.planner:
             return False
         if not self.asked_end:
@@ -185,7 +192,8 @@ SAVE_NAME_FILE = "savename.port"    # port/runtime: each save is a folder of the
 # connected, an empty name when the profile is signed in with no account)
 PROFILE_FILE = "profile"
 PROFILE_FILE_NAME = 0x8           # 32 wide characters
-PROFILE_FILE_ACCOUNT = 0x48       # 16 bytes
+PROFILE_FILE_ACCOUNT = 0x48
+PROFILE_HEADER_SIZE = PROFILE_FILE_ACCOUNT + 16  # through the last byte of the account name
 
 
 def profile_accounts(root):
@@ -195,10 +203,10 @@ def profile_accounts(root):
     for path in sorted(glob.glob(os.path.join(root, "u", "*", PROFILE_FILE))):
         try:
             with open(path, "rb") as f:
-                data = f.read(PROFILE_FILE_ACCOUNT + 16)
+                data = f.read(PROFILE_HEADER_SIZE)
         except OSError:
             continue
-        if len(data) < PROFILE_FILE_ACCOUNT + 16:
+        if len(data) < PROFILE_HEADER_SIZE:
             continue
         name = read_wide_text(data, PROFILE_FILE_NAME, 32)
         account = read_gamertag(data, PROFILE_FILE_ACCOUNT)
@@ -216,6 +224,8 @@ def named_saves(root):
     return len(glob.glob(os.path.join(root, "u", "*", SAVE_NAME_FILE)))
 
 
+# The (drive, slot) of each file of the game's map cache. The header of a
+# finished file holds the path of the map it was copied from.
 # A map path in the header means the copy is complete. cache_copy_advance
 # clears the header before copying (state 7) and writes it last (state 14).
 # The path occupies 256 bytes at +0x20 in the 0x800-byte header.
@@ -223,7 +233,7 @@ def named_saves(root):
 # cache_file_path_from_slot (0x214cc0) names each file cache%03d.map.
 # cache_file_choose_slot (0x214b80) assigns slots 0 and 1 on z: to the
 # shared maps, 2 on n: to the main menu, 3 to multiplayer and 4 and 5
-# to the campaign (src/cache_file_slots.cpp).
+# to the campaign (src/maps/cache_file_slots.cpp).
 CACHE_SLOTS = [("z", 0), ("z", 1), ("n", 2), ("n", 3), ("n", 4), ("n", 5)]
 CACHE_HEADER_PATH = 0x20
 
@@ -259,16 +269,23 @@ class CacheSlots:
 
 # ---------------------------------------------------------------- its pictures
 
+BMP_MIN_HEADER_BYTES = 54
+# Byte offsets of the fields in the BMP header.
+BMP_PIXEL_OFFSET_FIELD = 10
+BMP_DIMENSIONS_OFFSET = 18
+BMP_BITS_PER_PIXEL_OFFSET = 28
+
+
 def png_of_bmp(data):
     """Convert a 32-bit BMP frame to PNG bytes, or return None for an
     unsupported or incomplete frame. Rows run bottom up for positive
     heights and top down for negative heights. Ignore the fourth byte
     of each blue, green, red pixel."""
-    if len(data) < 54 or data[:2] != b"BM":
+    if len(data) < BMP_MIN_HEADER_BYTES or data[:2] != b"BM":
         return None
-    offset, = struct.unpack_from("<I", data, 10)
-    width, height = struct.unpack_from("<ii", data, 18)
-    bits, = struct.unpack_from("<H", data, 28)
+    offset, = struct.unpack_from("<I", data, BMP_PIXEL_OFFSET_FIELD)
+    width, height = struct.unpack_from("<ii", data, BMP_DIMENSIONS_OFFSET)
+    bits, = struct.unpack_from("<H", data, BMP_BITS_PER_PIXEL_OFFSET)
     if bits != 32 or width <= 0 or height == 0:
         return None
     rows = []
@@ -286,8 +303,8 @@ def png_of_bmp(data):
     def chunk(kind, body):
         return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body) & 0xffffffff)
 
-    bit_depth, rgb, deflate, adaptive_filter, no_interlace = 8, 2, 0, 0, 0
-    header = struct.pack(">IIBBBBB", width, abs(height), bit_depth, rgb, deflate, adaptive_filter, no_interlace)
+    bit_depth, color_type, deflate, adaptive_filter, no_interlace = 8, 2, 0, 0, 0
+    header = struct.pack(">IIBBBBB", width, abs(height), bit_depth, color_type, deflate, adaptive_filter, no_interlace)
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + \
         chunk(b"IDAT", zlib.compress(b"".join(rows), 6)) + chunk(b"IEND", b"")
 
@@ -310,26 +327,45 @@ def snapshot(copy, start):
     png = png_of_bmp(data)
     if png is None:
         return
-    copy.frames += 1
-    with open(os.path.join(copy.folder, "frames", "%04d-%06.1fs.png" % (copy.frames, time.time() - start)), "wb") as f:
+    copy.snapshots_kept += 1
+    name = "%04d-%06.1fs.png" % (copy.snapshots_kept, time.time() - start)
+    with open(os.path.join(copy.folder, "frames", name), "wb") as f:
         f.write(png)
 
 
 # ---------------------------------------------------------------- its frames, and what --watch names
 
-# The copy's frames: with HALO2_PORT_GAMEPADS=0, menu_pad.c counts the game's reads of its
-# first gamepad (menu_pad_reads), which the game makes once a frame (its input
-# update, XInputGetState for the port); the runner reads the count with the
-# screens, once a second, and the summary gives the seconds a frame over the
-# whole run, each minute and each join (from the join's A to its end).
+# The copy's frame times are estimated from menu_pad_reads. With
+# PORT_ONLINE_MENU_PAD set and HALO2_PORT_GAMEPADS=0, menu_pad.c counts
+# reads of the first gamepad, usually one per frame. Checks for which
+# gamepad takes first place also count. The runner reads the count with
+# the screens once a second. The summary gives the seconds a frame over the
+# whole run, each minute and each join (from the request to tap Down and A
+# to the end of the join).
 READS_SYMBOL = "menu_pad_reads"
+
+
+@contextmanager
+def read_copy_memory(pid):
+    """Open the copy once and give the caller a read(address, size) function for this sample."""
+    with open("/proc/%d/mem" % pid, "rb", buffering=0) as mem:
+        def read(address, size):
+            mem.seek(address)
+            return mem.read(size)
+
+        yield read
+
+
+def format_frame_time(seconds):
+    """Show seconds per frame to two places, or a dash for a missing or zero interval."""
+    return "%.2f" % seconds if seconds else "-"
 
 
 class FrameTimes:
     def __init__(self, image, samples=None):
         self.address = None
         for address, kind, name in image_symbols(image)[0]:
-            if kind in "bBdD" and name == READS_SYMBOL:
+            if kind in WRITABLE_DATA_KINDS and name == READS_SYMBOL:
                 self.address = address
         # copy -> [(seconds, reads)]. Readers for different images can share
         # this dict so a join report includes frame counts from every copy.
@@ -341,9 +377,8 @@ class FrameTimes:
             return
         pid, moved = where
         try:
-            with open("/proc/%d/mem" % pid, "rb", buffering=0) as mem:
-                mem.seek(self.address + moved)
-                data = mem.read(4)
+            with read_copy_memory(pid) as read:
+                data = read(self.address + moved, 4)
         except OSError:
             return
         if len(data) == 4:
@@ -367,23 +402,33 @@ class FrameTimes:
         t0, t1 = samples[0][0], samples[-1][0]
         frames, each = self.between(name, t0, t1)
         out = ["  frame times (the game's reads of its gamepad, one a frame): %d frames from %.0f to %.0f s, "
-               "%s s a frame" % (frames, t0, t1, "%.2f" % each if each else "-")]
+               "%s s a frame" % (frames, t0, t1, format_frame_time(each))]
         minutes = []
         m = t0
         while m < t1:
-            n, e = self.between(name, m, min(m + 60, t1))
-            minutes.append("%.2f" % e if e else "-")
+            _, each = self.between(name, m, min(m + 60, t1))
+            minutes.append(format_frame_time(each))
             m += 60
         out.append("    each minute from %.0f s: %s" % (t0, " ".join(minutes)))
         for start, end, result, others in joins:
-            n, e = self.between(name, start, end)
+            frames, each = self.between(name, start, end)
             text = "    join from %.1f to %.1f s (%s): %d frames here, %s s a frame" % (
-                start, end, result, n, "%.2f" % e if e else "-")
+                start, end, result, frames, format_frame_time(each))
             for other in others:
-                on, oe = self.between(other, start, end)
-                text += "; %s %d frames, %s s a frame" % (other, on, "%.2f" % oe if oe else "-")
+                frames, each = self.between(other, start, end)
+                text += "; %s %d frames, %s s a frame" % (other, frames, format_frame_time(each))
             out.append(text)
         return out
+
+
+def read_watched(read, address, through, size):
+    """Read a watched value, following the pointer first for ->OFFSET, or return empty bytes for null."""
+    if through is not None:
+        pointer, = struct.unpack("<I", read(address, 4))
+        if pointer < MIN_POINTER:
+            return b""
+        address = pointer + through
+    return read(address, size)
 
 
 class Watch:
@@ -396,7 +441,7 @@ class Watch:
     def __init__(self, image, specs):
         data = {}
         for address, kind, name in image_symbols(image)[0]:
-            if kind in "bBdDrR":
+            if kind in ALL_DATA_KINDS:
                 data.setdefault(Names.plain(name), address)
         self.items = []
         for spec in specs:
@@ -414,20 +459,9 @@ class Watch:
             return
         pid, moved = where
         try:
-            with open("/proc/%d/mem" % pid, "rb", buffering=0) as mem:
+            with read_copy_memory(pid) as read:
                 for spec, address, through, size in self.items:
-                    address += moved
-                    if through is not None:
-                        mem.seek(address)
-                        (pointer,) = struct.unpack("<I", mem.read(4))
-                        if pointer < 0x10000:
-                            data = b""
-                        else:
-                            mem.seek(pointer + through)
-                            data = mem.read(size)
-                    else:
-                        mem.seek(address)
-                        data = mem.read(size)
+                    data = read_watched(read, address + moved, through, size)
                     if self.last.get((copy.name, spec)) == data:
                         continue
                     self.last[(copy.name, spec)] = data

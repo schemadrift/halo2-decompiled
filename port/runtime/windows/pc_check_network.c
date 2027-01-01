@@ -56,7 +56,11 @@ static int best_card_address(unsigned char *address)
 	return best ? 0 : -1;
 }
 
-/* ---- the test's PCs ---- */
+/* ---- the test's PCs ----
+
+   The test's setting PORT_PC_CHECK_NETWORK chooses one of four: "none" is on no network and "refused" gets no socket
+   (part_network puts the two functions below in place), "two" is on two networks, and the way out of "tunnel" is a
+   tunnel (networks makes up the list of cards for these). */
 
 #define LIST_NETWORKS 0x4004747f /* the socket library's question for the PC's networks */
 
@@ -162,8 +166,9 @@ struct port_adapter
 /* the kinds of network that a tunnel may be listed as */
 enum { NETWORK_DIALLED = 23, NETWORK_VIRTUAL = 53, NETWORK_TUNNEL = 131 };
 
-/* how many network cards have an address, and whether the one with this address
-   looks like a tunnel (a provider's or an office's private way through the net) */
+/* Counts network cards whose first address is present and differs from 0.0.0.0.
+   Checks whether the card whose first address matches this one looks like a tunnel
+   (a provider's or an office's private way through the net). */
 static int networks(const unsigned char *own, int *tunnel)
 {
 	static struct port_adapter list[32];
@@ -217,7 +222,8 @@ static int is_for_private(const char *rule)
 	return strstr(rule, "|Profile=Private|") || !strstr(rule, "|Profile=");
 }
 
-/* the rules for what comes in to the game's program. After a "no" to the
+/* Reports whether Windows's firewall lets other PCs reach the game's program,
+   by its rules for what comes in to that program. After a "no" to the
    firewall's question there is one that refuses, and it does not ask again.
    A "yes" for private networks alone leaves two: one that allows there, and
    one that refuses on public networks, which is as it should be */
@@ -264,7 +270,8 @@ static void look_at_firewall(void)
 
 /* ---- packets from this PC to itself ---- */
 
-/* The second search continues just past the first socket's port. */
+/* The loopback ports that look_at_packets tries. The socket that stays gets the first free one from FIRST_TEST_PORT through
+   LAST_STAYS_PORT. The search for the one that leaves continues just past that port, through LAST_LEAVES_PORT. */
 enum { FIRST_TEST_PORT = 41000, LAST_STAYS_PORT = 41099, LAST_LEAVES_PORT = 41199 };
 
 /* Try successive loopback ports. Return zero on success and leave address at the last
@@ -294,7 +301,9 @@ static void check_competing_bind(int second, const struct port_net_address *here
 
 enum { PACKET_ROOM = 16 };
 
-/* Read one packet without waiting. Only the payload matters to this check. */
+/* Read one packet without waiting. Return the number of bytes copied to DATA after skipping the header, up to PACKET_ROOM.
+   Return 0 for a short header. Return a negative number if there is none or the read failed: port_net_host_last_reason gives
+   PORT_NET_ERROR_WOULD_BLOCK for the first, and else the reason. Who sent it does not matter to this check. */
 static int read_packet(int socket, char data[PACKET_ROOM])
 {
 	struct port_net_address from;
@@ -302,10 +311,13 @@ static int read_packet(int socket, char data[PACKET_ROOM])
 	return port_net_host_read_frame(socket, &frame, data, PACKET_ROOM, &from, 1);
 }
 
+/* how many packets go to the copy that has left, how long their errors may take to come back, and how often the check looks
+   for one */
+enum { SENDS_AFTER_CLOSE = 5, ERROR_DELAY_MS = 50, ERROR_READ_LIMIT = 8 };
+
 /* Count errors after sending to the departed copy. An empty receive queue is normal. */
 static int errors_after_close(int stays, const struct port_net_frame *frame, const struct port_net_address *there)
 {
-	enum { SENDS_AFTER_CLOSE = 5, ERROR_DELAY_MS = 50, ERROR_READ_LIMIT = 8 };
 	char data[PACKET_ROOM];
 	int i, bad = 0;
 	for (i = 0; i < SENDS_AFTER_CLOSE; i++)
@@ -417,9 +429,9 @@ static void look_at_networks(void)
 }
 
 /* Returns 1 if this PC can bind a socket to the given network address.
-   Rejects loopback addresses (127.x.x.x) and 0.0.0.0, as the game does
-   in online_host.c. A socket can bind to 0.0.0.0 without choosing an
-   address. The test uses any free port and sends nothing. */
+   Rejects loopback addresses (127.x.x.x) and 0.0.0.0. The game accepts
+   loopback addresses in online_host.c. A socket can bind to 0.0.0.0
+   without choosing an address. The test uses any free port and sends nothing. */
 static int is_ours(const unsigned char *own)
 {
 	struct port_net_address address;
@@ -433,7 +445,8 @@ static int is_ours(const unsigned char *own)
 	return held;
 }
 
-/* the one that the player chose (PORT_ONLINE_ADDRESS) */
+/* Checks that this PC has the address for system link that the player chose
+   (PORT_ONLINE_ADDRESS). The word "off" there switches system link off. */
 static void look_at_address(const char *chosen)
 {
 	unsigned char own[4];

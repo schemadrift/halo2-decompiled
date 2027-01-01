@@ -1,5 +1,5 @@
 /* port/runtime/windows/strict_system.h redirects selected system calls
-   to strict_system.c to test Windows behaviour that Wine does not show.
+   to strict_system.c to test Windows behavior that Wine does not show.
 
    port/runtime/test.py --windows uses clang's -include to put this header
    before the host layer and places_windows.c in selected test builds.
@@ -17,6 +17,11 @@
 #define GetDiskFreeSpaceExW port_strict_GetDiskFreeSpaceExW
 #define GetVolumeInformationByHandleW port_strict_GetVolumeInformationByHandleW
 #define SetFileInformationByHandle port_strict_SetFileInformationByHandle
+#define GetFileInformationByHandleEx port_strict_GetFileInformationByHandleEx
+#define GetModuleFileNameW port_strict_GetModuleFileNameW
+#define IsDBCSLeadByte port_strict_IsDBCSLeadByte
+#define MultiByteToWideChar port_strict_MultiByteToWideChar
+#define WideCharToMultiByte port_strict_WideCharToMultiByte
 #define VirtualAllocEx port_strict_VirtualAllocEx
 #define ResumeThread port_strict_ResumeThread
 #define GetStartupInfoW port_strict_GetStartupInfoW

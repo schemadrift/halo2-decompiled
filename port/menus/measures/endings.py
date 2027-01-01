@@ -1,7 +1,9 @@
-"""Whether a game that is over ended as its variant says: why, after how many rounds, its clock, scores and places."""
+"""Check that a game that is over ended as its variant says: why, after how many rounds, its clock, scores and places.
+Start with judge_end. same_end_as_others compares the end of a game between the copies that played it."""
 import time
 
 from measures.game import CLOCK_SLACK, KING, WAIT_SLACK, has_teams, limit_of, values_of_game
+from measures.games_seen import LAST_TICK
 from measures.layout import TICKS
 from measures.lives import judge_deaths
 
@@ -10,6 +12,9 @@ ROUNDS = {0: 1, 1: 2, 2: 4, 3: 6}
 WINS_NEEDED = {4: 2, 5: 3, 6: 4}
 TEAM_SCORING = {0: "the sum", 1: "the least", 2: "the most"}        # game_engine_add_team_score, by setting 0x17
 
+# A round's "scores" has a row [player, team, score, rounds won] for each player, and its "team_scores" a row
+# [team, score, rounds won] for each team (GamesSeen.scores).
+# The numbers below are the words of a player's row in a game's "table".
 # read_game starts each score row two words before the player's round score in s_statborg.
 ROUND_POINTS, TOTAL_POINTS, KILLS, DEATHS, ASSISTS, ROUNDS_WON = 2, 3, 4, 5, 8, 9
 END_MATCH_SECONDS = 90
@@ -32,7 +37,8 @@ class EndedGame:
 
 
 def judge_end(game, asked):
-    """The verdicts of {game ends ASKED} for one of GamesSeen's games."""
+    """Return the verdicts of {game ends ASKED} for GAME, one of GamesSeen's games.
+    A verdict is (what is checked, what was asked, what the game showed, whether that is right), as Probe.said takes it."""
     if not game or not game["rounds"]:
         return [("the end", asked, "no game was seen", False)]
     ended = EndedGame(game)
@@ -69,7 +75,7 @@ def judge_reason(ended, asked):
     words = {"score": "the score, %s to win" % (limit_of(values) or "none"),
              "time": "the time, %d s a round" % values[0xa], "left": "too few left", "menu": "the pause screen"}
     return [("the end", words.get(asked, asked), "%s, at tick %s of the game, %d player%s, engine %d" % (
-        words[seen], game["finish"] if game["finish"] is not None else game["over"], game["players"],
+        words[seen], game["finish"] if game["finish"] is not None else game[LAST_TICK], game["players"],
         "" if game["players"] == 1 else "s", ended.engine), seen == asked)]
 
 
@@ -90,6 +96,7 @@ def judge_rounds(ended):
 def judge_ties(ended):
     """Check that a timed round tied for first place gives nobody a win and another round follows.
     This check applies to games that end when a side wins a set number of rounds.
+    The game also ends after round 32, even on a tie. This check assumes the game ends sooner.
     When first place is shared, game_engine_get_sole_leader names no winner, so
     game_engine_win_round counts no win."""
     rounds, teams, timed = ended.rounds, ended.teams, ended.ended_by("time")
@@ -148,8 +155,8 @@ def judge_map_between_rounds(ended):
     """Check whether objects at the same map locations survive between rounds.
     Compare each occupied location's object number at the end of one round
     with its number at the start of the next. With setting 0xb on,
-    game_engine_clear_map_for_round replaces every object. With it off,
-    every object stays."""
+    the check expects none of the old objects to remain. With it off,
+    the check expects all of them to remain. Normal respawns can still replace objects."""
     nothing, stood, stayed = (0, -1), 0, 0      # (past the map's places the table is zeros)
     for before, after in zip(ended.rounds, ended.rounds[1:]):
         for thing, now in zip(before.get("went", ()), after.get("came", ())):
@@ -184,7 +191,8 @@ def wins_of(entry, teams):
 
 
 def standings(table, settled):
-    """The places from scoreboard_get_player_rank for a game without teams that nobody left, from the players'
+    """The places from scoreboard_get_player_rank for a game without teams that nobody left and in which
+    nobody is out of lives, from the players'
     score TABLE: rounds won, total points plus the current round's points, and with setting 0xc (SETTLED) the lives
     taken, the fewer lives lost and the assists (game_engine_compare_player_criterion's criteria 4, 6, 7, 8 and 9).
     Players who are equal in all of them share a place."""
@@ -210,7 +218,8 @@ def judge_standings(game, shown):
 def team_score(way, scores):
     """Return the expected team score for game_engine_add_team_score.
     Setting 0x17 selects the sum (0), minimum (1) or maximum (2) of the
-    players' SCORES. Raise a negative minimum or maximum to zero."""
+    players' SCORES. Raise a negative minimum or maximum to zero.
+    This assumes the previous team score is zero. The game keeps a higher previous minimum or maximum."""
     return sum(scores) if way == 0 else max(0, min(scores) if way == 1 else max(scores))
 
 

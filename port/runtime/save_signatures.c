@@ -5,11 +5,13 @@
    A signature is the SHA-1 digest (20 bytes) of a fixed prefix, the
    non-roamable flag and the data (the port's choice of digest: the game
    needs only the same 20 bytes for the same data, and different ones when
-   the data changes). SHA-1 as published in FIPS 180.
+   the data changes). SHA-1 as published in FIPS 180. The flag is the game's
+   XCALCSIG_FLAG_NON_ROAMABLE, which ties a signature to one console. Here it
+   is only one more byte before the data: no signature is tied to a PC.
 
    What the game's code shows: XCalculateSignatureBegin returns
    INVALID_HANDLE_VALUE on failure (saved_preferences.cpp), Update and End
-   return ERROR_SUCCESS, End with NULL abandons one
+   return ERROR_SUCCESS on success, End with NULL abandons one
    (saved_game_file_tasks.cpp), and the game compares a computed signature
    with a stored one byte for byte. */
 
@@ -81,14 +83,14 @@ static void port_sha1_add(struct port_sha1 *sha, const unsigned char *data, size
 	sha->length += size;
 	while (size)
 	{
-		size_t n = 64 - sha->used;
+		size_t n = sizeof(sha->block) - sha->used;
 		if (n > size)
 			n = size;
 		memcpy(sha->block + sha->used, data, n);
 		sha->used += n;
 		data += n;
 		size -= n;
-		if (sha->used == 64)
+		if (sha->used == sizeof(sha->block))
 		{
 			port_sha1_block(sha, sha->block);
 			sha->used = 0;
@@ -96,20 +98,20 @@ static void port_sha1_add(struct port_sha1 *sha, const unsigned char *data, size
 	}
 }
 
-static void port_sha1_end(struct port_sha1 *sha, unsigned char digest[20])
+static void port_sha1_end(struct port_sha1 *sha, unsigned char digest[PORT_SAVE_SIGNATURE])
 {
 	uint64_t bits = sha->length * 8;
 	unsigned char pad = 0x80;
-	unsigned char length[8];
-	int i;
+	unsigned char length[sizeof(bits)];
+	size_t i;
 	port_sha1_add(sha, &pad, 1);
 	pad = 0;
-	while (sha->used != 56)
+	while (sha->used != sizeof(sha->block) - sizeof(length))
 		port_sha1_add(sha, &pad, 1);
-	for (i = 0; i < 8; i++)
-		length[i] = (unsigned char)(bits >> (56 - 8 * i));
-	port_sha1_add(sha, length, 8);
-	for (i = 0; i < 20; i++)
+	for (i = 0; i < sizeof(length); i++)
+		length[sizeof(length) - 1 - i] = (unsigned char)(bits >> (8 * i));
+	port_sha1_add(sha, length, sizeof(length));
+	for (i = 0; i < PORT_SAVE_SIGNATURE; i++)
 		digest[i] = (unsigned char)(sha->state[i / 4] >> (24 - 8 * (i % 4)));
 }
 
@@ -223,7 +225,7 @@ DWORD WINAPI port_XCalculateSignatureUpdate(HANDLE handle, const BYTE *data, DWO
 	return result;
 }
 
-/* ends a calculation and frees its handle; NULL abandons it */
+/* Ends a calculation, stores its signature in RESULT and frees the handle. NULL for RESULT gives the calculation up. */
 PORT_EXPORT(XCalculateSignatureEnd, "_XCalculateSignatureEnd@8");
 DWORD WINAPI port_XCalculateSignatureEnd(HANDLE handle, XCALCSIG_SIGNATURE *result)
 {
@@ -232,7 +234,7 @@ DWORD WINAPI port_XCalculateSignatureEnd(HANDLE handle, XCALCSIG_SIGNATURE *resu
 		return PORT_ERROR_INVALID_HANDLE;
 	if (result)
 		port_sha1_end(sha, result->port_bytes);
-	port_handle_close_kind(handle, PORT_HANDLE_SIGNATURE); /* freed as the hold is dropped */
+	port_handle_close_kind(handle, PORT_HANDLE_SIGNATURE); /* freed when the last hold is dropped */
 	port_handle_drop(handle);
 	return ERROR_SUCCESS;
 }

@@ -8,6 +8,9 @@ from runner.press_times import linux_counter
 from runner.processes import descendants, end_game, process_start
 from runner.screens import MANAGER
 
+# nm uses upper case for global symbols and lower case for local ones.
+NM_SYMBOL_TYPES = "BbDdTt"  # B uninitialized data, D initialized data, T executable code.
+
 
 def symbol_address(image, name=MANAGER):
     """A variable's or a function's address in the run image (nm; link.py replaces a Microsoft name's '@' with an
@@ -32,7 +35,7 @@ def image_symbols(image):
     except OSError:
         return []
     found = [(int(parts[0], 16), parts[2]) for parts in map(str.split, out.splitlines())
-             if len(parts) == 3 and parts[1] in "BbDdTt"]
+             if len(parts) == 3 and parts[1] in NM_SYMBOL_TYPES]
     if found:
         # one entry an image, set whole: --parallel's threads read several
         IMAGE_SYMBOLS[path] = (key, found)
@@ -55,9 +58,11 @@ def find_game(pid, image):
 
 
 class LinuxProgram:
-    """Find and control the Linux game process for the watch.
-    Use the executable's symbol addresses and count seconds from process start.
-    Ask port/link.py to end the run and write its report."""
+    """Finds and controls the Linux game process for the watch.
+    WindowsProgram has the same methods for the Windows program, so some have little to do here (close).
+    Addresses are those of the executable's symbols, and seconds count from the process's start.
+    counter gives the address and struct format of the count of frames presented, or None.
+    end asks port/link.py to end the run and write its report, or the game itself if another program started it."""
 
     def __init__(self, image):
         self.image = image

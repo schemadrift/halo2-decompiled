@@ -1,7 +1,7 @@
 /* Defines the records and functions that the sound device's files share.
    Start at struct IDirectSound for the device and its lists of buffers and
    streams. Their records are just above it. The settings that the game
-   gives them come first and are the only part the C++ tests see. */
+   gives them come first. The C++ tests also see the step lengths and rate scale. */
 #ifndef PORT_SOUND_STATE_H
 #define PORT_SOUND_STATE_H
 
@@ -9,6 +9,8 @@
 
 struct sound_vector { float x, y, z; };
 
+/* DISTANCE gives meters per world unit for the close-range speaker
+   blend. The game supplies its own Doppler shift in the pitch. */
 struct listener_settings {
     struct sound_vector position, forward, up;
     float distance, doppler, rolloff;
@@ -19,6 +21,8 @@ struct listener_settings {
 struct sound_bands { double low, high, step; };
 
 /* Where a buffer's sound stands and what is between it and the listener.
+   MINIMUM and MAXIMUM are its near and far distances. DOPPLER and
+   CONE_VOLUME are only kept: the mixer reads neither.
    ROOM_LEVELS is worked out from ENVIRONMENT when the game sets that
    (sound_room_levels), and not in every block: first the direct path's
    levels, then those of the way to the rooms. It lies on an 8-byte
@@ -49,6 +53,15 @@ struct voice_settings {
     double gain;
 };
 
+/* The oscillators and the release advance every 32 samples. The game
+   counts both times in units of 512 samples. FlushEx needs the duration
+   of a release unit, which is 15 chip frames to the attack's 16. */
+enum { sound_step_frames = 32, sound_attack_frames = 16 * sound_step_frames,
+       sound_release_frames = 15 * sound_step_frames };
+
+/* The player's step is its rate in hertz times rate_scale, rounded to the nearest integer. */
+enum { rate_scale = 4096 };
+
 #ifndef __cplusplus
 
 #include <float.h>
@@ -69,9 +82,11 @@ struct voice_settings {
 #define PORT_CALL_SLOT(name) name
 #endif
 
-/* A call of the game's by the symbol that the game's compiled files ask for:
-   its name and the bytes of its parameters. It takes its type from the
-   header, so the compiler checks the definition against that. */
+/* A call of the game's by the symbol that the game's compiled files ask for.
+   On x86 the symbol includes the name and the parameter byte count. On ARM
+   it is the name alone, with a leading underscore on macOS.
+   It takes its type from the header, so the compiler checks the definition
+   against that. */
 #define ENTRY(name, bytes) __typeof__(name) name PORT_SYMBOL(name, "_" #name "@" #bytes)
 #define METHOD __attribute__((thiscall))
 
@@ -89,9 +104,11 @@ struct sound_span {
     const BYTE *data;
     DWORD bytes;
     uint64_t frames;
+    const struct sound_span *following; /* next queued packet, for the four samples ahead */
 };
 
-/* The packed block that was read last, unpacked: COUNT frames from DATA. */
+/* The last packed block unpacked into the cache: COUNT frames from DATA.
+   Reading one frame directly from another block's header leaves the cache unchanged. */
 struct sound_block {
     const BYTE *data;
     unsigned count;
@@ -109,10 +126,11 @@ void sound_samples(const struct sound_format *format, const struct sound_span *s
 /* How far a sound is played: PHASE counts in parts of a source frame, with
    FRAME_UNIT to one frame, and each frame of the output adds STEP. In this
    unit the step of every whole rate in hertz is a whole number. */
-enum { rate_scale = 4096, frame_unit = sound_output_rate * rate_scale };
+enum { frame_unit = sound_output_rate * rate_scale };
 struct sound_player {
     uint64_t phase, step;
     struct sound_block block;
+    int16_t past[3][2]; /* last three frames of packets already returned */
 };
 
 struct sound_pair { double left, right; };
@@ -121,25 +139,25 @@ struct sound_pair { double left, right; };
 enum { sound_block_frames = 256, sound_rooms = 2 };
 
 /* The sums of one block: the speakers' and what each room takes in. With six
-   speakers DRY is the front pair, CENTRE_LOW has the centre on its left and
+   speakers DRY is the front pair, CENTER_LOW has the center on its left and
    the low frequency on its right, and REAR is the rear pair. With two
    speakers the last two are NULL. */
 struct sound_mix {
     struct sound_pair dry[sound_block_frames];
     struct sound_pair send[sound_rooms][sound_block_frames];
-    struct sound_pair *centre_low, *rear;
+    struct sound_pair *center_low, *rear;
+    unsigned frames; /* a short buffer can end before the block does */
 };
 
-/* What a one-pole filter keeps: its last input and its low band. */
-struct sound_split { double previous, low; };
+/* A wall or a feedback line keeps the last output of its low-pass. */
+struct sound_split { double low; };
 
 /* Advances the one-pole filter by one sample and gives its low band.
    Inline, since the rooms take this step for every line and frame, and a 32-bit function
    gives its double back through the x87 unit's stack, which is slow beside the SSE2 arithmetic. */
 static inline double sound_low_band(struct sound_split *s, double input, double step)
 {
-    s->low = step * (input + s->previous) + (1 - 2 * step) * s->low;
-    s->previous = input;
+    s->low = step * input + (1 - step) * s->low;
     return s->low;
 }
 
@@ -152,7 +170,7 @@ static inline void sound_settle(double *kept)
     if (fabs(*kept) < FLT_MIN)
         *kept = 0;
 }
-void sound_bands_set(struct sound_bands *bands, double low, double high, double hz); /* environment.c */
+void sound_bands_set(struct sound_bands *bands, double low, double high, double hz, unsigned rate); /* environment.c */
 
 /* The game's volumes are hundredths of a decibel. At this one and below it
    there is silence, at 0 the full level. sound_level gives the gain. */
@@ -163,6 +181,7 @@ double sound_level(double volume); /* routing.c */
 struct sound_biquad {
     double b0, b1, b2, a1, a2;
     double x1, x2, y1, y2;
+    double band_gain; /* for a voice peak, applied to y1 - y2 */
 };
 /* Filters one sample: gives the output, and keeps the last two inputs and outputs for the next step.
    Inline for the same reason as sound_low_band. */
@@ -183,7 +202,7 @@ struct sound_filter {
     DSFILTERDESC applied;
     double shift;
     unsigned channels, stages;
-    struct sound_biquad section[2][2];
+    struct sound_biquad section[2][2]; /* by channel, then by stage */
 };
 void sound_filter_apply(struct sound_filter *filter, const DSFILTERDESC *desc, unsigned channels,
                         double shift, struct sound_pair *samples, unsigned frames);
@@ -193,7 +212,7 @@ int sound_filter_tail(const struct sound_filter *filter);
 struct sound_distortion {
     int on;
     double level;
-    struct sound_biquad equalizer[2];   /* before the curve and behind it */
+    struct sound_biquad equalizer[2];   /* one before the distortion curve and one after it */
 };
 void sound_distortion_set(struct sound_distortion *distortion, const DSFX_HIGH_LEVEL_EFFECT_DESCRIPTION *desc);
 void sound_distortion_apply(struct sound_distortion *distortion, struct sound_pair *samples, unsigned frames);
@@ -201,12 +220,18 @@ int sound_distortion_tail(const struct sound_distortion *distortion);
 
 /* What an input buffer takes in during a block (bus.c), for its direct path
    and for its way to the rooms. While every input brings the same block for
-   both, SAMPLES stands for the two and ROOM stays zero. The first one that
-   brings two sets ROOM_APART (sound_add_bus). */
+   both, SAMPLES holds both sums. The first input that brings two sets
+   ROOM_APART (sound_add_bus). When the filters have different states,
+   render_buses also separates the sums before filtering.
+   The other flags: PENDING, the sums hold something still to be rendered.
+   ORDERED, order_bus has put the buffer into this block's list, which NEXT
+   links. CONSUMED, render_buses has reached the buffer, so it takes in
+   nothing more in this block. TAIL, its filters still sound with nothing
+   coming in. */
 struct sound_bus {
     struct sound_pair samples[sound_block_frames], room[sound_block_frames];
     struct sound_filter direct_filter, room_filter;
-    struct sound_split bands[2][2];
+    struct sound_split bands[2][2]; /* by path (direct, rooms), then by channel */
     LPDIRECTSOUNDBUFFER next;
     int pending, ordered, consumed, tail, room_apart;
 };
@@ -214,15 +239,34 @@ struct sound_bus {
 /* The gains of a voice on their way to new values (routing.c). A buffer, a
    stream and a talker each keep one of these. A route is one line of the
    voice's list. It has three paths: one to its speakers or its input buffer,
-   and one to each room, which the rooms' bin uses. */
-enum { glide_routes = 8, route_paths = 1 + sound_rooms, glide_paths = route_paths * glide_routes };
+   and one to each room, which the rooms' bin uses. The paths for loss
+   between a placed sound and the listener follow the route paths. That
+   loss has two ways, the direct one and the one to the rooms, and each way
+   has a path for its filter's gains and one for its filter's step. */
+enum { glide_routes = 8, route_paths = 1 + sound_rooms, first_loss_path = route_paths * glide_routes,
+       loss_ways = 2, loss_paths = 2, glide_paths = first_loss_path + loss_ways * loss_paths };
 struct sound_glide {
     struct sound_pair to[glide_paths], from[glide_paths]; /* where it goes, and where it set out */
     unsigned frames[glide_paths], done[glide_paths];      /* the glide's length, and what is rendered of it */
     DWORD bin[glide_routes];
-    uint32_t known;     /* the paths that the last block routed, a bit for each */
+    uint32_t known;     /* one bit per path with a gain to start a glide from,
+                           including zero for a silent route or a new talker route */
     uint64_t at;        /* the device's frame after that block */
     uint64_t moved_at;  /* the device's frame at the voice's last move, or at its first block after a gap */
+};
+
+/* A placed buffer keeps the last input samples for the delay and the
+   delayed samples for the ears' short filters (ears.c). */
+enum { ear_delay = 30, ear_history = 30, ear_groups = 10 };
+struct ear_settings {
+    struct sound_pair delay, weight[ear_groups + 1]; /* one weight per group boundary */
+};
+
+struct sound_ears {
+    struct sound_pair input[ear_delay], delayed[ear_history];
+    struct ear_settings from, to;
+    unsigned done;
+    int angle, tail;
 };
 
 struct IDirectSoundBuffer {
@@ -236,9 +280,10 @@ struct IDirectSoundBuffer {
     struct sound_player player;
     struct sound_filter filter;
     struct sound_bus bus;
-    struct sound_split bands[2][2];
+    struct sound_split bands[2][2]; /* by path (direct, rooms), then by channel */
     int playing, paused, looping, source_tail;
     struct sound_glide glide;
+    struct sound_ears ears;    /* the two ears; six speakers have them in front and behind */
 };
 
 struct stream_methods;
@@ -260,7 +305,7 @@ struct IDirectSoundStream {
     DSENVELOPEDESC envelope;
     /* AGE is the frames played since the voice started. The oscillators' and the envelope's starts count in it. */
     uint64_t age, lfo_start[2], envelope_start, release_frames;
-    double cutoff_shift, amplitude, release_gain;
+    double cutoff_shift, previous_amplitude, amplitude, release_gain;
     LPDIRECTSOUNDBUFFER output;
     port_dsstream_callback callback;
     void *context;
@@ -303,9 +348,29 @@ struct IDirectSound {
 extern struct IDirectSound sound_device; /* device.c */
 
 /* common.c. One lock holds the whole device, and a thread may take it again
-   while it has it. Taking it first mixes all that is due, so a change that
-   follows counts from this moment on. */
+   while it has it. Taking it with sound_lock_and_mix first mixes all that is
+   due, so a change that follows counts from this moment on. During rendering,
+   a packet callback can take the lock again. Its changes count from the
+   current render frame even if the clock is ahead.
+
+   The game makes some 70 calls a picture in a fight, in bursts of a few
+   milliseconds, and each that mixes ends a block there. A block costs every sound
+   that plays the working out of its gains, however few frames it has. So there
+   are two cheaper ways to take the lock:
+
+   sound_lock_and_mix_if_step_due mixes only if at least one step of the
+   oscillators (sound_step_frames) is due or a flush waits. Then it mixes all that
+   is due. It is for a call that sets or asks one thing about a sound or the
+   listener. So a setting can count from up to 0.7 ms before the call, and an
+   answer can be that old.
+
+   sound_lock_without_mixing is for a call that may change nothing the mixer
+   reads. Before a change, use sound_mix_if_step_due if the change can
+   take effect up to one step early. Use sound_mix_update(0) for a change
+   that needs the exact frame, such as a pause or resume. */
+void sound_lock_without_mixing(void);
 void sound_lock_and_mix(void);
+void sound_lock_and_mix_if_step_due(void);
 void sound_pump(void);
 void sound_close_at_exit(void);
 void sound_unlock(void);
@@ -316,10 +381,17 @@ void sound_set_levels(struct voice_settings *voice, const DSMIXBINS *bins);
 void sound_set_volume(struct voice_settings *voice, LONG volume);
 void sound_voice_properties(const struct voice_settings *voice, DSVOICEPROPS *properties);
 
+/* samples.c */
+void sound_resample(const struct sound_format *format, struct sound_player *player,
+                    const struct sound_span *span, const struct sound_span *next,
+                    struct sound_pair *samples, unsigned frames);
+
 /* mixer.c */
 void sound_mix_start(void);
 void sound_mix_stop(void);
 void sound_mix_update(int callbacks);
+void sound_mix_if_step_due(void);
+uint64_t sound_frames_due(void);
 double sound_format_pitch(const struct sound_format *format);
 uint64_t sound_rate(double pitch);
 uint64_t sound_seek(const struct sound_format *format, DWORD offset);
@@ -339,9 +411,6 @@ void sound_stream_route(LPDIRECTSOUNDSTREAM stream, struct sound_mix *mix, const
 
 /* environment.c */
 void sound_room_levels(struct source_settings *source);
-void sound_room_shape(const struct source_settings *source, struct sound_split bands[2][2], double distance,
-                      const struct sound_pair *direct, const struct sound_pair *room,
-                      struct sound_pair output[2][sound_block_frames], unsigned frames);
 int sound_environment_tail(const struct sound_split bands[2][2]);
 
 /* reverb.c */
@@ -360,7 +429,7 @@ void sound_image_dispose(void);
 /* modulation.c */
 unsigned sound_modulate(LPDIRECTSOUNDSTREAM stream, unsigned frames);
 double sound_attack_gain(LPDIRECTSOUNDSTREAM stream, uint64_t age);
-void sound_shape(LPDIRECTSOUNDSTREAM stream, struct sound_pair *samples, unsigned frames);
+void sound_shape(LPDIRECTSOUNDSTREAM stream, struct sound_pair *samples, unsigned frames, uint64_t at);
 
 /* stream.c */
 void sound_stream_mix(LPDIRECTSOUNDSTREAM stream, struct sound_mix *mix, unsigned frames);
@@ -374,17 +443,23 @@ void sound_stream_release(LPDIRECTSOUNDSTREAM stream);
    changes the present value and the staged one, a deferred one only the
    staged one, which counts from the game's next commit on. */
 #define SPATIAL_WRITE(object, current, field, value, apply) do { \
-    sound_lock_and_mix(); \
+    sound_lock_without_mixing(); \
     (object)->staged.field = (value); \
-    if ((apply) == DS3D_IMMEDIATE) \
+    if ((apply) == DS3D_IMMEDIATE) { \
+        sound_mix_if_step_due(); \
         (object)->current.field = (object)->staged.field; \
+    } \
     sound_unlock(); \
 } while (0)
 
-/* Any other setting: a change of one value under the lock. */
+/* Any other setting: a change of one value under the lock. Where the value
+   stays as it is there is nothing to mix first. */
 #define STORE(field, value) do { \
-    sound_lock_and_mix(); \
-    (field) = (value); \
+    sound_lock_without_mixing(); \
+    if ((field) != (value)) { \
+        sound_mix_if_step_due(); \
+        (field) = (value); \
+    } \
     sound_unlock(); \
 } while (0)
 

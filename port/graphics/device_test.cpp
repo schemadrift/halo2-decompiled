@@ -1,10 +1,14 @@
 /* port/graphics/device_test.cpp tests the graphics device on the software path through
    the game's own declarations. Start at main at the end of the file. Its calls follow
    the game from startup through drawing to shutdown.
+   A name such as render_device_initialize in a comment or a check is the game's function
+   whose calls the test repeats. The game reaches a resource's memory at its data word
+   | 0x80000000 (docs/device.md says why).
    test.py requires a check for every function and data word the device defines for the game.
    A check marked "returns" only checks that the call returns. */
 
 #include "test_drawing.h"
+#include "device_push_words.h"
 
 static void *g_device; /* the game's g_render_device */
 static D3DPalette *g_palette; /* the game's g_default_palette.palette */
@@ -17,7 +21,7 @@ struct push_fields
 	DWORD flags;
 };
 
-/* push_buffer_reserve lets the game write this many words past the push limit. */
+/* The test checks this many words past the push limit. push_buffer_reserve allows up to 126. */
 enum { SPARE_WORDS = 0x80, SPARE_BYTES = SPARE_WORDS * sizeof(DWORD) };
 
 /* The reset tests change both the width and the depth format. */
@@ -105,7 +109,8 @@ static void first_frame(void)
 	/* push_buffer_reserve allows its caller to write past the limit */
 	TEST_CHECK("Direct3D_CreateDevice", "the 0x80 words past the limit are writable",
 		device && test_writable(device->limit, SPARE_BYTES, 3));
-	TEST_CHECK("Direct3D_CreateDevice", "the state flag word starts clear", device && (device->flags & 0x1800) == 0);
+	TEST_CHECK("Direct3D_CreateDevice", "the state flag word starts clear",
+		device && (device->flags & k_device_primitive_flags) == 0);
 
 	D3DDevice_Swap(0);
 	TEST_CHECK("D3DDevice_Swap", "returns (render_device_show_blank_frame's first frame)", true);
@@ -137,7 +142,7 @@ static void push_buffer_size(void)
 static void palettes(void)
 {
 	static const long sizes[4] = { 3, 2, 1, 0 };      /* g_device_palette_size_table */
-	static const long colours[4] = { 32, 64, 128, 256 }; /* g_palette_color_count_table */
+	static const long colors[4] = { 32, 64, 128, 256 }; /* g_palette_color_count_table */
 	D3DPalette *palettes[4];
 	bool all = true, locked = true, physical = true, typed = true;
 	for (int i = 0; i < 4; i++)
@@ -147,7 +152,7 @@ static void palettes(void)
 		if (!palettes[i])
 			continue;
 		D3DCOLOR *destination = D3DPalette_Lock2(palettes[i], 0);
-		locked = locked && test_writable(destination, colours[i] * 4, (unsigned char)i);
+		locked = locked && test_writable(destination, colors[i] * 4, (unsigned char)i);
 		physical = physical && (D3DCOLOR *)(palettes[i]->Data | 0x80000000) == destination;
 		typed = typed && (palettes[i]->Common & 0x70000) == 0x30000 && (palettes[i]->Common & 0xffff) == 1;
 		D3DPalette_Unlock(palettes[i]);
@@ -155,8 +160,8 @@ static void palettes(void)
 	TEST_CHECK("D3DDevice_CreatePalette2", "sizes 3, 2, 1, 0 give palettes", all);
 	TEST_CHECK("D3DDevice_CreatePalette2", "a palette's common word: type 3, one reference", typed);
 	TEST_CHECK("D3DDevice_CreatePalette2", "size 4 gives null", D3DDevice_CreatePalette2((D3DPALETTESIZE)4) == NULL);
-	TEST_CHECK("D3DPalette_Lock2", "32, 64, 128, 256 colours writable", locked);
-	TEST_CHECK("D3DPalette_Lock2", "the colours are at data | 0x80000000 (lightmap_palette_get_color)", physical);
+	TEST_CHECK("D3DPalette_Lock2", "32, 64, 128, 256 colors writable", locked);
+	TEST_CHECK("D3DPalette_Lock2", "the colors are at data | 0x80000000 (lightmap_palette_get_color)", physical);
 	TEST_CHECK("D3DPalette_Unlock", "returns", true);
 	g_palette = palettes[3];
 	for (int stage = 0; stage < 4; stage++)
@@ -196,7 +201,7 @@ static void start_up_states(void)
 		D3D__RenderState[D3DRS_ZENABLE] == D3DZB_USEW && D3D__RenderState[D3DRS_SPECULARENABLE] == 1);
 	D3DDevice_GetRenderState(D3DRS_SPECULARENABLE, &value);
 	TEST_CHECK("D3DDevice_GetRenderState", "the value set last", value == 1);
-	D3D__RenderState[D3DRS_ALPHATESTENABLE] = 1; /* as sprite_set_default_states does on the console */
+	D3D__RenderState[D3DRS_ALPHATESTENABLE] = 1; /* sprite_set_default_states writes 0 here on the console */
 	D3DDevice_GetRenderState(D3DRS_ALPHATESTENABLE, &value);
 	TEST_CHECK("D3DDevice_GetRenderState", "a table entry the game wrote itself", value == 1);
 	D3DDevice_SetRenderStateNotInline(D3DRS_FRONTFACE, D3DCULL_CW);
@@ -497,14 +502,16 @@ static void resets(void)
 		test_writable((void *)(data | 0x80000000), 640 * 480 * 4, 8));
 	D3DResource_Release(after);
 	/* Alternate sizes long enough to exhaust the device's share of video
-	   memory if every reset keeps another set of frame buffers. */
+	   memory if every reset keeps another set of frame buffers.
+	   The width check can miss smaller leaks. */
 	int fits = 1;
 	for (int i = 0; i < 40; i++)
 	{
 		D3DDevice_Reset(i & 1 ? &wide : &first);
 		fits = fits && g_back->Data && (g_back->Size & 0xfff) == (i & 1 ? 719u : 639u);
 	}
-	TEST_CHECK("D3DDevice_Reset", "forty resets between two sizes: each gets its size, so no memory is lost", fits);
+	TEST_CHECK("D3DDevice_Reset", "each of 40 resets leaves the back buffer with nonzero Data "
+		"and the requested width (640 or 720)", fits);
 }
 
 /* Checks the vertical blank rate after a reset to 200 Hz and then to the 50 Hz
@@ -512,6 +519,7 @@ static void resets(void)
    Half a second of counting distinguishes 50 Hz from 60 Hz. */
 static void refresh_rates(void)
 {
+	enum { AFTER_RESET_US = 40000, COUNT_MS = 500 };
 	static int const rates[2] = { 200, 50 };
 	D3DPRESENT_PARAMETERS parameters = wide_parameters();
 	bool kept = true;
@@ -519,11 +527,11 @@ static void refresh_rates(void)
 	{
 		parameters.FullScreen_RefreshRateInHz = rates[i];
 		D3DDevice_Reset(&parameters);
-		usleep(40000);
-		kept = blanks_keep_to(rates[i], 500) && kept;
+		usleep(AFTER_RESET_US);
+		kept = blanks_keep_to(rates[i], COUNT_MS) && kept;
 	}
-	TEST_CHECK("D3DDevice_Reset", "a reset to another refresh rate paces the vertical blank from the next one (in half a "
-		"second 100 at 200 Hz, 14 more or less, and 25 at 50 Hz, 3 more or less)", kept);
+	TEST_CHECK("D3DDevice_Reset", "40 ms after each reset to 200 Hz or 50 Hz, count vertical blank callbacks "
+		"for 500 ms at a time, with one count within tolerance in up to five tries per rate", kept);
 }
 
 /* the vertical blanks that so many frames take */
@@ -537,7 +545,7 @@ static long blanks_of_frames(int frames)
 
 /* Returns true if any try presents six frames at this interval in a number
    of vertical blanks between least and most, inclusive. Each try starts
-   with an extra frame so counting begins on a vertical blank. */
+   with an extra frame to set the pace before counting. A late frame can return between blanks. */
 static bool six_frames_take(DWORD interval, long least, long most)
 {
 	D3DPRESENT_PARAMETERS parameters = wide_parameters();
@@ -553,7 +561,8 @@ static bool six_frames_take(DWORD interval, long least, long most)
 	return false;
 }
 
-/* whether a frame that comes late, after six blanks and more, takes one more at most */
+/* Returns true if any try presents a frame in at most one vertical blank
+   after a 100 ms delay. At 60 Hz the delay spans about six blanks. */
 static bool late_frame_goes_on(void)
 {
 	for (int i = 0; i < PACE_TRIES; i++)
@@ -585,9 +594,11 @@ static void intervals(void)
 	D3DDevice_Reset(&parameters);
 }
 
-/* Checks that MakeRequestedSpace gives push_buffer_reserve writable space
-   for a request smaller than a segment, a whole segment and more than the
-   entire buffer. After the largest request, the limit must still leave
+/* Checks that MakeRequestedSpace returns writable space for three requests:
+   less than a segment, a whole segment and more than the entire buffer.
+   The first call asks for 0x2208 bytes with a fallback of
+   0x4000 bytes. MakeRequestedSpace reserves the larger amount.
+   After the largest request, the limit must still leave
    writable space at the end of the buffer. */
 static void requested_space(void)
 {
@@ -678,20 +689,22 @@ static void push_buffer(void)
 	push[1] = 0;
 	device->push = push + 2;
 
-	/* immediate_primitive_end clears both flags and asks for a fence if 0x1000 was set. */
-	device->flags |= 0x1000;
-	device->flags &= ~0x1800;
+	/* immediate_primitive_end clears both flags and asks for a fence if the request bit was set.
+	   A fence marks this point in the device's work. */
+	device->flags |= k_device_fence_wanted_flag;
+	device->flags &= ~k_device_primitive_flags;
 	DWORD fence = D3D::SetFence(1);
 	TEST_CHECK("D3D::SetFence", "each fence after the last", D3D::SetFence(1) == fence + 1);
 
-	/* MakeSpace processes the two push words. Count 8 records words read,
-	   count 9 words passed over. */
+	/* MakeSpace processes the two push words. */
+	enum { PUSH_WORDS_READ = 8, PUSH_WORDS_SKIPPED = 9 };
 	unsigned long before[10], after[10];
 	port_backend_draw_counts(before);
 	D3DDevice_MakeSpace();
 	port_backend_draw_counts(after);
 	TEST_CHECK("D3DDevice_MakeSpace", "the device reads the two words the game wrote (immediate_primitive_end) and knows them",
-		after[8] == before[8] + 2 && after[9] == before[9]);
+		after[PUSH_WORDS_READ] == before[PUSH_WORDS_READ] + 2 &&
+		after[PUSH_WORDS_SKIPPED] == before[PUSH_WORDS_SKIPPED]);
 
 	requested_space();
 	push_batches();
@@ -745,8 +758,9 @@ static void states_and_shaders(void)
 	D3DDevice_SetVertexShaderConstantFast(94, constants, 4);
 	TEST_CHECK("D3DDevice_SetVertexShaderConstantFast", "returns: 4 vectors at 94, two of them past the last address, 95",
 		true);
-	static const DWORD program[4] = { 0x2078, 1, 2, 3 };
-	D3DDevice_LoadVertexShaderProgram(program, 0);
+	/* Bits 16 through 23 of the program header count the instructions that follow. */
+	static const DWORD zero_instruction_program = 0x2078;
+	D3DDevice_LoadVertexShaderProgram(&zero_instruction_program, 0);
 	TEST_CHECK("D3DDevice_LoadVertexShaderProgram", "returns", true);
 	DWORD attributes[16] = { 0 };
 	D3DDevice_SelectVertexShaderDirect((D3DVERTEXATTRIBUTEFORMAT *)attributes, 0);
@@ -792,7 +806,7 @@ static void clear_in_the_viewport(void)
 	DWORD *above = (DWORD *)((BYTE *)cleared.pBits + 7 * cleared.Pitch);
 	DWORD *inside = (DWORD *)((BYTE *)cleared.pBits + 8 * cleared.Pitch);
 	DWORD *below = (DWORD *)((BYTE *)cleared.pBits + 12 * cleared.Pitch);
-	TEST_CHECK("D3DDevice_Clear", "the colour word fills the viewport's rectangle of the render target",
+	TEST_CHECK("D3DDevice_Clear", "the color word fills the viewport's rectangle of the render target",
 		inside[16] == 0xff112233 && inside[47] == 0xff112233 &&
 		((DWORD *)((BYTE *)cleared.pBits + 11 * cleared.Pitch))[47] == 0xff112233);
 	TEST_CHECK("D3DDevice_Clear", "and nothing outside it (the clear before it left 0 there)",

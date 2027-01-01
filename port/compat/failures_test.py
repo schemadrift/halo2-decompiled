@@ -6,6 +6,7 @@ The small programs cover cases that the ordinary tests rarely meet.
 """
 
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -181,7 +182,9 @@ def counts_on_a_full_disk(folder):
 
 
 def vector_test_failures(folder):
-    """Check the order of vector checksums and failures on missing inputs, rounding errors and a full disk."""
+    """Check that the vector test numbers its checksum slots from 0 in the order it prints them.
+    With two inputs it must print the same slot numbers and operation names in the same order as with one.
+    It must fail without inputs, when it cannot set the rounding mode and on a full disk."""
     vectors = build(folder, "vectors.c", VECTORS, "-mssse3", "-mfpmath=sse", "-ffp-contract=off", "-frounding-math",
                     "-Wl,--wrap=fesetround")
 
@@ -225,4 +228,7 @@ def main():
 
 
 if __name__ == "__main__":
+    if "-h" in sys.argv[1:] or "--help" in sys.argv[1:]:
+        print(__doc__)
+        sys.exit(0)
     main()

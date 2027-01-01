@@ -19,14 +19,16 @@
 
 /* The non-PIE build keeps this static word within reach of the runner's 32-bit pointers. */
 static unsigned global_word;
-static int misses, fail_mapping;
+static int misses, fail_mapping, fail_call;
 
-/* Simulate a successful call and return 1. The simulated answer is zero
-   except for the first misses calls to the console, which answer one.
-   Only the console side has a nonzero function address. */
+/* Simulate a call and return 1 on success or 0 on the requested failure.
+   On success, store the first stack argument or zero in call->whole.
+   The first misses calls to the console (nonzero address) answer one instead. */
 static int answer(struct call *call)
 {
-	call->whole = 0;
+	if (fail_call && !--fail_call)
+		return 0;
+	call->whole = call->count ? call->stack[0] : 0;
 	if (call->at && misses > 0)
 	{
 		misses--;
@@ -43,7 +45,8 @@ static int answer(struct call *call)
 #include "learn.h"
 #include "ways.h"
 
-/* Check every return code, including truncation and both float registers. */
+/* Check result_of for every result type code, including truncation.
+   The last argument selects xmm0 (0) or the x87 stack (1) for floats. Other results ignore it. */
 static void check_results(void)
 {
 	struct call call = {.whole = 0xabcdef12, .vector = -1.0f, .unit = 0.5};
@@ -82,9 +85,12 @@ static void check_port_way(void)
 	assert(!memcmp(port_way.where, stdcall, sizeof(stdcall)));
 }
 
-/* A global follows both pointer blocks even with scalar arguments between them. */
+/* A global follows both pointer blocks even with scalar arguments between them.
+   check_inputs in console_code_helpers_test.py compares the printed words with the ones noted there. */
 static void check_blocks(void)
 {
+	enum { PORT_SIDE = 0 };
+	enum { INTO_PROGRAM = 0, BACK_TO_TRIAL = 1 };
 	struct global global = {.port = (unsigned)&global_word, .size = sizeof(global_word)};
 	struct function f = {.arguments = "PfibP", .globals = &global, .global_count = 1};
 	struct trial t;
@@ -96,10 +102,10 @@ static void check_blocks(void)
 		printf("%08x %08x %08x\n", t.arguments[1], t.words[0], t.words[3 * WORDS_PER_BLOCK - 1]);
 	}
 	block_at(2)[0] = 42;
-	copy_globals(&f, 0, 0);
+	copy_globals(&f, PORT_SIDE, INTO_PROGRAM);
 	assert(global_word == 42);
 	global_word++;
-	copy_globals(&f, 0, 1);
+	copy_globals(&f, PORT_SIDE, BACK_TO_TRIAL);
 	assert(block_at(2)[0] == 43);
 }
 
@@ -136,6 +142,20 @@ static void check_scores(void)
 	assert(best.score == 2 * TRIES - 3 && best.next == best.score);
 	score(&f, tests, &way);
 	assert(best.score == 2 * TRIES && best.next == 2 * TRIES - 3);
+	/* Fail the first port call, then the first console call. Both runs have 19 changes. */
+	f.arguments = "i";
+	f.convention = 'A';
+	find_port_way(&f);
+	way.where[0] = STACK_ARGUMENT;
+	for (int i = 1; i < TRIES; i++)
+		trial_at(tests, i)->arguments[0] = i < 20 ? i : 20;
+	for (int first = 1; first <= 2; first++)
+	{
+		best.score = 0;
+		fail_call = first;
+		score(&f, tests, &way);
+		assert(best.variety == 19);
+	}
 	free(tests);
 }
 

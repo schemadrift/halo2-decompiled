@@ -1,6 +1,6 @@
 /* port/window/window_test_library_title.h: part of window_test_library.c.
-   Checks when the title shows the loading message or the frame rate, including
-   periods with no frames or only black frames. */
+   Checks when the title shows the loading message, the one for a disk that is
+   away or the frame rate, including periods with no frames or only black frames. */
 
 /* Advance the test clock in tenths of a second and handle window events
    without presenting a frame. */
@@ -9,7 +9,7 @@ static void answers(double seconds)
 	long long until = clock_now + (long long)(seconds * 1e9);
 	while (clock_now < until)
 	{
-		pass(0.1);
+		advance_test_clock(0.1);
 		port_window_answer();
 	}
 }
@@ -21,6 +21,14 @@ static int title_says(const char *words)
 
 #define PLAIN_TITLE "Halo 2 (native port)"
 #define LOADS PLAIN_TITLE ": loading, please wait"
+#define DISK_AWAY PLAIN_TITLE ": waiting for the disk with your saves"
+
+/* Has the game's clock tell of a level that runs, and gives it enough updates to count as played. */
+static void play_a_level(void)
+{
+	start_level_clock();
+	updates_pass(1000);
+}
 
 static void part_loads(void)
 {
@@ -46,32 +54,59 @@ static void part_loads(void)
 
 	/* At 150 updates the map counts as being played. Try a running level,
 	   the gap between levels and the first updates of a new map. */
-	level_time = time_record;
-	time_record[0] = 1;
-	updates_pass(1000);
+	play_a_level();
 	answers(5);
 	check("loads", "in a level that is played a PC that draws slowly does not load",
 		title_says(PLAIN_TITLE));
-	time_record[0] = 0;
+	time_record[MAP_ACTIVE] = 0;
 	answers(5);
 	check("loads", "and between two levels it does", title_says(LOADS));
 	present();
 	present();
 	memset(time_record, 0, sizeof(time_record));
-	time_record[0] = 1;
+	time_record[MAP_ACTIVE] = 1;
 	updates_pass(2);
 	answers(5);
 	check("loads", "and in the first moments of a map, whose time runs already", title_says(LOADS));
 	updates_pass(200);
 	present();
 	check("loads", "until it is played", title_says(PLAIN_TITLE));
-	time_record[0] = 0;
+	time_record[MAP_ACTIVE] = 0;
 	answers(5);
 	push_cross();
 	present();
 	check("loads", "the close is taken meanwhile", interrupts == 1);
 }
 
+static int disk_away;
+int PORT_WINDOW_CALL port_host_disk_away(void)
+{
+	return disk_away;
+}
+
+static void part_disk(void)
+{
+	play_a_level();
+	present();
+	disk_away = 1;
+	answers(0.2);
+	check("disk", "in a level, while the game waits for a disk: the title says what for",
+		title_says(DISK_AWAY));
+	present();
+	check("disk", "a frame that comes meanwhile changes nothing",
+		title_says(DISK_AWAY));
+	disk_away = 0;
+	present();
+	check("disk", "with the disk back the title is the window's own again", title_says(PLAIN_TITLE));
+	disk_away = 1;
+	answers(0.2);
+	push_cross();
+	answers(0.2);
+	check("disk", "the close is taken while the game waits for a disk", interrupts == 1);
+}
+
+/* Make the frame black. The fourth byte of each pixel is not shown, so its
+   255 must not count as light. */
 static void dark_frame(void)
 {
 	int i;
@@ -96,18 +131,18 @@ static void part_dark(void)
 	/* Simulate the menu map on a slow PC. Its 14 groups of nine updates
 	   keep it below the 150-update threshold while the screen stays black. */
 	dark_frame();
-	level_time = time_record;
-	time_record[0] = 1;
-	pass(1);
+	start_level_clock();
+	advance_test_clock(1);
 	present();
-	pass(1);
+	advance_test_clock(1);
 	present();
 	check("loads", "a second of black is no load", library.titles == 0);
 	for (i = 0; i < 14; i++)
 	{
-		pass(1);
+		advance_test_clock(1);
 		updates_pass(9);
 		present();
+		/* The title tells of the load by now. It must not be set again. */
 		if (i == 1)
 			set = library.titles;
 	}
@@ -123,7 +158,7 @@ static void part_dark(void)
 	updates_pass(1000);
 	for (i = 0; i < 10; i++)
 	{
-		pass(1);
+		advance_test_clock(1);
 		updates_pass(9);
 		present();
 	}

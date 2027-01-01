@@ -1,5 +1,5 @@
 """Read the files that link.py and the driver leave after a run.
-Start with summarise for the run's progress, stop and gamepad steps. held_frames estimates how many frames
+Start with summarize for the run's progress, stop and gamepad steps. held_frames estimates how many frames
 each press lasts. The log readers at the end check for port failures and report the driver's progress."""
 import os
 import re
@@ -20,8 +20,8 @@ PAD_RE = re.compile(r"^(?P<script_time>[\d.]+) s \(line (?P<line>\d+)"
 STICK_RE = re.compile(r"^(?P<stick>left|right) stick (?P<x>-?[\d.]+) (?P<y>-?[\d.]+)$")
 SAMPLER_RE = re.compile(r"(\d+) samples every ([\d.]+) s \([^)]*\), the run stopped (\d+) times to read them"
                         r"(?: \(([\d.]+) s in all, half of the stops under (\d+) ms, the longest (\d+) ms\))?")
-# port/online's line on the run's standard error when the game's port cannot be bound: such a run has failed,
-# for its copies cannot find each other. link.py keeps that output's last part in run.log, and all of a
+# port/online's line on the run's standard error when the game's port cannot be bound. The harness marks the run
+# as failed even if the port later becomes available. link.py keeps that output's last part in run.log, and all of a
 # longer one in run-stderr.txt
 BIND_FAILURE = "port online: ERROR: cannot bind the game's port"
 # the driver's log's milestones
@@ -68,7 +68,7 @@ def frames_column(progress):
     return next((k for k in (progress[0] if progress else {}) if k.startswith("frames")), None)
 
 
-def summarise(tag_dir, letters, script_steps=()):
+def summarize(tag_dir, letters, script_steps=()):
     """What a run reached and where it stopped, from its files in link.py's folder."""
     note, rows = read_run_txt(os.path.join(tag_dir, "run.txt"))
     progress = read_tsv(os.path.join(tag_dir, "progress.tsv"))
@@ -102,7 +102,8 @@ def reached(progress):
 
 def stop_of(note, rows):
     """Return the stop recorded in run.txt. At the time limit include the main thread's activity and stack.
-    Fall back to the ended row or the summary line if there is no detailed stop."""
+    Fall back to the ended row or the summary line if there is no detailed stop.
+    A "frame" row with a number is a caller on the stack. The one without a number tells of the kept picture."""
     stop, chain, threads, ended = {}, [], [], None
     for kind, *r in rows:
         if kind == "ended" and r:
@@ -139,7 +140,7 @@ def stop_of(note, rows):
 
 
 def gamepad_steps(rows, script_steps):
-    """Returns the gamepad steps the runtime logged, each with the comment from its script line.
+    """Returns the gamepad steps the runtime logged. Adds each line's comment when the supplied steps include it.
     Keeps unrecognized entries as text."""
     notes, pad = {s["line"]: s["note"] for s in script_steps}, []
     for r in rows:
@@ -198,19 +199,25 @@ def sampler_stops(note, seconds):
             "longest": int(m.group(6)) / 1000.0, "share": round(100.0 * total / seconds, 1) if seconds else None}
 
 
+def stick_at_center(match):
+    """Return True when both coordinates of a logged stick position are zero."""
+    return float(match.group("x")) == 0 and float(match.group("y")) == 0
+
+
 def pressed(what):
-    """Return (press name, function that recognises its release), or None.
-    A button comes up on its own up step. A stick returns to centre when both coordinates are zero."""
+    """Return (press name, function that recognizes its release), or None.
+    A button comes up on its own up step. A stick returns to center when both coordinates are zero."""
     if what.endswith(" down"):
-        return what[:-5], lambda later: later == what[:-5] + " up"
+        button = what[:-len(" down")]
+        return button, lambda later: later == button + " up"
     m = STICK_RE.match(what)
-    if not m or not float(m.group("x")) and not float(m.group("y")):
+    if not m or stick_at_center(m):
         return None
 
-    def centred(later):
+    def centered(later):
         n = STICK_RE.match(later)
-        return bool(n) and n.group("stick") == m.group("stick") and not float(n.group("x")) and not float(n.group("y"))
-    return m.group(0), centred
+        return bool(n) and n.group("stick") == m.group("stick") and stick_at_center(n)
+    return m.group(0), centered
 
 
 def held_frames(pad, progress, around=PACE_WINDOW):
@@ -240,7 +247,7 @@ def held_frames(pad, progress, around=PACE_WINDOW):
     return out
 
 
-# ---- the others' words
+# ---- the logs: port/online's bind failure, and what the driver wrote
 
 
 def bind_failure(folders, since=0.0):
@@ -258,7 +265,8 @@ def bind_failure(folders, since=0.0):
 
 
 def log_lines(path):
-    """A log's lines; none where there is no such file."""
+    """Read the driver log, returning no lines on any I/O error.
+    Decoding errors propagate here. read_lines replaces invalid characters in the run files."""
     try:
         with open(path) as f:
             return f.read().splitlines()

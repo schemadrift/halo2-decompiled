@@ -5,11 +5,11 @@
     python3 port/longrun/keys.py --image build/port/TAG/windows/image-ucrtbase.exe --wine-prefix FOLDER --data FOLDER --xbe FILE
     python3 port/longrun/keys.py --list
 
-port/window/docs/controls.md says what each key does in the game's own layout. Here the made-up player of trouble.py has
-no gamepad except in keys-own. It uses the window's scripted keyboard and mouse even in the menus.
+port/window/docs/controls.md says what each key does in the game's own layout. Here the made-up player
+(person/keyboard.py) has no gamepad except in keys-own. It uses the window's scripted keyboard and mouse even in the menus.
 In a game it presses one key after another (rules/presses.py) and reads the player's
-own records in the game's memory before, during and after. Each press has a rule for what must have come of it
-(rules/keys.py). The cases are in docs/keys.md, "Every key, in a real game".
+own records in the game's memory before, during and after. Most presses have a rule for their expected effect
+(rules/keys.py). Some presses have no check. The cases are in docs/keys.md, "Every key, in a real game".
 """
 
 import importlib.util
@@ -21,7 +21,7 @@ sys.dont_write_bytecode = True
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / "online")]         # (the second for menu_fight.py)
 from person import body, reading, screens                                                                   # noqa: E402
-from person.careful import Kept                                                                             # noqa: E402
+from person.player import Kept                                                                              # noqa: E402
 from person.keyboard import AtTheKeyboard                                                                   # noqa: E402
 from person.vehicles import BODIES                                                                          # noqa: E402
 from person.walking import FLOORS                                                                           # noqa: E402
@@ -47,6 +47,7 @@ class KeyCases(AtTheKeyboard):
         yield from self.wait(3)
 
     def campaign_keys(self):
+        """The keys and buttons of a player on foot, and the pause screen, in a campaign level."""
         yield from self.to_two_weapons()
         for part in (presses.MOVES, presses.ARMS, presses.TWO_CARRIED):
             yield from self.one_by_one(part)
@@ -56,6 +57,7 @@ class KeyCases(AtTheKeyboard):
         yield from self.close_the_window()
 
     def own_keys(self):
+        """A file of own keys, the mouse that aims by itself, and a gamepad beside the keyboard."""
         yield from self.to_two_weapons()
         yield from self.both_kinds()
         yield from self.one_by_one(presses.OWN)
@@ -70,7 +72,7 @@ class KeyCases(AtTheKeyboard):
         yield from self.close_the_window()
 
     def from_title_to_lobby(self):
-        """Start at the title with a fresh profile check and enter the lobby alone."""
+        """Go from the title to the lobby, alone. No run came before, so there is no profile and no setting to look for."""
         yield from self.begin(Kept())
         yield from self.to_lobby()
 
@@ -82,6 +84,7 @@ class KeyCases(AtTheKeyboard):
         yield from self.wait(2)
 
     def shared_keys(self):
+        """The lobby, the list of scores, a weapon in each hand and one off the ground, in a split screen game."""
         yield from self.from_title_to_lobby()
         yield from self.lobby_keys()
         yield from self.shared_with()
@@ -101,9 +104,10 @@ class KeyCases(AtTheKeyboard):
             self.judged(inputs, rule and rule(None, None, Shown(self.game)))
 
     def switch_keys(self):
+        """A switch of the map, reached over the floors and turned."""
         yield from self.from_title_to_lobby()
         yield from self.shared_with(SWITCH_MAP)
-        for _, handle, place in self.about(body.SWITCH, max_height_difference=50):
+        for _, handle, place in self.nearby(body.SWITCH, max_height_difference=50):
             if (yield from self.by_the_floors(place)):
                 self.game.watched = struct.unpack("<i", struct.pack("<I", handle))[0]
                 yield from self.face(place, level=False, near=4)
@@ -115,6 +119,7 @@ class KeyCases(AtTheKeyboard):
         yield from self.close_the_window()
 
     def ride_keys(self):
+        """Test the vehicle seats and mounted gun. Then overturn a vehicle and test whether the player can set it upright."""
         yield from self.from_title_to_lobby()
         yield from self.shared_with(RIDE_MAP)
         yield from self.ride()
@@ -122,7 +127,7 @@ class KeyCases(AtTheKeyboard):
 
 
 class Shown:
-    """The screen in front alone."""
+    """A reading for the rules of the lobby's presses, where the player has no body: the front screen and its focused row alone."""
 
     def __init__(self, game):
         _, self.screen, self.row = reading.front_selection(game)
@@ -132,9 +137,10 @@ CASES = {"keys-campaign": KeyCases.campaign_keys, "keys-shared": KeyCases.shared
          "keys-switch": KeyCases.switch_keys, "keys-own": KeyCases.own_keys}
 
 
-def with_keys(kind):
-    """A start of the game (starts/) with no gamepad but the one of keys-own."""
-    class Start(kind):
+def with_keys(run_class):
+    """Return a subclass of RUN_CLASS, a class of starts/ that starts the game. For keys-own it writes the player's own settings and
+    key file to the drives and plugs in a gamepad. The other cases get no gamepad."""
+    class Start(run_class):
         def environment(self):
             env = super().environment()
             if self.case == "keys-own":
@@ -146,11 +152,12 @@ def with_keys(kind):
 
 
 class Keys(command.Case):
-    def kind(self):
+    def run_class(self):
         """Returns the game's start class set up for keyboard and mouse tests."""
-        return with_keys(super().kind())
+        return with_keys(super().run_class())
 
     def play(self):
+        """The case's one start, and how many presses came out right."""
         run = self.start(KeyCases, CASES[self.name], KEY_CASE_TIMEOUT_SECONDS)
         self.judge_end(run, "level" if self.name in ("keys-campaign", "keys-own") else "")
         tried = run.player.tried if run.player else []

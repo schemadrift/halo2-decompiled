@@ -1,9 +1,10 @@
 // Tests how many arcs of a liquid keep their own noise as time passes. There is room for three.
+// A liquid is an effect such as a weapon beam. Its arcs waver, and the noise is the changing values that move them.
 // Also tests a negative subdivision count. The game leaves the four starting segments undivided.
-// @with src/record_pool.cpp
+// @with src/base/record_pool.cpp
 
-#include "../../../src/liquids.cpp"
-#include "../../../src/liquid_draw.cpp"
+#include "../../../src/effects/liquids.cpp"
+#include "../../../src/effects/liquid_draw.cpp"
 #include "record_pools.h"
 
 enum { ROOM = k_liquid_maximum_arcs, ARCS = 8, GUARD_VALUE = 77, ALL_NOISE_LEVELS = 0xffff };
@@ -20,8 +21,9 @@ real __fastcall random_real_between(dword *, char const *, long, real, real) { r
 static s_liquid_arc arcs[ARCS];
 static s_liquid_definition definition;
 
-/* One liquid, and behind it what the next one in the pool would have. */
-static struct { s_liquid_instance liquid; long behind[ARCS * k_liquid_arc_noise_size / sizeof(long)]; } pool_data;
+/* The words after the liquid stand in for the next record in the pool.
+   The test checks them for writes past the end of the liquid. */
+static struct { s_liquid_instance liquid; long guard[ARCS * k_liquid_arc_noise_size / sizeof(long)]; } pool_data;
 
 /* Returns the number of arcs whose opacity clock advances by one second, or NONE if
    the update writes past the liquid. */
@@ -31,12 +33,12 @@ static long moving_arcs(long count)
 
 	definition.arc_count = count;
 	memset(pool_data.liquid.arc_noise, 0, sizeof(pool_data.liquid.arc_noise));
-	for (long i = 0; i < (long)NUMBEROF(pool_data.behind); i++)
-		pool_data.behind[i] = GUARD_VALUE;
+	for (long i = 0; i < (long)NUMBEROF(pool_data.guard); i++)
+		pool_data.guard[i] = GUARD_VALUE;
 	liquids_update(1.0f);
-	for (long i = 0; i < (long)NUMBEROF(pool_data.behind); i++)
+	for (long i = 0; i < (long)NUMBEROF(pool_data.guard); i++)
 	{
-		if (pool_data.behind[i] != GUARD_VALUE)
+		if (pool_data.guard[i] != GUARD_VALUE)
 			return NONE;
 	}
 	for (long i = 0; i < ROOM; i++)
@@ -67,7 +69,7 @@ static void port_test(void)
 	definition.marker_name = 1;
 	definition.arc_count = ARCS;
 	limit_check(liquid_create_or_retarget(0, 0) != NONE, "a liquid with too many arcs is made");
-	limit_check(told > 0 && pool_data.behind[0] == 0, "it takes the first three, and the limit is told");
+	limit_check(told > 0 && pool_data.guard[0] == 0, "it takes the first three, and the limit is told");
 	told = 0;
 	limit_check(moving_arcs(1) == 1 && moving_arcs(2) == 2 && moving_arcs(ROOM) == ROOM, "each arc of a liquid moves");
 	limit_check(told == 0, "nothing is said");

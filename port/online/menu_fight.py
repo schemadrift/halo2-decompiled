@@ -13,6 +13,10 @@ menu_pad.c's "steer" lines in the pad file. Nothing writes to game memory.
   last enemy.
 
 All routes come from the loaded map. No map-specific locations are stored.
+
+Start at Fighter.step, which looks at the game once and writes at most one
+steer line. port/play, port/winplay and port/longrun use Mesh and Ways for
+routes of their own, and port/play sets STEP, JUMP and DROP to other values.
 """
 import heapq
 import math
@@ -31,37 +35,37 @@ SYMBOLS = ("g_loaded_level_section", "g_structure_collision_bsp", "g_player_reco
            "g_game_time_globals", "g_render_view_storage", "menu_pad_reads")
 
 # the structure (g_loaded_level_section): its instances' definitions and the instances
-# (include/globals.h's s_structure_bsp_tag and include/structure_geometry.h's s_structure_geometry_instance)
+# (include/main/globals.h's s_structure_bsp_tag and include/maps/structure_geometry.h's s_structure_geometry_instance)
 SECTIONS, SECTION_SIZE, SECTION_MESH = 0x13c, 0xc8, 0x70
 INSTANCES, INSTANCE_SIZE, INSTANCE_SECTION = 0x140, 0x58, 0x34
 MAX_INSTANCES = 4096
 # a collision mesh (g_structure_collision_bsp, and a section's + 0x70): planes, surfaces of 8
-# bytes, edges of 12, vertices of 16 (src/decal_placement.cpp's
+# bytes, edges of 12, vertices of 16 (src/effects/decal_placement.cpp's
 # s_decal_mesh_view and its records)
 MESH_PLANES, MESH_FACES, MESH_EDGES, MESH_VERTICES = 0x08, 0x28, 0x30, 0x38
 MESH_RECORD_LIMIT = 200000  # reject a whole block at or above this count
 MAX_FACE_EDGES = 64
 PLANE_INDEX_MASK = 0x7fff
 PLANE_REVERSE_NORMAL = 0x8000
-# the data arrays (include/data_array.h), a player (include/player_datum.h)
-# and an object (include/object_datum.h)
+# the data arrays (include/base/data_array.h), a player (include/players/player_datum.h)
+# and an object (include/objects/object_datum.h)
 POOL_HIGH_WATER, POOL_DATA = 0x38, 0x44
 PLAYER_SIZE, PLAYER_UNIT = 0x21c, 0x2c
 HEADER_SIZE, HEADER_OBJECT = 12, 8
-OBJECT_CENTRE, OBJECT_POSITION, OBJECT_BODY = 0x30, 0x64, 0xec
-# a unit's weapons (src/units.cpp), and a weapon's first magazine: its
-# rounds not loaded and loaded (src/weapons.cpp)
+OBJECT_CENTER, OBJECT_POSITION, OBJECT_BODY = 0x30, 0x64, 0xec
+# a unit's weapons (src/characters/units.cpp), and a weapon's first magazine: its
+# rounds not loaded and loaded (src/weapons/weapons.cpp)
 UNIT_WEAPONS, WEAPON_ROUNDS = 0x218, 0x22a
-FIRST_LOCAL_PLAYER = 0xc    # s_local_player_assignments.entries[0]
+FIRST_LOCAL_PLAYER = 0xc    # s_local_player_assignments.players_by_user[0]
 GAME_TIME_FIELD = 8               # s_game_time_globals.game_time
 # the first local player's control entry: its view's angles
-# (include/globals.h's s_player_control_globals_view)
+# (include/main/globals.h's s_player_control_globals_view)
 CONTROL_ENTRY, CONTROL_FACING = 0x14, 0x10
-# the engine's globals: each player's score (include/game_engine_shared_rules.h), and
-# the game's options: its score and time limits (include/globals.h,
-# src/game_engine_authority_transfer.cpp)
+# the engine's globals: each player's score (include/game_rules/game_engine_shared_rules.h), and
+# the game's options: its score and time limits (include/main/globals.h,
+# src/game_rules/game_engine_authority_transfer.cpp)
 SCORES, SCORE_SIZE, SCORE_PLAYERS = 0x304 + 4, 0x1c, 16
-OPTIONS_SCORE = 0x18c   # and the time limit, in seconds, behind it
+OPTIONS_SCORE = 0x18c   # Score limit followed by the time limit in seconds.
 # Steer only while ROUND_STATE is ROUND_PLAYED and REQUESTED_ROUND_STATE is not FINISHED.
 # The first state governs scoring (game_engine_add_player_score). The second
 # is the requested round state (game_engine_win_round).
@@ -71,14 +75,27 @@ REQUESTED_ROUND_STATE, FINISHED = 0xc04, 2
 CELL = 0.2              # the grid's columns are this wide
 LAYER = 0.1             # and their solid parts are marked in layers this high
 LAYER_ORIGIN = -200.0   # world height at the bottom of layer zero, unless a mesh has its own (Mesh.low)
+COLUMN_BOUNDARY_INSET = 0.004  # ignore slivers at the edges of a steep surface
+FLOOR_EDGE_MARGIN = 1e-4       # include column centers this close to a floor's edge along Y
+STEP_MARGIN = 0.02             # start the body check this far above a step
 STEP = 0.28             # a floor this much higher is walked onto
 JUMP = 0.6              # and this much higher is jumped onto
 DROP = 4.0              # a floor this much lower is dropped onto
+DROP_CLEARANCE_START = 0.15  # above the departure floor between the two columns
+JUMP_CLEARANCE_START = 0.17  # above the landing floor along the whole jump
 HEAD = 0.68             # a player's height
-# A slope in the overlap gets both a height at each column centre and solid layers throughout the columns it touches.
+# These two limits decide how Mesh.lay marks a surface. level() gives a height at each column's center. steep() gives
+# solid layers throughout the columns the surface touches. A slope between the two limits gets both.
 LEVEL_MIN_Z = 0.35      # minimum absolute vertical component of the normal for level()
 STEEP_MAX_Z = 0.95      # exclusive upper bound for steep()
 SLOPE = 0.7             # a floor's normal points up at least this much
+
+# Route costs start with the horizontal distance traveled.
+DROP_COST = 0.3
+DROP_COST_PER_HEIGHT = 0.2
+JUMP_COST = 1.5
+EDGE_COST = 0.12        # extra fraction per neighboring column without a floor within STEP
+MAX_BLOCKED_COST = 40.0  # most a place can cost extra after repeated stalls
 
 RANGE = 7.0             # an enemy this near, with a clear line, is fought
 FAR = 14.0              # one in sight this near is fired at on the way to it
@@ -87,24 +104,44 @@ MELEE_YAW_LIMIT = 0.5   # radians
 MELEE_INTERVAL_TICKS = 20
 STOP_WALKING_DISTANCE = 0.8
 EYE = 0.62              # the view's point above the feet, when the camera is not read
-AIM_UP = 0.05           # aimed this far above the target's centre
+MAX_CAMERA_DISTANCE = 1.3  # use EYE if the camera is farther from the player's feet
+AIM_MIN_DISTANCE = 0.05  # minimum horizontal distance used for pitch and target width
+TARGET_HALF_WIDTH = 0.28
+AIM_SLACK = 0.03        # radians beyond the target's apparent half width
+AIM_UP = 0.05           # aimed this far above the target's center
 # Two players chasing each other can keep swapping places. Fighter.waits
 # lets one pause for HOLD ticks in each cycle of WALK_FIRST + HOLD ticks.
 # The pause comes first if the enemy is visible and last otherwise.
 WALK_FIRST, HOLD = 300, 600
-FEW_ROUNDS = 30         # with no more than these left, the player walks over the place its last enemy fell at
-                        # (the game takes a weapon's rounds when a player with the same one walks over it)
+FEW_ROUNDS = 30         # With this many rounds or fewer, the player may seek ammo at its last enemy's
+                        # last known position. Walking over a matching weapon can refill the player's
+                        # reserve up to its limit.
 AMMO_PICKUP_DISTANCE = 0.4
 AMMO_SEARCH_TICKS = 300
+
+TURN_SHARE = 0.6        # fraction of the remaining turn to make with one steer line
+TRACK_READS = 3         # hold a steer line for up to this many gamepad reads in a fight or on a route
+SEARCH_READS = 4        # while looking for an enemy or moving without a route
+TIMING_WEIGHT = 0.2     # share of the newest sample in each pad timing estimate
+READ_SAMPLE_LIMIT = 3   # cap the gap between samples when estimating how long a line lasts
 
 NEAREST_POINTS = 25     # route points to check, starting at the last one reached
 LOOKAHEAD_LIMIT = 14    # stop before this many steps ahead
 IMMEDIATE_STEPS = 2     # take a jump or drop this close, or walk without checking the line
+ROUTE_REUSE_TICKS = 45
+ROUTE_REUSE_DISTANCE = 2.5
+ROUTE_HEIGHT_WEIGHT = 0.7  # cost of vertical distance relative to horizontal when finding the nearest point
+ROUTE_MAX_OFFSET = 1.6     # abandon the route beyond this weighted distance
+SEEK_ANGLE = 0.7            # radians to either side of the destination without a route
+SEEK_SIDE_TICKS = 60
 STUCK_WINDOW_TICKS = 30
 STUCK_MIN_TICKS = 20
 STUCK_MIN_PROGRESS = 0.25
+BLOCKED_DISTANCE_AHEAD = 0.35
+BLOCKED_HEIGHT_OFFSET = 0.1
 RECOVERY_JUMP_TICKS = 8
 RECOVERY_SIDESTEP_TICKS = 15
+RECOVERY_SIDESTEP_ANGLE = 0.9  # radians
 
 
 def mesh_layer_number(height, origin):
@@ -222,8 +259,9 @@ class Mesh:
 
     @staticmethod
     def where(memory):
-        """What tells one loaded map from another: the mesh's place and
-        the counts of its parts."""
+        """Return a key that tells one loaded map from another, or None without
+        a collision mesh. It holds the addresses of the mesh and the structure
+        and the mesh's first 0x40 bytes, with the counts of its parts."""
         mesh = memory.pointer("g_structure_collision_bsp")
         return (mesh, memory.pointer("g_loaded_level_section"), memory.bytes(mesh, 0x40)) if mesh else None
 
@@ -256,7 +294,7 @@ class Mesh:
         return out
 
     def lay(self, polygons, matrix):
-        """Apply the instance transform, if any, and mark the columns each surface touches."""
+        """Apply the instance transform, if any, and mark columns according to each surface's slope."""
         for corners, normal in polygons:
             if matrix is not None:
                 scale, forward, left, up, position = matrix[0], matrix[1:4], matrix[4:7], matrix[7:10], matrix[10:13]
@@ -270,8 +308,9 @@ class Mesh:
                 self.steep(corners)
 
     def level(self, corners, normal):
-        """A flat or sloping surface (convex): its height at the middle of
-        each column it covers."""
+        """Mark a flat or sloping surface (convex) in each column whose middle
+        it covers. The layer at its height there is solid. The height is also
+        a floor if the surface's normal points up at least SLOPE."""
         nx, ny, nz = normal
         d = nx * corners[0][0] + ny * corners[0][1] + nz * corners[0][2]
         xs = [c[0] for c in corners]
@@ -284,8 +323,8 @@ class Mesh:
                     ys.append(a[1] + (px - a[0]) * (b[1] - a[1]) / (b[0] - a[0]))
             if not ys:
                 continue
-            for iy in range(int(math.ceil((min(ys) - 1e-4) / CELL - 0.5)),
-                            int(floor((max(ys) + 1e-4) / CELL - 0.5)) + 1):
+            for iy in range(int(math.ceil((min(ys) - FLOOR_EDGE_MARGIN) / CELL - 0.5)),
+                            int(floor((max(ys) + FLOOR_EDGE_MARGIN) / CELL - 0.5)) + 1):
                 z = (d - nx * px - ny * (iy + 0.5) * CELL) / nz
                 key = (ix, iy)
                 solid[key] = solid.get(key, 0) | 1 << mesh_layer_number(z, low)
@@ -293,8 +332,8 @@ class Mesh:
                     floors.setdefault(key, []).append(z)
 
     def steep(self, corners):
-        """A steep surface (convex): every layer it passes in each column
-        it touches, and the layer 0.06 lower."""
+        """Mark a steep surface (convex) as solid in each column it touches:
+        every layer from 0.06 below its lowest point there to its highest."""
         solid = self.solid
         for ix, piece in self.cut(corners, 0):
             for iy, part in self.cut(piece, 1):
@@ -305,8 +344,8 @@ class Mesh:
     def cut(points, k):
         """[(column, the part of the convex POINTS in it)] along axis K."""
         values = [p[k] for p in points]
-        first = int(math.floor((min(values) + 0.004) / CELL))
-        last = max(first, int(math.floor((max(values) - 0.004) / CELL)))
+        first = int(math.floor((min(values) + COLUMN_BOUNDARY_INSET) / CELL))
+        last = max(first, int(math.floor((max(values) - COLUMN_BOUNDARY_INSET) / CELL)))
         out = []
         for column in range(first, last):
             at = (column + 1) * CELL
@@ -336,14 +375,15 @@ class Mesh:
     def body(self, x, y, z):
         """Whether a player standing at height Z in column X, Y touches
         something solid (its own column and the four beside it)."""
-        bits = self.layers(z + STEP + 0.02, z + HEAD)
+        bits = self.layers(z + STEP + STEP_MARGIN, z + HEAD)
         solid = self.solid
         return bool((solid.get((x, y), 0) | solid.get((x + 1, y), 0) | solid.get((x - 1, y), 0) |
                      solid.get((x, y + 1), 0) | solid.get((x, y - 1), 0)) & bits)
 
     def stand(self):
-        """Each column's floors a player fits on, the ones close together
-        as one (the higher)."""
+        """Keep in self.floors only the heights a player fits on, and drop the
+        columns left without one. Heights less than 0.15 apart count as one,
+        the higher."""
         for (x, y), heights in list(self.floors.items()):
             kept = []
             for z in sorted(heights):
@@ -383,7 +423,7 @@ class Ways:
     def __init__(self, mesh):
         self.mesh = mesh
         self.near = {}          # place -> [(place, cost, "walk", "drop" or "jump")]
-        self.tight = {}
+        self.tight = {}         # place -> how many of the eight columns round it have no floor level with it (edge)
         self.worse = {}
 
     def height(self, place):
@@ -409,29 +449,31 @@ class Ways:
         return best[1] if best else None
 
     def edge(self, place):
-        """Count the eight neighbouring columns that lack a floor within
+        """Count the eight neighboring columns that lack a floor within
         STEP of this place's height."""
-        got = self.tight.get(place)
-        if got is None:
-            z, got = self.height(place), 0
+        missing_neighbors = self.tight.get(place)
+        if missing_neighbors is None:
+            z = self.height(place)
+            missing_neighbors = 0
             for dx, dy, _ in AROUND:
                 if not any(abs(h - z) <= STEP for h in self.mesh.floors.get((place[0] + dx, place[1] + dy), ())):
-                    got += 1
-            self.tight[place] = got
-        return got
+                    missing_neighbors += 1
+            self.tight[place] = missing_neighbors
+        return missing_neighbors
 
     def steps(self, place):
-        got = self.near.get(place)
-        if got is not None:
-            return got
-        got = []
+        """Return the reachable places, each with its cost and the move that reaches it."""
+        moves = self.near.get(place)
+        if moves is not None:
+            return moves
+        moves = []
         mesh, floors = self.mesh, self.mesh.floors
         x, y, z = place[0], place[1], self.height(place)
         for dx, dy, length in AROUND:
             level = False
             for i, h in enumerate(floors.get((x + dx, y + dy), ())):
                 if abs(h - z) <= STEP:
-                    got.append(((x + dx, y + dy, i), length * CELL, "walk"))
+                    moves.append(((x + dx, y + dy, i), length * CELL, "walk"))
                     level = True
             if level:
                 continue
@@ -442,18 +484,23 @@ class Ways:
                     if STEP < z - h <= DROP:
                         free = mesh.layers(h + STEP, z + HEAD)
                         if not mesh.solid.get(column, 0) & free and all(
-                                not mesh.solid.get((x + dx * j, y + dy * j), 0) & mesh.layers(z + 0.15, z + HEAD)
+                                not mesh.solid.get((x + dx * j, y + dy * j), 0) &
+                                mesh.layers(z + DROP_CLEARANCE_START, z + HEAD)
                                 for j in range(1, k)):
-                            got.append(((column[0], column[1], i), length * k * CELL + 0.3 + 0.2 * (z - h), "drop"))
+                            cost = length * k * CELL + DROP_COST + DROP_COST_PER_HEIGHT * (z - h)
+                            moves.append(((column[0], column[1], i), cost, "drop"))
                     elif STEP < h - z <= JUMP:
-                        if all(not mesh.solid.get((x + dx * j, y + dy * j), 0) & mesh.layers(h + 0.17, h + HEAD)
+                        if all(not mesh.solid.get((x + dx * j, y + dy * j), 0) &
+                               mesh.layers(h + JUMP_CLEARANCE_START, h + HEAD)
                                for j in range(0, k + 1)):
-                            got.append(((column[0], column[1], i), length * k * CELL + 1.5, "jump"))
-        self.near[place] = got
-        return got
+                            moves.append(((column[0], column[1], i), length * k * CELL + JUMP_COST, "jump"))
+        self.near[place] = moves
+        return moves
 
     def way(self, start, goal, most=60000):
-        """[(place, how it is reached)] from START to GOAL, or None."""
+        """Find a way from START to GOAL: [(place, how it is reached)], with
+        both of them in it. Return None if either is None, if there is no way,
+        or if none was found after MOST places."""
         if start is None or goal is None:
             return None
         goal_point = self.point(goal)
@@ -480,7 +527,7 @@ class Ways:
             for other, length, how in self.steps(place):
                 if other in done:
                     continue
-                c = cost[place] + length * (1.0 + 0.12 * self.edge(other)) + self.worse.get(other, 0.0)
+                c = cost[place] + length * (1.0 + EDGE_COST * self.edge(other)) + self.worse.get(other, 0.0)
                 if c < cost.get(other, 1e9):
                     cost[other] = c
                     came[other] = (place, how)
@@ -503,7 +550,8 @@ class Ways:
         return abs(z - pb[2]) <= STEP
 
     def blocked(self, point, by=4.0, reach=1):
-        """The places round POINT cost BY more: a player was held there."""
+        """Add BY to the route cost near a point that held the player, up to 40 per place.
+        Only floors within 0.5 of the chosen floor's height count."""
         at = self.place(point, 2)
         if at is None:
             return
@@ -513,7 +561,7 @@ class Ways:
                 for i, h in enumerate(self.mesh.floors.get((at[0] + dx, at[1] + dy), ())):
                     if abs(h - z) <= 0.5:
                         key = (at[0] + dx, at[1] + dy, i)
-                        self.worse[key] = min(40.0, self.worse.get(key, 0.0) + by)
+                        self.worse[key] = min(MAX_BLOCKED_COST, self.worse.get(key, 0.0) + by)
 
 
 # The view's turn a tick at each deflection of the right stick, across and
@@ -526,19 +574,22 @@ LOOK_UP = ((0.30, 0.001), (0.45, 0.0075), (0.60, 0.018), (0.75, 0.045), (0.90, 0
 
 
 class Player:
-    """What a copy's memory says of one player now."""
+    """What a copy's memory says of one player now. AT is where its unit
+    stands, CENTER the unit's center and BODY its body vitality, which is
+    above 0 while it lives. Without a unit that can be read, UNIT is -1 and
+    AT and CENTER are None."""
 
-    def __init__(self, index, unit, at, centre, body):
-        self.index, self.unit, self.at, self.centre = index, unit, at, centre
+    def __init__(self, index, unit, at, center, body):
+        self.index, self.unit, self.at, self.center = index, unit, at, center
         self.body = body
 
 
 class Fighter:
-    """One copy's player, steered through its pad file. MESHES keeps the
+    """One copy's player, steered through its pad file. WAYS_BY_MAP keeps the
     Ways of each map already worked out, by Mesh.where's key: the copies of
     a run hold the same map at the same places, so one does for all."""
 
-    MESHES = {}
+    WAYS_BY_MAP = {}
     MESH_LOCK = threading.Lock()
     FIRING = []                     # the run's fighters that fire
 
@@ -546,47 +597,47 @@ class Fighter:
         self.copy, self.symbols, self.pad_file, self.fires = copy, symbols, pad_file, fires
         self.log = log or (lambda t, text: None)
         self.memory = None
-        self.ways = None
-        self.reads = self.tick = None
-        self.ticks_a_read, self.reads_a_line = 2.0, 1.5
+        self.tick = None
+        self.ticks_a_read, self.reads_a_line = 2.0, 1.5     # first guesses, which new_read corrects
         self.me = None              # the local player's index
         self.players = {}
-        self.scores = {}            # player -> score
         self.limits = None          # (the score to win, the time limit in seconds)
-        self.way = None             # current route as [(place, how reached)], ending at the goal
         self.way_at = 0             # index of the last route point reached or approached
         self.way_made = -1e9        # tick when the route was last computed
-        self.track = []             # recent (tick, world position) samples for detecting stalls
-        self.jump_until = self.side_until = self.strike_after = -1
         self.side = 1
-        self.trigger_lines = self.melee_lines = self.deaths = self.stuck = self.lines = 0
-        self.alive = False
         self.rounds = None          # the rounds its weapons hold
-        self.target = None          # the enemy fought last: (its unit, where it stood)
-        self.fell = None            # (last known world position of the enemy, tick when it disappeared)
         self.games = []             # a record of each game (begin)
         self.active = False
         self.quiet = 0              # the tick of the last fight within RANGE, or of this life's begin
+        self.reset_game()
         if fires:
             Fighter.FIRING.append(self)
 
     # ---- a game's begin and end
 
-    def begin(self, t):
-        """A game has begun: a new record, and the steering is on."""
-        self.games.append({"from": t, "limits": None, "events": [], "ended": None, "deaths": 0, "trigger_lines": 0,
-                           "melee_lines": 0, "stuck": 0, "lines": 0})
-        self.ways = self.way = self.reads = None
-        self.scores, self.track, self.alive = {}, [], False
+    def reset_game(self):
+        """Clear the route, targets and counters for a new game, keeping the pad timing estimates."""
+        self.ways = None
+        self.way = None             # current route as [(place, how reached)], ending at the goal
+        self.reads = None
+        self.scores = {}            # player -> score
+        self.track = []             # recent (tick, world position) samples for detecting stalls
+        self.alive = False
         self.trigger_lines = self.melee_lines = self.deaths = self.stuck = self.lines = 0
         self.jump_until = self.side_until = self.strike_after = -1
-        self.target = self.fell = None
+        self.target = None          # the enemy fought last: (its unit, where it stood)
+        self.fell = None            # (last known world position of the enemy, tick when it disappeared)
+
+    def begin(self):
+        """Start a new game record and turn steering on."""
+        self.games.append({"limits": None, "events": [], "ended": None, "deaths": 0, "trigger_lines": 0,
+                           "melee_lines": 0, "stuck": 0, "lines": 0})
+        self.reset_game()
         self.active = True
 
-    def stop(self, t):
+    def stop(self):
+        """Stop steering and close the copy's memory file."""
         self.active = False
-        if self.games:
-            self.games[-1]["to"] = t
         if self.memory is not None:
             self.memory.close()
             self.memory = None
@@ -633,6 +684,7 @@ class Fighter:
     def player(self, index, data):
         m = self.memory
         raw = m.bytes(data + index * PLAYER_SIZE, PLAYER_UNIT + 4)
+        # (a record starts with its salt, which is 0 in a free place: include/base/data_array.h)
         if raw is None or raw[:2] == b"\0\0":
             return None
         unit, = struct.unpack_from("<i", raw, PLAYER_UNIT)
@@ -646,11 +698,15 @@ class Fighter:
             return Player(index, -1, None, None, 0.0)
         body, = struct.unpack_from("<f", raw, OBJECT_BODY)
         return Player(index, unit, struct.unpack_from("<3f", raw, OBJECT_POSITION),
-                      struct.unpack_from("<3f", raw, OBJECT_CENTRE), body)
+                      struct.unpack_from("<3f", raw, OBJECT_CENTER), body)
 
     def look_round(self):
-        """Reads the players, the scores and the view. True even when the
-        local player has no unit or its record is missing."""
+        """Read the players, scores, view and local player's ammunition.
+        Return False if the player pool or its data is missing, the pool's
+        high-water mark exceeds SCORE_PLAYERS, the local player handle is
+        0xffffffff or the view angles are missing or invalid.
+        Otherwise return True, even if no player record is readable or the
+        local player has no unit."""
         m = self.memory
         pool = m.pointer("g_player_records")
         if not pool:
@@ -681,7 +737,7 @@ class Fighter:
         if mine is None or mine.at is None:
             return True
         eye = m.get(m.symbols["g_render_view_storage"], "<3f")
-        if eye is None or not all(math.isfinite(a) for a in eye) or distance(eye, mine.at) > 1.3:
+        if eye is None or not all(math.isfinite(a) for a in eye) or distance(eye, mine.at) > MAX_CAMERA_DISTANCE:
             eye = (mine.at[0], mine.at[1], mine.at[2] + EYE)
         self.eye = eye
         self.rounds = 0
@@ -698,15 +754,15 @@ class Fighter:
         if key is None:
             return None
         with Fighter.MESH_LOCK:
-            if key not in Fighter.MESHES:
+            if key not in Fighter.WAYS_BY_MAP:
                 began = time.time()
                 mesh = Mesh(self.memory)
-                Fighter.MESHES[key] = Ways(mesh)
+                Fighter.WAYS_BY_MAP[key] = Ways(mesh)
                 self.note(t, None, "the map's collision mesh: %d surfaces (%d placed instances), %d places a player "
                           "can stand at, worked out in %.1f s" % (
                               mesh.surfaces, mesh.instances, sum(len(v) for v in mesh.floors.values()),
                               time.time() - began))
-        return Fighter.MESHES[key]
+        return Fighter.WAYS_BY_MAP[key]
 
     # ---- what it does
 
@@ -719,11 +775,11 @@ class Fighter:
             f.write(line + "\n")
         self.lines += 1
 
-    def look(self, yaw, pitch, hold=0.6):
-        """Return the right-stick deflection that covers a fraction hold
-        of the turn towards yaw and pitch. Estimate how many ticks the
-        command lasts from recent pad reads to avoid overshooting."""
-        want_x, want_y = turn(yaw - self.yaw) * hold, (pitch - self.pitch) * hold
+    def look(self, yaw, pitch):
+        """Return the right-stick deflection for TURN_SHARE of the turn
+        toward yaw and pitch. Estimate how many ticks the command
+        lasts from recent pad reads to avoid overshooting."""
+        want_x, want_y = turn(yaw - self.yaw) * TURN_SHARE, (pitch - self.pitch) * TURN_SHARE
         ticks = max(1.0, self.ticks_a_read * self.reads_a_line)
 
         def deflection(want, curve):
@@ -731,21 +787,21 @@ class Fighter:
             if rate < curve[0][1] * 0.5:
                 return 0.0
             before = curve[0]
-            got = curve[0][0]
+            stick_position = curve[0][0]
             for point in curve[1:]:
                 if rate <= point[1]:
-                    got = before[0] + (point[0] - before[0]) * max(0.0, rate - before[1]) / (point[1] - before[1])
+                    stick_position = before[0] + (point[0] - before[0]) * max(0.0, rate - before[1]) / (point[1] - before[1])
                     break
                 before = point
-                got = 1.0
-            return math.copysign(got, want)
+                stick_position = 1.0
+            return math.copysign(stick_position, want)
         # (a turn to the left is a rise of the yaw)
         return (-deflection(want_x, LOOK_ACROSS), deflection(want_y, LOOK_UP))
 
-    def walk(self, yaw, much=1.0):
-        """The left stick that walks towards YAW, whatever the view."""
+    def walk(self, yaw):
+        """The left stick that walks toward YAW, whatever the view."""
         d = turn(yaw - self.yaw)
-        return (-math.sin(d) * much, math.cos(d) * much)
+        return (-math.sin(d), math.cos(d))
 
     def enemies(self):
         mine = self.players[self.me]
@@ -765,14 +821,17 @@ class Fighter:
         clock = m.pointer("g_game_time_globals")
         tick, = (m.get(clock + GAME_TIME_FIELD, "<i") if clock else None) or (0,)
         if self.reads is not None and reads > self.reads and tick >= self.tick:
-            self.ticks_a_read += 0.2 * ((tick - self.tick) / float(reads - self.reads) - self.ticks_a_read)
-            self.reads_a_line += 0.2 * (min(3, reads - self.reads) - self.reads_a_line)
+            elapsed_reads = reads - self.reads
+            self.ticks_a_read += TIMING_WEIGHT * ((tick - self.tick) / float(elapsed_reads) - self.ticks_a_read)
+            self.reads_a_line += TIMING_WEIGHT * (min(READ_SAMPLE_LIMIT, elapsed_reads) - self.reads_a_line)
         self.reads, self.tick = reads, tick
         return True
 
     def round_goes_on(self, t, scores):
-        """Whether the round is played now. Keeps the game's record, and notes
-        its end and each score that is not as in SCORES, the last look's."""
+        """Return True while the round is in play. Update the game record
+        and note when the round ends. Until the end is recorded, compare
+        the current scores with SCORES from the last look. Log changes
+        unless SCORES is empty and all the current scores are zero."""
         m = self.memory
         game = self.games[-1] if self.games else None
         engine = m.pointer("g_multiplayer_match_state")
@@ -808,7 +867,11 @@ class Fighter:
 
     def wants_rounds(self, foes):
         """Whether the player walks to where it last saw its enemy, for the rounds
-        there. It has few, and the nearest foe is out of sight or far enough away."""
+        there. It has few, and the nearest foe is out of sight or far enough away.
+        Also keeps that place: self.fell is set when the enemy fought last is no
+        longer among FOES. It is cleared once the player is there, has more
+        than FEW_ROUNDS rounds or more than AMMO_SEARCH_TICKS pass since
+        the enemy disappears."""
         mine = self.players[self.me]
         if self.target is not None and not any(p.unit == self.target[0] for p in foes):
             self.fell, self.target = (self.target[1], self.tick), None
@@ -863,7 +926,7 @@ class Fighter:
         """Stand still and look around for an enemy."""
         self.way = None
         yaw = self.yaw + 0.4
-        self.steer(4, right=self.look(yaw, 0.0))
+        self.steer(SEARCH_READS, right=self.look(yaw, 0.0))
 
     def sees(self, foe):
         head = (foe.at[0], foe.at[1], foe.at[2] + 0.5)
@@ -872,12 +935,13 @@ class Fighter:
     def aim(self, foe):
         """Return (yaw, pitch, whether to fire). Firing requires permission,
         close enough aim, a clear line of sight and a target within FAR."""
-        at = (foe.centre[0], foe.centre[1], foe.centre[2] + AIM_UP)
-        d = max(0.05, flat(at, self.eye))
+        at = (foe.center[0], foe.center[1], foe.center[2] + AIM_UP)
+        d = max(AIM_MIN_DISTANCE, flat(at, self.eye))
         yaw = math.atan2(at[1] - self.eye[1], at[0] - self.eye[0])
         pitch = math.atan2(at[2] - self.eye[2], d)
         off = math.hypot(turn(yaw - self.yaw), pitch - self.pitch)
-        return yaw, pitch, self.fires and off < math.atan2(0.28, d) + 0.03 and self.sees(foe) and d <= FAR
+        return yaw, pitch, (self.fires and off < math.atan2(TARGET_HALF_WIDTH, d) + AIM_SLACK
+                            and self.sees(foe) and d <= FAR)
 
     def fight(self, foe, stay=False):
         """Aim at the enemy and strike or fire when possible.
@@ -901,7 +965,7 @@ class Fighter:
         left = (0.0, 0.0)
         if away > STOP_WALKING_DISTANCE and not stay:
             left = self.walk(math.atan2(foe.at[1] - mine.at[1], foe.at[0] - mine.at[0]))
-        self.steer(3, buttons, left, self.look(yaw, pitch))
+        self.steer(TRACK_READS, buttons, left, self.look(yaw, pitch))
 
     def find_way(self, there):
         """Return True if self.way holds a route the player can use.
@@ -911,35 +975,35 @@ class Fighter:
         player's position along it. Return False if no route is found."""
         mine, ways, old = self.players[self.me], self.ways, self.way
         goal = ways.place(there)
-        if old is not None and self.tick - self.way_made <= 45 and goal is not None and \
-                flat(ways.point(old[-1][0]), there) <= 2.5:
+        if old is not None and self.tick - self.way_made <= ROUTE_REUSE_TICKS and goal is not None and \
+                flat(ways.point(old[-1][0]), there) <= ROUTE_REUSE_DISTANCE:
             return True
         self.way, self.way_at = ways.way(ways.place(mine.at), goal), 0
         self.way_made = self.tick
         return self.way is not None
 
     def seek(self, there):
-        """With no way to THERE: towards it all the same, now on one side and
+        """With no way to THERE: toward it all the same, now on one side and
         now on the other."""
         mine = self.players[self.me]
-        yaw = math.atan2(there[1] - mine.at[1], there[0] - mine.at[0]) + 0.7 * self.side
+        yaw = math.atan2(there[1] - mine.at[1], there[0] - mine.at[0]) + SEEK_ANGLE * self.side
         if self.tick >= self.side_until:
-            self.side, self.side_until = -self.side, self.tick + 60
-        self.steer(4, (), self.walk(yaw), self.look(yaw, 0.0))
+            self.side, self.side_until = -self.side, self.tick + SEEK_SIDE_TICKS
+        self.steer(SEARCH_READS, (), self.walk(yaw), self.look(yaw, 0.0))
 
     def next_place(self):
-        """A point ahead on the way for the player to go straight to, and
-        whether it has to jump there. The way is given up when the player has
-        come off it."""
+        """Return the next point to steer toward and whether to jump.
+        If the player is too far off the route, use it for this move
+        and clear the saved route so the next move needs a new one."""
         mine, ways, way = self.players[self.me], self.ways, self.way
         off = None
         for i in range(self.way_at, min(len(way), self.way_at + NEAREST_POINTS)):
             p = ways.point(way[i][0])
-            d = flat(p, mine.at) + 0.7 * abs(p[2] - mine.at[2])
+            d = flat(p, mine.at) + ROUTE_HEIGHT_WEIGHT * abs(p[2] - mine.at[2])
             if off is None or d <= off:
                 off, here = d, i
         self.way_at = here
-        if off > 1.6:
+        if off > ROUTE_MAX_OFFSET:
             self.way = None
         ahead, jump = min(here + 1, len(way) - 1), False
         for i in range(here + 1, min(len(way), here + LOOKAHEAD_LIMIT)):
@@ -952,7 +1016,7 @@ class Fighter:
         return ways.point(way[ahead][0]), jump
 
     def get_free(self, yaw):
-        """A player held in place on its walk towards YAW jumps, and the places
+        """A player held in place on its walk toward YAW jumps, and the places
         ahead cost more from then on."""
         mine = self.players[self.me]
         self.track = [(k, p) for k, p in self.track if self.tick - k <= STUCK_WINDOW_TICKS] + [(self.tick, mine.at)]
@@ -960,7 +1024,9 @@ class Fighter:
         if self.tick - since < STUCK_MIN_TICKS or distance(start, mine.at) >= STUCK_MIN_PROGRESS:
             return
         self.stuck += 1
-        self.ways.blocked((mine.at[0] + 0.35 * math.cos(yaw), mine.at[1] + 0.35 * math.sin(yaw), mine.at[2] + 0.1))
+        self.ways.blocked((mine.at[0] + BLOCKED_DISTANCE_AHEAD * math.cos(yaw),
+                           mine.at[1] + BLOCKED_DISTANCE_AHEAD * math.sin(yaw),
+                           mine.at[2] + BLOCKED_HEIGHT_OFFSET))
         self.jump_until = self.tick + RECOVERY_JUMP_TICKS
         self.side_until = self.tick + RECOVERY_SIDESTEP_TICKS
         self.side = -self.side
@@ -978,7 +1044,8 @@ class Fighter:
         yaw = math.atan2(to[1] - mine.at[1], to[0] - mine.at[0])
         self.get_free(yaw)
         buttons = ["a-button"] if jump or self.tick < self.jump_until else []
-        push = yaw + (0.9 * self.side if self.tick < self.side_until and self.stuck % 3 == 2 else 0.0)
+        # (the second time it is held in place, and every third time after that, it also walks to one side for a while)
+        push = yaw + (RECOVERY_SIDESTEP_ANGLE * self.side if self.tick < self.side_until and self.stuck % 3 == 2 else 0.0)
         # the view: along the way, or on the enemy when it is in sight
         view, tilt = yaw, 0.0
         if foe is not None and self.sees(foe):
@@ -987,7 +1054,7 @@ class Fighter:
                 self.target = (foe.unit, foe.at)
                 buttons.append("right-trigger")
                 self.trigger_lines += 1
-        self.steer(3, buttons, self.walk(push), self.look(view, tilt))
+        self.steer(TRACK_READS, buttons, self.walk(push), self.look(view, tilt))
 
 
 def mesh_part():

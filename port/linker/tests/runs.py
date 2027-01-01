@@ -1,23 +1,33 @@
-"""What a run of the Linux program is given and what it leaves."""
+"""Check what a run of the Linux program is given, what is read from it and what it leaves.
+
+Start with check_settings for the environment, check_files for the file trace, check_progress for the
+counters and check_output for run.log. check_cleanup covers the files a run leaves. check_run_addresses,
+check_thread_readings and check_census_limits cover the names and threads in the report.
+
+check_work_call and check_call_plans cover the calls that the link redirects for the report. link_needs.py
+has the checks of the link itself.
+
+port/link/link_test.py runs every check_ function. Case in case.py passes the arguments by the names of the parameters.
+link finds a name in any module of port/linker, and out is the test's folder. compile_cmd builds an object as a game
+file's is built, drv links a program, asm assembles and cc compiles C. A check returns its number of failures."""
 
 import argparse
 import io
 import itertools
 import json
 import os
-import re
 import shutil
+import signal
 import struct
 import subprocess
 import sys
-import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import mock_open, patch
 
 import test_settings
 
-from .case import ROOT, built_files, failed, fresh, passed, rel, small_link, verdict
+from .case import ROOT, built_files, default_interrupt, failed, fresh, passed, rel, small_link, verdict
 
 
 SETTINGS_CHILD = """
@@ -56,10 +66,11 @@ print(json.dumps({"starts": starts, "run": run([str(script)]).stdout, "Run": Run
 
 
 def check_settings(link, out):
-    """port/test_settings.py: this script's start with every setting that names a drive, a root or a file set to a folder that
-    is not its own. No program the checks start by port/link.py's two ways, or by a copy of this script's environment, gets
-    one of them; each gets the script's own root. And a program of the build folder started with no root, or with one that is
-    the player's, is refused, the others are not."""
+    """Check that no program a check starts gets the settings of the caller (port/test_settings.py).
+    A script starts with every setting that names a drive, a root or a file set to a folder that is not its own. What it
+    starts by port/link.py's two ways (run and Run), or by a copy of its environment, gets none of them. Each gets the
+    script's own root. A program of the build folder started with no root, or with the player's, is refused. The others
+    are not."""
     sdir = fresh(out / "settings")
     child, script = sdir / "child.py", sdir / "said.sh"
     child.write_text(SETTINGS_CHILD)
@@ -156,7 +167,9 @@ int main(int argc, char **argv)
 
 def check_files(link, out, cc):
     """port/link.py's file trace: a traced run of FILES_SOURCE in a fresh drive root lists, by drive, the file on d: (two
-    opens), the missing one (a failed open) and the one written on z:. Skipped without strace."""
+    opens), the missing one (a failed open) and the one written on z:. Skipped without strace.
+    A row has the drive, the path on it, how often the file was opened, how many of these failed and how many were for
+    writing, the first error, the file's size now (-1 for none) and its kind (traced_files)."""
     if not (link.find_tool("strace") or shutil.which("strace")):
         print("skip files: strace is not installed")
         return 0
@@ -166,9 +179,7 @@ def check_files(link, out, cc):
     q = link.run(cc + ["-o", rel(image), rel(src)])
     if q.returncode != 0:
         return failed("files: the test program does not build: %s" % q.stderr[-500:])
-    root = out / "files-root"
-    if root.exists():
-        shutil.rmtree(root)
+    root = fresh(out / "files-root")
     (root / "d" / "maps").mkdir(parents=True)
     (root / "z").mkdir()
     (root / "d" / "maps" / "test.map").write_bytes(bytes(100))
@@ -178,8 +189,8 @@ def check_files(link, out, cc):
     status = link.Run(image, out, 20, [str(root / "d" / "maps" / "test.map"), str(root / "d" / "maps" / "missing.map"),
                                        str(root / "z" / "out.bin")], env={"HALO2_PORT_ROOT": str(root)}, trace=trace).go().status
     rows, other = link.traced_files(trace, root)
-    want = [("d", "maps/test.map", 2, 0, 0, "", 100, "file"), ("d", "maps/missing.map", 1, 1, 0, "ENOENT", -1,
-                                                                    "missing"),
+    want = [("d", "maps/test.map", 2, 0, 0, "", 100, "file"),
+            ("d", "maps/missing.map", 1, 1, 0, "ENOENT", -1, "missing"),
             ("z", "out.bin", 1, 0, 1, "", 1, "file")]
     if status != 0 or rows != want:
         return failed("files: exit %s, traced %s, expected %s" % (status, rows, want))
@@ -235,25 +246,26 @@ def check_progress(link, out):
     mix = [("mixer frame", 0, "<Q")]
     moved = link.progress_summary(mix, [(0.0, [0]), (0.1, [20]), (0.5, [20]), (0.6, [5000])])[1][0][1]
     never = link.progress_summary(mix, [(0.0, [0]), (0.1, [20])])[1][0][1]
-    # with the game's sound work calls counted, the game's sound update is their first, and the mixer's first move (here the
-    # device's own clock, before any work call) is only the mixer's
+    # Where the game's sound work calls are counted, the first of them is the game's first sound update. The mixer's first
+    # move has a time of its own: the device's clock can move the mixer before any work call, as it does in these rows.
     work = mix + [(link.WORK_LABEL, 0, "<I")]
-    wline, wfirsts = link.progress_summary(work, [(0.0, [0, 0]), (0.1, [20, 0]), (0.3, [900, 0]),
-                                                  (0.8, [5000, 1]), (1.2, [9000, 3])])
-    wok = wfirsts == [("mixer frame", 0.3, 9000), (link.WORK_LABEL, 0.8, 3)] and \
-        "the game's sound update (its work call) first at 0.80 s, 3 calls by the end" in wline and \
-        "the mixer first moved at 0.30 s, 9000 frames by the end" in wline and \
+    work_line, work_firsts = link.progress_summary(work, [(0.0, [0, 0]), (0.1, [20, 0]), (0.3, [900, 0]),
+                                                          (0.8, [5000, 1]), (1.2, [9000, 3])])
+    work_ok = work_firsts == [("mixer frame", 0.3, 9000), (link.WORK_LABEL, 0.8, 3)] and \
+        "the game's sound update (its work call) first at 0.80 s, 3 calls by the end" in work_line and \
+        "the mixer first moved at 0.30 s, 9000 frames by the end" in work_line and \
         "never called" in link.progress_summary(work, [(0.0, [0, 0]), (0.3, [900, 0])])[0]
-    if not ok or moved != 0.6 or never is not None or not wok:
+    if not ok or moved != 0.6 or never is not None or not work_ok:
         return failed("progress: exit %s, %s (%s); mixer moved %s, never %s; with the work calls: %s %s" % (
-            run.status, line, note, moved, never, wline, wfirsts))
+            run.status, line, note, moved, never, work_line, work_firsts))
     return passed("progress: %s (%s); the mixer line: first move at %.1f s, or none; with the game's sound work "
-                  "calls counted: %s" % (line, note, moved, wline))
+                  "calls counted: %s" % (line, note, moved, work_line))
 
 
-# check_work_call: a game file that calls the sound work call three times, 0.3 s apart, and then prints what the definition
-# and the counting entry saw; the definition is a port-side file's. WORK is the call's name, read from port/sound as
-# port/link.py reads it (sound_work_call)
+# The sources of check_work_call. The sound work call is the game's call for a sound update, which port/sound answers
+# (port/linker/runtime_calls.py). WORK_GAME is a game file that makes the call three times, 0.3 s apart, and then prints
+# how many calls the definition and the counting entry saw. WORK_PORT is the port-side file with the definition.
+# check_work_call replaces WORK by the call's name, read from port/sound as port/link.py reads it (sound_work_call).
 WORK_GAME = r"""
 // generated by port/link/link_test.py: a game file that calls the sound work call
 extern "C" void __stdcall WORK(void);
@@ -287,8 +299,10 @@ extern "C" void __stdcall WORK(void)
 
 
 def entry_faults(link, tables, built, names, name, work, folder, asm):
-    """Faults where the counting entry does not assemble, or jumps elsewhere, with one of the characters a link may put in the
-    place of '@'. (An optimised build's names hold '.', so its link takes the next.)"""
+    """Return the faults where the counting entry does not assemble or jumps to another name than the call's.
+    Try each character a link may put in the place of '@'. An optimized build's names hold '.', so its link takes the next.
+    name is the call as the game object spells it, and work is its plain C name. names maps the names with '@' to the
+    linker's names, and can be empty."""
     text, obj, faults = folder / "other.s", folder / "other.o", []
     for ch in link.LINK_NAME_CHARS:
         spelled = dict((n, n.replace("@", ch)) for n in names) if names else {name: name + ch + "0"}
@@ -301,11 +315,12 @@ def entry_faults(link, tables, built, names, name, work, folder, asm):
 
 
 def check_work_call(link, compile_cmd, out, drv, asm):
-    """The game's sound work call counted (port/link.py's work_call_plan): a game file (WORK_GAME) calls it and a port-side
-    file (WORK_PORT) defines it, both built as game files. The plan's counting entry, assembled and put in front of the call
-    in the link's copy of the game object (and in no other), must count each call and pass it on to the definition, and the
-    progress reader must read the count while the program runs (the first at about 0.3 s, 3 by the end). A plan with no
-    definition in the link puts no entry anywhere."""
+    """Check that the link counts the game's sound work calls and passes each one on to its definition (work_call_plan).
+    A game file (WORK_GAME) makes the call and a port-side file (WORK_PORT) defines it, both built as game files.
+    The plan gives a counting entry: assembly that adds one to a counter and jumps to the definition. The link's copy of
+    the game object must call the entry in place of the definition, and no other copy may. The progress reader must read
+    the count while the program runs (the first at about 0.3 s, 3 by the end). A plan with no definition in the link puts
+    no entry anywhere."""
     work = link.sound_work_call()
     if not work:
         return failed("workcall: no function of %s has %s's call as its whole body" % (link.SOUND_FOLDER, link.SOUND_PUMP))
@@ -344,9 +359,10 @@ def check_work_call(link, compile_cmd, out, drv, asm):
 
 
 def check_press(link, out):
-    """--press as the lines of the runtime's scripted gamepad (port/runtime/gamepad_script.c, whose own test has what it says of a
-    line it cannot read): each press with its hold, half a second where none is given; one that is none goes on as it is."""
-    script = link.pad_script(["a-button@0.6", " start-button@2/0.3, ,nonsense@x"])
+    """Check that each --press becomes a line of the runtime's gamepad script, with its time, its button and its hold.
+    The hold is half a second where none is given. A press that cannot be read is passed on unchanged, for the runtime to
+    name. The test of port/runtime/gamepad_script.c has what the runtime says of such a line."""
+    script = link.joined_presses(["a-button@0.6", " start-button@2/0.3, ,nonsense@x"])
     lines = link.runtime_pad_script(script).splitlines()[1:]
     want = ["0.6 press a-button 0.5", "2 press start-button 0.3", "nonsense@x"]
     return verdict("press", [] if lines == want else ["%r gives %s, expected %s" % (script, lines, want)],
@@ -354,21 +370,18 @@ def check_press(link, out):
 
 
 def check_cleanup(link, out):
-    """What a run leaves: remove_run_files deletes the drive folders a run
-    made and the frame file with its counts file, and keeps a folder that was there before and
-    one a HALO2_PORT_DRIVE_<LETTER> folder stands in for; frame_numbers
-    reads a made-up 4 x 2 frame."""
-    root = out / "cleanup-root"
-    if root.exists():
-        shutil.rmtree(root)
-    (root / "u").mkdir(parents=True)
+    """Check that remove_run_files deletes the drive folders a run made and the frame file with its counts file.
+    It keeps a folder that was there before the run, and the folder of a drive that HALO2_PORT_DRIVE_<LETTER> maps
+    elsewhere. Also check the numbers that frame_numbers reads from a made-up frame of 4 x 2 pixels."""
+    root = fresh(out / "cleanup-root")
+    (root / "u").mkdir()
     (root / "u" / "kept.bin").write_bytes(b"x")
     before = set(os.listdir(root))
     for d in ("z", "n", "q"):
         (root / d).mkdir()
         (root / d / "made.bin").write_bytes(b"y")
     frame = out / "cleanup-frame.bmp"
-    # 4 x 2 pixels, rows bottom up: three black, two of one colour, three others
+    # 4 x 2 pixels, rows bottom up: three black, two of one color, three others
     px = [0, 0, 0, 0x00102030, 0x00102030, 0x00ff0000, 0x0000ff00, 0xff0000ff]
     frame.write_bytes(b"BM" + struct.pack("<IHHI", 54 + 32, 0, 0, 54) +
                       struct.pack("<IiiHHIIiiII", 40, 4, 2, 1, 32, 0, 32, 0, 0, 0, 0) +
@@ -391,7 +404,7 @@ def check_cleanup(link, out):
         return failed("cleanup: frame numbers %s (expected (4, 2, 5, 5)), left %s (expected ['q', 'u']), "
                       "note %r" % (numbers, left, note))
     shutil.rmtree(root)
-    return passed("cleanup: %s; a made-up frame: %d x %d, %d pixels not black, %d colours" % ((note,) + numbers))
+    return passed("cleanup: %s; a made-up frame: %d x %d, %d pixels not black, %d colors" % ((note,) + numbers))
 
 
 def check_output(link, out):
@@ -440,216 +453,10 @@ def check_output(link, out):
                   "own bytes as they were, no character cut in two" % note)
 
 
-def loaded_bytes(image):
-    """What the loader takes from an ELF file: each loaded segment's address, flags and bytes, from its program headers."""
-    data = image.read_bytes()
-    at, size, count = struct.unpack_from("<I", data, 28)[0], *struct.unpack_from("<HH", data, 42)
-    rows = []
-    for k in range(count):
-        kind, off, addr, _, length, whole, flags, _ = struct.unpack_from("<8I", data, at + k * size)
-        if kind == 1:
-            # the file's own header, whose section table moved, is not the program's
-            start = 52 if off == 0 else 0
-            rows.append((addr, flags, whole, data[off + start:off + length]))
-        elif kind == 0x6474e551:
-            rows.append(("stack", flags))
-    return rows
-
-
-SPLIT_SOURCE = """extern int puts(const char *);
-int port_test_split_value = 7;
-int port_test_split(int a) { return a * port_test_split_value; }
-int main(void) { puts("split"); return port_test_split(6); }
-"""
-
-
-def check_split_debug(link, out, asm):
-    """The run image's file: split_debug moves the debug information of an image linked with the stand-ins to a file beside
-    it. The image loads the same bytes, keeps its symbols and its build ID, names the file, and runs with the same end; the
-    file holds the debug information. An image built without -g stays as it is, and so does one objcopy cannot split, or with
-    no objcopy at all. And the program asks for no executable stack, which a stand-ins' object without the note would bring."""
-    fails = []
-    d = fresh(out / "split")
-    rel = lambda f: os.path.relpath(f, ROOT)
-    (d / "split.c").write_text(SPLIT_SOURCE)
-    (d / "stand-ins.s").write_text(link.standins_text([]))
-    for cmd in (asm + ["-c", "-o", rel(d / "stand-ins.o"), rel(d / "stand-ins.s")],
-                asm + ["-g", "-c", "-o", rel(d / "with.o"), rel(d / "split.c")],
-                asm + ["-c", "-o", rel(d / "without.o"), rel(d / "split.c")],
-                asm + ["-no-pie", "-Wl,--build-id", "-o", rel(d / "with.elf"), rel(d / "stand-ins.o"), rel(d / "with.o")],
-                asm + ["-no-pie", "-o", rel(d / "without.elf"), rel(d / "stand-ins.o"), rel(d / "without.o")]):
-        p = link.run(cmd)
-        if p.returncode != 0:
-            return failed("splitdebug: %s: %s" % (" ".join(cmd[-3:]), p.stderr[-300:]))
-    image, aside = d / "with.elf", d / ("with.elf" + link.DEBUG_FILE_SUFFIX)
-    symbols = lambda f: link.run(["nm", rel(f)]).stdout
-    notes = lambda f: link.run(["readelf", "-nW", rel(f)]).stdout.split("Build ID:")[-1].strip()
-    linked, names, build_id, size = loaded_bytes(image), symbols(image), notes(image), image.stat().st_size
-    shutil.copy(image, d / "whole.elf")
-    note = link.split_debug(image)
-    if not aside.exists() or not link.debug_bytes(aside):
-        fails.append("no debug information beside the image: %s" % note)
-    if link.debug_bytes(image) or image.stat().st_size >= size:
-        fails.append("the image still has %d bytes of it, %d bytes in all of %d" % (
-            link.debug_bytes(image), image.stat().st_size, size))
-    if loaded_bytes(image) != linked:
-        fails.append("the image does not load the same bytes")
-    if symbols(image) != names or notes(image) != build_id:
-        fails.append("the image's symbols or build ID changed")
-    if b".gnu_debuglink" not in image.read_bytes() or aside.name.encode() not in image.read_bytes():
-        fails.append("the image does not name %s" % aside.name)
-    if ("stack", 6) not in linked:
-        fails.append("the program's stack: %s, expected read and write alone" % [r for r in linked if r[0] == "stack"])
-    r = subprocess.run([str(image)], capture_output=True, timeout=30, stdin=subprocess.DEVNULL)
-    if r.returncode != 42 or r.stdout != b"split\n":
-        fails.append("the image ended with status %s, output %r" % (r.returncode, r.stdout[:80]))
-    # with no objcopy, or one that fails, the image stays as it was linked
-    for how, tool in (("not installed", None), ("exit 1", "false")):
-        again = d / "again.elf"
-        shutil.copy(d / "whole.elf", again)
-        whole, find = again.read_bytes(), link.find_tool
-        with link.replaced(find_tool=lambda name: tool if name == "objcopy" else find(name)):
-            note = link.split_debug(again)
-        if again.read_bytes() != whole or how not in note or len(list(d.glob("again.elf*"))) != 1:
-            fails.append("with objcopy %s: %r, files %s" % (how, note, sorted(f.name for f in d.glob("again.elf*"))))
-    plain = d / "without.elf"
-    whole = plain.read_bytes()
-    if link.split_debug(plain) != "no debug information" or plain.read_bytes() != whole or \
-            (d / ("without.elf" + link.DEBUG_FILE_SUFFIX)).exists():
-        fails.append("an image without debug information was changed")
-    if fails:
-        return failed("splitdebug: " + "; ".join(fails))
-    return passed("splitdebug: %d bytes of %d moved beside the image, which loads the same bytes, runs the same and "
-                  "names the file; its stack is not executable" % (size - image.stat().st_size, size))
-
-
-OWN_LIBRARIES_SOURCE = """\
-/* generated by port/link/link_test.py: names from the C++ library and from the compiler's support library */
-#include <new>
-#include <cstdio>
-#include <stdexcept>
-int main(int argc, char **argv)
-{
-	unsigned long long big = 1000000007ull * (unsigned)argc;
-	char *block = new (std::nothrow) char[16];
-	int caught = 0;
-	(void)argv;
-	try { throw std::runtime_error("own"); } catch (const std::exception &) { caught = 1; }
-	delete[] block;
-	std::printf("%llu %d\\n", big / (unsigned long long)(argc + 6), caught);
-	return 0;
-}
-"""
-
-
-def check_own_libraries(link, out, drv):
-    """link.py's words for the host's C++ library and the compiler's support library (own_library_flags): a program that names
-    something in each and is linked with them asks the system for neither and runs; without them it asks for both. With no
-    static C++ library on the host a program that names nothing in it asks for neither."""
-    fails = []
-    d = fresh(out / "ownlibs")
-    rel = lambda f: os.path.relpath(f, ROOT)
-    (d / "uses.cpp").write_text(OWN_LIBRARIES_SOURCE)
-    (d / "none.cpp").write_text("extern \"C\" int puts(const char *);\nint main(int argc, char **) { "
-                                "puts(\"none\"); return (int)(1000000007ull * argc / (argc + 6ull)) & 0; }\n")
-    both = ("libstdc++.so.6", "libgcc_s.so.1")
-    find = link.host_file
-
-    def build(name, flags):
-        image = d / ("%s-%d.elf" % (name, len(list(d.glob("*.elf")))))
-        q = link.run(drv + ["-no-pie", "-pthread", "-o", rel(image), rel(d / (name + ".cpp"))] + flags)
-        if q.returncode != 0:
-            fails.append("%s does not link with %s: %s" % (name, " ".join(flags), q.stderr[-300:]))
-            return [], ""
-        r = subprocess.run([str(image)], capture_output=True, timeout=30, stdin=subprocess.DEVNULL)
-        return link.asked_libraries(image), r.stdout.decode("latin-1") if r.returncode == 0 else "exit %d" % r.returncode
-    flags = link.own_library_flags()
-    asks, said = build("uses", [])
-    if not all(b in asks for b in both):
-        fails.append("without the words the program asks for %s" % asks)
-    if "-static-libstdc++" in flags and "-static-libgcc" in flags:
-        asks, said = build("uses", flags)
-        if any(b in asks for b in both) or said != "142857143 1\n":
-            fails.append("with %s it asks for %s and says %r" % (" ".join(flags), asks, said))
-    with link.replaced(host_file=lambda name: None if name == "libstdc++.a" else find(name)):
-        shared = link.own_library_flags()
-    asks, said = build("none", shared)
-    if "-static-libstdc++" in shared or any(b in asks for b in both) or said != "none\n":
-        fails.append("with no static C++ library (%s) a program that names nothing in it asks for %s and says %r" % (
-            " ".join(shared), asks, said))
-    if fails:
-        return failed("ownlibs: " + "; ".join(fails))
-    shutil.rmtree(d, ignore_errors=True)
-    return passed("ownlibs: with %s a program that names something in each asks for neither %s nor %s, and runs; with no "
-                  "static C++ library on the host, one that names nothing in it asks for neither" % ((" ".join(flags),) + both))
-
-
-def path_without(out, names):
-    """A folder of links to every program on the PATH but the names given and their versioned forms (name-18 and so on): a
-    PATH that lacks them. The folder's path."""
-    folder = fresh(out / "tools-path")
-    for d in os.environ.get("PATH", "").split(os.pathsep):
-        if not os.path.isdir(d):
-            continue
-        for n in sorted(os.listdir(d)):
-            if n in names or any(re.fullmatch(re.escape(x) + r"-\d+", n) for x in names):
-                continue
-            p = os.path.join(d, n)
-            if not os.path.lexists(folder / n) and os.path.isfile(p) and os.access(p, os.X_OK):
-                os.symlink(p, folder / n)
-    return folder
-
-
-def check_tools(link, probe, out, args):
-    """The tools a link needs (link_tools, tool_report): on this host the link's options find every needed tool and
-    --check-tools says so with status 0; port/link.py run with a PATH that lacks the game files' compiler (and, with Microsoft
-    names, one that lacks llvm-undname) stops at once, before it makes its folder, with a few plain lines naming that tool and
-    its package and no traceback (status 1); --check-tools then names it MISSING (status 1)."""
-    opts = ["--compiler", args.compiler] + (["--target", args.target] if args.compiler == "clang" else [])
-    lines, missing = link.tool_report(link.read_options(opts), probe)
-    if missing:
-        return failed("tools: this host lacks what the link needs: %s" % "; ".join(m.strip() for m in missing))
-    script = str(ROOT / "port" / "link.py")
-    p = subprocess.run([sys.executable, script, "--check-tools"] + opts, capture_output=True, text=True,
-                       cwd=str(ROOT), timeout=120)
-    if p.returncode != 0 or "MISSING" in "".join(l for l in p.stdout.splitlines(True) if "(optional)" not in l):
-        return failed("tools: --check-tools %s: exit %d: %s" % (" ".join(opts), p.returncode, p.stdout[-500:]))
-    game = "clang++" if args.compiler == "clang" else "g++"
-    # the game files' compiler; with Microsoft names also llvm-undname, whose absence would leave the keep units out
-    gone = [game] + (["llvm-undname"] if args.compiler == "clang" and "msvc" in args.target else [])
-    tag = "link-test-tools"
-    tdir = ROOT / "build" / "port" / tag
-    said_ok = []
-    for tool in gone:
-        if tdir.exists():
-            shutil.rmtree(tdir)
-        env = dict(os.environ, PATH=str(path_without(out, [tool])))
-        t0 = time.monotonic()
-        q = subprocess.run([sys.executable, script, "--tag", tag, "--files", "src/actors.cpp"] + opts,
-                           capture_output=True, text=True, cwd=str(ROOT), env=env, timeout=300)
-        took = time.monotonic() - t0
-        said = (q.stdout + q.stderr).strip().splitlines()
-        c = subprocess.run([sys.executable, script, "--check-tools"] + opts, capture_output=True, text=True,
-                           cwd=str(ROOT), env=env, timeout=120)
-        shutil.rmtree(out / "tools-path")
-        named = [l for l in said if l.strip().startswith(tool + ":")]
-        if q.returncode != 1 or "Traceback" in q.stderr or not named or "package" not in named[0] \
-                or len(said) > 8 or tdir.exists() or took > 60 \
-                or c.returncode != 1 or not re.search(r"^\s*%s\s+MISSING" % re.escape(tool), c.stdout, re.M):
-            print("FAIL tools: without %s: exit %d in %.1f s, %d lines, folder made %s: %s; --check-tools exit %d: %s"
-                  % (tool, q.returncode, took, len(said), tdir.exists(), "\n".join(said[-10:]), c.returncode,
-                     c.stdout[-400:]))
-            if tdir.exists():
-                shutil.rmtree(tdir)
-            return 1
-        said_ok.append("without %s it stops in %.1f s with %d lines" % (tool, took, len(said)))
-    return passed("tools: %d tools found for %s (--check-tools exit 0); %s, each naming the tool and its package, "
-                  "before making its folder, and --check-tools names it missing" % (
-                      len(lines) - 1, " ".join(opts), "; ".join(said_ok)))
-
-
 def check_progress_summary(link):
-    """Keep one reading per field even when a pair of thread counters shares one phrase."""
+    """Check progress_summary's line for the report and its list of each field's first time and last count.
+    A pair of thread counters shares one phrase in the line, but each keeps its own entry in the list.
+    If the second counter of a pair was not read, the line says nothing of alternate stacks."""
     labels = ["mixer frame", link.WORK_LABEL, *link.THREAD_LABELS, *link.THREAD_LIBRARY_LABELS, "draws"]
     fields = [(label, i, "<I") for i, label in enumerate(labels)]
     rows = [(0, [7, 0, 1, 0, 0, 0, 0]), (1, [0, 2, 1, 0, 2, 1, 3]), (2, [8, 3, 1, 0, 2, 1, 4])]
@@ -668,31 +475,10 @@ def check_progress_summary(link):
     return passed("progress summary: zero counts, missing counters, mixer changes and both thread pairs")
 
 
-def check_debug_cleanup(link, out):
-    """Clean stale debug outputs and partial results when the second objcopy command fails."""
-    folder = fresh(out / "debug-cleanup")
-    image, aside, slim = (folder / ("image" + suffix) for suffix in ("", ".debug", ".slim"))
-    image.write_text("original")
-    aside.symlink_to("absent")
-    slim.touch()
-    with link.replaced(debug_bytes=lambda path: 0):
-        if link.split_debug(image) != "no debug information" or slim.exists() or not aside.is_symlink():
-            return failed("debug cleanup: a stale file stayed or a dangling link was removed")
-    aside.unlink()
-
-    def copy(command):
-        (ROOT / command[-1]).touch()
-        return SimpleNamespace(returncode=int("--strip-debug" in command), stderr="refused")
-
-    with link.replaced(debug_bytes=lambda path: 20, find_tool=lambda name: name, run=copy):
-        note = link.split_debug(image)
-        if "objcopy: refused" not in note or aside.exists() or slim.exists() or image.read_text() != "original":
-            return failed("debug cleanup: a failed split changed the image or left partial output")
-    return passed("debug cleanup: stale files removed, original retained on a partial failure")
-
-
 def check_image_bytes(link, out):
-    """Only the call chain reader excludes non-executable segments. Neither reader crosses a segment boundary."""
+    """Check the two readers of a program file's bytes: ImageCode for call chains and image_reader for all loaded segments.
+    Only ImageCode excludes non-executable segments. Neither reader crosses a segment boundary.
+    Also check that replaced_in_image finds the port's function through the first word of a replaced table."""
     image = fresh(out / "image-bytes") / "image"
     data = bytearray(128)
     struct.pack_into("<I", data, 28, 52)
@@ -716,27 +502,9 @@ def check_image_bytes(link, out):
     return passed("image bytes: code, data, word lookup and a replacement table")
 
 
-def check_host_types(link):
-    """Read host code and global definitions from sample nm output for shared and static libraries."""
-    letters = "TDBRWVGSCiutdwvU"
-
-    def nm(command, **kwargs):
-        prefix = "shared" if "-D" in command else "static"
-        version = "@@version" if "-D" in command else ""
-        return SimpleNamespace(stdout="".join("0 %s %s_%s%s\n" % (letter, prefix, letter, version) for letter in letters))
-
-    with link.replaced(host_file=lambda name: name, subprocess=SimpleNamespace(run=nm)):
-        host = link.Host()
-    if host.runtime.get("shared_T") != host.SHARED[0] or host.helper.get("static_T") != host.STATIC[0]:
-        return failed("host types: did not keep the first definition under its plain name")
-    if set(host.helper) != {"static_" + letter for letter in "TDBRWVGSCiu"} or \
-            host.code != {prefix + letter for prefix in ("static_", "shared_") for letter in "TWi"}:
-        return failed("host types: wrong code or definition letters")
-    return passed("host types: code and global definitions in both kinds of library")
-
-
 def check_tracer_child(link):
-    """Only the first PID is needed to read a traced program's counters."""
+    """Check how the traced program's PID is read from the list of the tracer's children.
+    ProgressReader needs only the first PID. run_children returns them all, or none if one is malformed."""
     reader = link.ProgressReader(SimpleNamespace(pid=21), [], True, [], None, 0)
     for children, expected, all_ids in (("", None, []), ("22 23", 22, [22, 23]), ("22 bad", 22, []), ("bad 23", None, [])):
         with patch("builtins.open", mock_open(read_data=children)):
@@ -746,7 +514,11 @@ def check_tracer_child(link):
 
 
 def check_run_addresses(link):
-    """Check both distance limits, equal-address exports and the executable range of a possible caller."""
+    """Check how the addresses of a run get the names of functions.
+    An address 0x100000 bytes or more past the last symbol is outside the program's code (SYMBOL_DISTANCE_LIMIT).
+    An address 0x10000 bytes or more past a library's export does not get its name (EXPORT_OFFSET_LIMIT).
+    Of two exports at the same address, the last gives the name. A return address can belong to a caller only if the
+    byte before it is executable."""
     with link.replaced(text_symbols=lambda image: [(10, "port_link_stub"), (20, "caller")],
                        demangle_all=lambda names: {}, exec_ranges=lambda image: [(10, 30)]):
         names = link.RunNames("test")
@@ -770,7 +542,10 @@ def check_run_addresses(link):
 
 
 def check_thread_readings(link):
-    """Check missing registers, the two thread entry points and the startup signal mask."""
+    """Check how the readings of a run's threads are completed and put into words.
+    stop_and_snapshot takes a row of the second snapshot only where the first one has no registers. A process that does not
+    exist gives no threads. thread_wrap_on and thread_library_on count only a strong definition. The report names the fault
+    signals that were blocked when a thread started."""
     def row(tid, call):
         return tid, tid == 1, call, None, None, b""
 
@@ -814,7 +589,9 @@ def check_drive_paths(link, out):
 
 
 def check_call_plans(link):
-    """A local definition suppresses a runtime call. Only callers of the sound function get the counter."""
+    """Check the two plans that redirect the game's calls: game_runtime_plan and work_call_plan.
+    A name that some object defines, even for itself alone, is no runtime call. Only callers of the sound function get
+    the counter."""
     game = [{"object": "one"}, {"object": "two"}]
     port = [{"object": "port", "file": "port.c"}]
     tables = {"one": [("work", "U", 0), ("copy", "w", 0), ("own", "U", 0)],
@@ -822,7 +599,7 @@ def check_call_plans(link):
               "port": [("work", "T", 0), ("port_game_copy", "T", 0), ("copy", "U", 0)]}
     host = SimpleNamespace(code={"own"}, helper={}, runtime={})
     rows, renamed = link.game_runtime_plan(tables, game, port, host)
-    if rows != [["copy", "runtime", ["one", "two"], ["port"], "port.c", ""]] or \
+    if rows != [("copy", "runtime", ["one", "two"], ["port"], "port.c", "")] or \
             renamed != {obj: {"copy": "port_game_copy"} for obj in ("one", "two")}:
         return failed("call plans: %s, %s" % (rows, renamed))
     assembly, counted, name = link.work_call_plan(tables, game, {}, "work")
@@ -841,9 +618,13 @@ def check_trace_totals(link, out):
     trace.write_text('1 openat(AT_FDCWD, "%s/one", O_RDONLY) = -1 ENOENT\n'
                      '1 openat(AT_FDCWD, "%s/./one", O_RDWR) = 4\n'
                      '1 openat(AT_FDCWD, "%s", O_RDONLY) = 5\n'
-                     '1 openat(AT_FDCWD, "%s/missing", O_WRONLY) = -1 EACCES\n' % (drive, rel(drive), drive, drive))
+                     '1 openat2(AT_FDCWD, "%s/one", {flags=O_RDWR|O_CLOEXEC, resolve=0}, 24) = 6\n'
+                     '1 openat2(AT_FDCWD, "%s/missing", {flags=O_WRONLY, resolve=0}, 24) = -1 EACCES\n'
+                     % (drive, rel(drive), drive, drive, drive))
     with patch.dict(os.environ, {}, clear=True):
         rows, other = link.traced_files(trace, folder)
+        if [row[2:5] for row in rows] != [(3, 1, 2), (1, 0, 0), (1, 1, 1)]:
+            return failed("trace totals: %s" % rows)
         words = link.files_summary(rows)
         if other or words != "a: 1 file opened (1.2 KB), 1 folder listed, 2 not found or refused, 2 for writing":
             return failed("trace totals: " + words)
@@ -854,7 +635,8 @@ def check_trace_totals(link, out):
 
 
 def check_runtime_bounds(link):
-    """Keep each report's address width and the direction of the fault from the stack bottom."""
+    """Check the words for a stack overflow: the ends of the stack and how far the fault lies above or below its bottom.
+    runtime_overflow_words pads these addresses to eight digits. overflow_words does not pad them."""
     row = dict(thread=1, main=True, ip=1, esp=0x2000, address=0x1001, low=0x1000, high=0x2000, kb=4)
     for below, side in ((-1, "above"), (0, "below"), (1, "below")):
         row["below"] = below
@@ -889,27 +671,28 @@ def check_script_settings(link):
     """A script defaults to no gamepads but keeps an explicit setting, including an empty value."""
     for value in (None, "", "1"):
         with patch.dict(os.environ, {} if value is None else {"HALO2_PORT_GAMEPADS": value}, clear=True):
-            default = link.run_settings(None, "root", None, None)
-            scripted = link.run_settings(None, "root", "script", None)
+            default = link.run_environment(None, "root", None, None)
+            scripted = link.run_environment(None, "root", "script", None)
         if "HALO2_PORT_GAMEPADS" in default or scripted.get("HALO2_PORT_GAMEPADS") != ("0" if value is None else value):
             return failed("script settings: %r" % scripted)
     return passed("script settings: defaults, empty value and explicit gamepads")
 
 
-def check_port_paths(link, out):
-    """C sources precede C++ sources, with tests excluded and directory names kept in object names."""
-    root = fresh(out / "port-paths")
-    if link.port_link_files(root):
-        return failed("port paths: sources in an empty tree")
-    paths = ["port/b/a.b.c", "port/c/a.c", "port/a/b.cpp"]
-    for name in paths + ["port/b/c_test.c", "port/a/a_test_helper.cpp"]:
-        path = root / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.touch()
-    stems = [link.port_object_stem(file) for file in link.port_link_files(root)]
-    if link.port_link_files(root) != paths or stems != ["port__b__a.b", "port__c__a", "port__a__b"]:
-        return failed("port paths: %s" % stems)
-    return passed("port paths: source order, test exclusion and object names")
+def check_failed_start(link, out):
+    """An error starting the program reaches the report and leaves the caller's interrupt handler in place."""
+    folder = fresh(out / "failed-start")
+    step = small_link(folder, args=link.read_options(["--run"]), program_file=folder / "program")
+    step.program_file.touch()
+    with default_interrupt(), patch("linker.run_image.started_image", side_effect=OSError("start refused")), \
+            link.replaced(progress_fields=lambda *args: ([], ""), thread_table=lambda image: None):
+        link.run_program(step)
+        if signal.getsignal(signal.SIGINT) is not signal.default_int_handler:
+            return failed("failed start: the interrupt handler was not restored")
+    text = (folder / "run.txt").read_text()
+    log = (folder / "run.log").read_text()
+    if "ended\tstart failed\t" not in text or any("start refused" not in s for s in (step.run_note, text, log)):
+        return failed("failed start: %s" % text)
+    return passed("failed start: the report gives the start error")
 
 
 def check_report_rows(link, out):
@@ -945,7 +728,11 @@ def check_report_rows(link, out):
 
 
 def check_census_limits(link):
-    """A full table stops storing rows. A failed mask read or an unblocked mask can shorten the sample."""
+    """Check the thread census when the program's thread table is full and when a thread's signal mask changes.
+    The census lists the live threads, who started each and which fault signals it blocks (thread_census).
+    A full table counts further attempts but stores no more rows, so a thread without a row has no known origin.
+    A mask is read again while a fault signal stays blocked. A failed read does not count, and a read that finds the signal
+    unblocked ends the reading."""
     table = dict(taken=0, address=4, rows=1)
     memory = struct.pack("<I", 3) + link.THREAD_ROW.pack(10, link.THREAD_MAIN)
     signal_bit = 1 << (link.CENSUS_FAULT_SIGNALS[0][0] - 1)
@@ -972,3 +759,144 @@ def check_census_limits(link):
     if "1 with no row" not in link.census_summary(census) or "started past" in link.census_thread_words(census, 11):
         return failed("census limits: inferred the origin of a thread after the table filled")
     return passed("census limits: one stored row in three attempts and two successful mask reads")
+
+
+def check_nm_fields(link):
+    """Keep spaces in a function name and require an address and size for each data symbol."""
+    def symbols(command):
+        if "--defined-only" not in command:
+            return SimpleNamespace(stdout="")
+        if "-S" in command:
+            return SimpleNamespace(stdout="20 4 V weak\n10 8 b local\n30 B no_size\n40 zz D bad\n")
+        return SimpleNamespace(stdout="10 t two words\n20 V weak\n30 W call\nzz T bad\n\n")
+
+    with link.replaced(run=symbols, exec_ranges=lambda path: [(16, 48)]):
+        data, code = link.data_symbols("test"), link.text_symbols("test")
+    if data != [(16, 8, "local"), (32, 4, "weak")] or code != [(16, "two words")]:
+        return failed("nm fields: %s, %s" % (data, code))
+    return passed("nm fields: data sizes, weak definitions, names with spaces and executable ranges")
+
+
+def check_progress_offsets(link, out):
+    """Read a mixer offset and reject a failed compile, failed helper or incomplete list of fields."""
+    folder = fresh(out / "progress-offsets")
+    mixer = next(field for field in link.PROGRESS_FIELDS if field.label == "mixer frame")
+    symbols = SimpleNamespace(stdout="10 b sound_device\n20 V sound_device\n")
+    missing = ([], "not read: mixer frame")
+    for compile_status, status, text, want in (
+            (1, 0, "4 8", missing), (0, 1, "4 8", missing), (0, 0, "", missing), (0, 0, "4 2", missing),
+            (0, 0, "4 8", ([("mixer frame", 20, "<Q")], ""))):
+        helper = SimpleNamespace(returncode=status, stdout=text)
+        with link.replaced(PROGRESS_FIELDS=(mixer,), run=lambda cmd: SimpleNamespace(returncode=compile_status)), \
+                patch("subprocess.run", side_effect=[symbols, helper]) as run:
+            got = link.progress_fields("test", folder)
+        if got != want or run.call_count != (1 if compile_status else 2):
+            return failed("progress offsets: %s, %s, %r gave %s" % (compile_status, status, text, got))
+    return passed("progress offsets: mixer address, incomplete output, unsupported size and failed commands")
+
+
+def check_library_frames(link):
+    """Report distinct library calls by export, excluding the program itself and names that only look like exports."""
+    maps = [(0, 10, "rw-p", 0, "[stack]"), (10, 20, "rw-p", 0, "[stack:17]"),
+            (20, 30, "r-xp", 0, "/image"), (30, 40, "r-xp", 0, "/lib.so"),
+            (40, 50, "r--p", 0, "/data (after its exported name)")]
+    exports = SimpleNamespace(stdout="1 i jump@@v1\n2 T next\n")
+    with link.replaced(text_symbols=lambda image: [], exec_ranges=lambda image: [], _DYNAMIC_SYMBOLS={}), \
+            patch("subprocess.run", return_value=exports):
+        names = link.RunNames("/image", maps=maps)
+        frames = names.host_frames([1, 11, 21, 31, 32, 32, 41, 34])
+        if frames != ["0x0000001f (the host library lib.so+0x1 (after its exported jump+0x0))",
+                      "0x00000021 (the host library lib.so+0x3 (after its exported next+0x1))"]:
+            return failed("library frames: %s" % frames)
+        if any(link.host_place(maps, at) != "the main thread's stack" for at in (0, 10)):
+            return failed("library frames: unnamed stack")
+    return passed("library frames: both stack forms, indirect and versioned exports, repeats and non-code mappings")
+
+
+def check_run_sources(link):
+    """A known source wins over the stand-in prefix. Keep both fallbacks when the source is unknown."""
+    symbols = [(1, "port_link_thread_begin"), (3, link.WORK_ENTRY), (5, "port_link_stub"), (7, "other")]
+    sources = {"port_link_thread_begin": "port/link/thread_start.c", link.WORK_ENTRY: "work-call.s"}
+    with link.replaced(text_symbols=lambda image: symbols, exec_ranges=lambda image: [], demangle_all=lambda names: {}):
+        names = link.RunNames("test", symbol_sources=sources)
+    for (at, name), file in zip(symbols, ("port/link/thread_start.c", "work-call.s", "stand-ins.s", "the host's code")):
+        if names.where(at) != "%s+0x0 (%s)" % (name, file):
+            return failed("run sources: " + names.where(at))
+    return passed("run sources: known definitions, stand-ins and host code")
+
+
+def check_drive_mapping(link, out):
+    """A mapped drive is kept. An empty setting uses the run's folder and permits cleanup.
+    In the file trace, open and creat do not count, since they have no directory argument. A call that strace splits
+    across two lines counts once."""
+    folder = fresh(out / "drive-mapping")
+    root, before, shown = link.run_root(None, folder)
+    for letter in "az":
+        (root / letter).mkdir()
+    with patch.dict(os.environ, {"HALO2_PORT_DRIVE_A": str(folder), "HALO2_PORT_DRIVE_Z": ""}, clear=True):
+        drives = link.drive_folders(root)
+        if len(drives) != 26 or drives["a"] != str(folder) or drives["z"] != str(root / "z") or shown != rel(root):
+            return failed("drive mapping: wrong folders")
+        if link.drive_summary(root) != "a: HALO2_PORT_DRIVE_A, z: empty" or link.run_made_folders(root, before) != ["z"]:
+            return failed("drive mapping: summary and cleanup disagree")
+        trace = folder / "trace"
+        trace.write_text('1 open("%s/one", O_RDWR) = 3\n2 creat("%s/two", 0666) = 4\n'
+                         '1 openat(AT_FDCWD, "%s/three", O_WRONLY <unfinished ...>\n'
+                         '2 openat2(5, "%s/four", {flags=O_RDONLY}, 24) = -1 ENOENT\n'
+                         '1 <... openat resumed>) = -1 EACCES\n' % ((folder,) * 4))
+        rows, other = link.traced_files(trace, root)
+        if other or rows != [("a", "four", 1, 1, 0, "ENOENT", -1, "missing"),
+                             ("a", "three", 1, 1, 1, "EACCES", -1, "missing")]:
+            return failed("drive mapping: %s, %s" % (rows, other))
+    return passed("drive mapping: set and empty values, cleanup and directory-relative trace calls")
+
+
+def check_thread_symbols(link):
+    """Find both thread variables by name and check exports again when the same program is linked twice."""
+    rows = "1000 00000018 B %s\n" % link.THREAD_TABLE
+    counter = "2000 00000004 D %s\n" % link.THREAD_TABLE_TAKEN
+    symbols = SimpleNamespace(stdout="")
+    with patch("subprocess.run", return_value=symbols):
+        for text in ("", rows, counter):
+            symbols.stdout = text
+            if link.thread_table("image") is not None:
+                return failed("thread symbols: found an incomplete table")
+        symbols.stdout = counter + "3000 00000008 B other\n" + rows
+        if link.thread_table("image") != dict(address=0x1000, rows=3, taken=0x2000):
+            return failed("thread symbols: wrong table address, capacity or counter")
+        symbols.stdout = "3000 T pthread_create@@version\n"
+        if not link.image_exports("image", link.THREAD_WRAP):
+            return failed("thread symbols: missed a versioned export")
+        symbols.stdout = ""
+        if link.image_exports("image", link.THREAD_WRAP):
+            return failed("thread symbols: kept an earlier export")
+    return passed("thread symbols: complete and incomplete tables and a changed export")
+
+
+def check_exit_fault_order(link):
+    """Only the first fault after exit starts belongs in the time limit note."""
+    before, first, second = ["port link: signal 0x0000000b at 0x%08x, address 0x00000000\n" % place
+                             for place in (1, 2, 3)]
+    exit_line = "port link: time limit: the run ends through exit, status 5\n"
+    ended = dict(status=99, seconds=1)
+    note = link.time_end_note(ended, before + exit_line + first + second)
+    if "signal 11 in 0x00000002" not in note or "signal 11" in link.time_end_note(ended, before + exit_line):
+        return failed("exit fault order: " + note)
+    return passed("exit fault order: first fault after exit began")
+
+
+def check_report_calls(link, out):
+    """Check the separate file limits for the runtime table and warning, and the full caller count in results.json."""
+    game = [(name, name + ".cpp") for name in "gfedcba"]
+    step = small_link(fresh(out / "report-calls"), built=game, microsoft=True)
+    step.tables = {obj: [("copy", "U", 0)] for obj, _ in game}
+    step.host = SimpleNamespace(code={"copy"}, helper={}, runtime={"copy": "lib"})
+    link.point_runtime_calls(step)
+    link.list_runtime_calls(step)
+    row = (step.out / "runtime-calls.tsv").read_text().splitlines()[1]
+    warning = step.lines["unanswered"][0]
+    if row != "copy\truntime\tthe host: lib\t7\t0\ta.cpp, b.cpp, c.cpp, d.cpp, e.cpp, f.cpp" or \
+            "copy (a.cpp, b.cpp, c.cpp)" not in warning or \
+            step.record["game_runtime"] != {"copy": {"defined by": "lib", "game objects": 7}}:
+        return failed("report calls: %s, %s, %s" % (row, warning, step.record))
+    return passed("report calls: six files in the table, three in the warning and all callers counted")

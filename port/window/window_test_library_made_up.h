@@ -7,6 +7,7 @@
    __wrap_dlsym() can hide a call or substitute failing_call(), which
    makes the call fail for the range of uses the test selects. */
 
+#define FLAG_FULL 0x1u
 #define FLAG_SHOWN 0x4u
 #define FLAG_HIDDEN 0x8u
 #define FLAG_FOCUS 0x200u
@@ -17,6 +18,8 @@
 #define THE_RENDERER ((void *)(uintptr_t)0x30)
 #define A_TEXTURE 0x40u /* and the ones after it */
 
+enum { DISPLAY_WIDTH = 1024, DISPLAY_HEIGHT = 768 };
+enum { MODE_REFRESH_RATE = 3 }; /* word offset in an SDL display mode */
 enum { EVENT_CAPACITY = 64, EVENT_WORDS = 14, TEXTURE_CAPACITY = 256 };
 
 /* SDL 2 event kinds and the subtypes of window and display events. */
@@ -29,7 +32,7 @@ enum
 };
 enum
 {
-	EXPOSED = 3, RESIZED = 5, SIZE_CHANGED = 6, MINIMISED = 7, RESTORED = 9,
+	EXPOSED = 3, RESIZED = 5, SIZE_CHANGED = 6, MINIMIZED = 7, RESTORED = 9,
 	FOCUS_GAINED = 12, FOCUS_TAKEN_AWAY = 13, WINDOW_CLOSE = 14
 };
 enum { DISPLAY_DISCONNECTED = 3 };
@@ -74,14 +77,17 @@ static struct
 	const char *error;       /* the library's reason for a failure; NULL: a short one */
 	int no_focus, no_renderer;
 	double show_takes; /* the seconds the display takes for a frame */
-	/* the state */
+	/* The state. Checks set these fields of it too: flags, width, height, density,
+	   opengl_driver, software, misses_size, no_opengl, x, y, back_x, back_y,
+	   back_takes, mouse_x, patch, displays, saver, failing_driver and rate.
+	   They also reset some of the counts. */
 	uint32_t events[EVENT_CAPACITY][EVENT_WORDS], flags;
 	unsigned first, next_event;
 	int width, height, textures;
 	int density; /* a scaled display's: its own pixels for each of the window's units, each way */
-	const char *driver_of; /* the renderer draws by OpenGL, and this is its driver's name */
+	const char *opengl_driver; /* the name glGetString(GL_RENDERER) returns, or NULL without OpenGL */
 	int software;          /* the only renderer draws on the processor */
-	int misses_size;       /* it goes on telling the window's size from its making, kept here */
+	int misses_size;       /* the renderer keeps giving the window's size from when it was made (kept_width, kept_height) */
 	int kept_width, kept_height;
 	int no_opengl; /* OpenGL cannot be loaded */
 	int opengl;    /* how many times it is loaded and not let go again */
@@ -100,14 +106,15 @@ static struct
 	int mouse_x;        /* the pointer's place across */
 	int put_x, put_y;   /* where in the window the pointer was last put */
 	int held_changes, loose_changes; /* changes to full screen and back, with the mouse held and without */
-	int patch;          /* the third number of the library's version */
+	int patch;          /* the third number of the library's version: 0 gives 2.30.0, any other 2.32.patch.
+	                       The window takes 50 or more for an SDL 2 made on SDL 3 */
 	int displays, hidden, shown; /* display count, window hides and window shows */
 	unsigned long given_back;    /* calls to my_give_back */
 	int saver;          /* whether the screen saver is enabled */
 	char driver[32], drivers[64]; /* current driver hint and the hints tried, including failed attempts */
 	char title[128];              /* last title set */
 	unsigned long titles;         /* calls to my_title */
-	const char *no_driver; /* one that does not start */
+	const char *failing_driver; /* video driver that fails to start */
 	int no_handlers;       /* the setting that keeps its signal handlers off */
 	int handlers;          /* whether the last start put them in place */
 	int named;             /* the setting that gives it the game's name */
@@ -121,13 +128,13 @@ static struct
    its own way in and out of full screen */
 static struct surface *(*other_surface)(void);
 static void (*other_fullscreen)(int on);
-static unsigned char surface_pixels[2 * 1024 * 2 * 768 * 4]; /* a full screen of twice the scale */
+static unsigned char surface_pixels[2 * DISPLAY_WIDTH * 2 * DISPLAY_HEIGHT * 4]; /* a full screen of twice the scale */
 
 static int my_start(uint32_t parts)
 {
 	snprintf(library.drivers + strlen(library.drivers), sizeof(library.drivers) - strlen(library.drivers), "[%s]",
 		library.driver);
-	if (library.no_driver && strcmp(library.no_driver, library.driver) == 0)
+	if (library.failing_driver && strcmp(library.failing_driver, library.driver) == 0)
 		return -1;
 	library.handlers = !library.no_handlers;
 	return 0;
@@ -156,13 +163,13 @@ static int my_set(const char *name, const char *value)
 		library.no_handlers = strcmp(value, "1") == 0;
 	return 1;
 }
-/* Delay window creation to give the other threads time to read the gamepad
-   and query the window while it opens. */
+/* In the thread test, wait for both workers during window creation. */
 static int slow_window;
+static void wait_for_workers(void);
 static void *my_window(const char *title, int x, int y, int width, int height, uint32_t flags)
 {
 	if (slow_window)
-		usleep(30000);
+		wait_for_workers();
 	library.width = width;
 	library.height = height;
 	library.made++;
@@ -206,6 +213,7 @@ static int my_fullscreen(void *window, uint32_t flags)
 	static int old_x, old_y;
 	library.held_changes += library.captured;
 	library.loose_changes += !library.captured;
+	library.flags = flags ? library.flags | FLAG_FULL : library.flags & ~FLAG_FULL;
 	if (other_fullscreen)
 	{
 		other_fullscreen(flags != 0);
@@ -218,8 +226,8 @@ static int my_fullscreen(void *window, uint32_t flags)
 		library.old_width = library.width;
 		library.old_height = library.height;
 		library.x = library.y = 0;
-		library.width = 1024;
-		library.height = 768;
+		library.width = DISPLAY_WIDTH;
+		library.height = DISPLAY_HEIGHT;
 	}
 	else
 	{
@@ -255,10 +263,29 @@ static struct surface *my_surface(void *window)
 }
 static int my_update_surface(void *window)
 {
-	pass(library.show_takes);
+	advance_test_clock(library.show_takes);
 	library.handed++;
 	return 0;
 }
+
+/* Queue an event of this kind and return its record. All other fields are
+   zero, for the caller to fill in. */
+static uint32_t *queue_event(uint32_t kind)
+{
+	uint32_t *event = library.events[library.next_event++ % EVENT_CAPACITY];
+	memset(event, 0, sizeof(library.events[0]));
+	event[EVENT_KIND] = kind;
+	return event;
+}
+
+/* Queue relative mouse motion in pixels. */
+static void push_motion(int x, int y)
+{
+	uint32_t *event = queue_event(MOUSE_MOTION);
+	event[MOTION_X] = (uint32_t)x;
+	event[MOTION_Y] = (uint32_t)y;
+}
+
 static int my_event(uint32_t *event)
 {
 	if (library.first == library.next_event)
@@ -281,14 +308,11 @@ static uint32_t my_mouse_place(int *x, int *y)
 	*y = 0;
 	return 0;
 }
-/* Puts the pointer at a place in the window. As with an older library, a motion tells the way there. */
+/* Records the requested pointer position and queues a fixed motion of 376 pixels across and 209 down.
+   The position returned by my_mouse_place stays the same. */
 static void my_put_pointer(void *window, int x, int y)
 {
-	uint32_t *event = library.events[library.next_event++ % 64];
-	memset(event, 0, 56);
-	event[0] = 0x400;
-	event[7] = 376;
-	event[8] = 209;
+	push_motion(376, 209);
 	library.put_x = x;
 	library.put_y = y;
 }
@@ -297,8 +321,11 @@ static void my_forget(uint32_t kind)
 {
 	unsigned from, to = library.first;
 	for (from = library.first; from != library.next_event; from++)
-		if (library.events[from % 64][0] != kind)
-			memmove(library.events[to++ % 64], library.events[from % 64], 56);
+	{
+		uint32_t *event = library.events[from % EVENT_CAPACITY];
+		if (event[EVENT_KIND] != kind)
+			memmove(library.events[to++ % EVENT_CAPACITY], event, sizeof(library.events[0]));
+	}
 	library.next_event = to;
 }
 static int my_saver(void)
@@ -354,7 +381,7 @@ static void my_version(uint8_t *version)
 }
 static int my_usable(int display, struct place *place)
 {
-	const struct place all = {0, 0, 1024, 768};
+	const struct place all = {0, 0, DISPLAY_WIDTH, DISPLAY_HEIGHT};
 	*place = all;
 	return 0;
 }
@@ -418,20 +445,21 @@ static void my_let_go(void *renderer)
 static int my_renderer_info(void *renderer, struct renderer_info *info)
 {
 	enum { RENDER_SOFTWARE = 0x1, RENDER_ACCELERATED = 0x2, RENDER_TARGET_TEXTURE = 0x8 };
-	info->name = library.driver_of ? "opengl" : library.software ? "software" : "made-up";
+	info->name = library.opengl_driver ? "opengl" : library.software ? "software" : "made-up";
 	info->flags = (library.software ? RENDER_SOFTWARE : RENDER_ACCELERATED) | RENDER_TARGET_TEXTURE;
 	return 0;
 }
 static const char *my_driver_text(unsigned what)
 {
 	enum { GL_RENDERER = 0x1f01 };
-	return what == GL_RENDERER ? library.driver_of : NULL;
+	return what == GL_RENDERER ? library.opengl_driver : NULL;
 }
 static void *my_driver_call(const char *name)
 {
-	return library.driver_of && strcmp(name, "glGetString") == 0 ? (void *)my_driver_text : NULL;
+	return library.opengl_driver && strcmp(name, "glGetString") == 0 ? (void *)my_driver_text : NULL;
 }
-/* Reports the size of the current render target, either a texture or the window. */
+/* Reports the size of the current render target, either a texture or the window.
+   With misses_size set, it reports the window's size at renderer creation for the window target. */
 static int my_output_size(void *renderer, int *width, int *height)
 {
 	*width = library.target ? library.texture[library.target - A_TEXTURE].width : library.width * density();
@@ -461,7 +489,7 @@ static int my_texture_update(void *texture, const void *place, const void *pixel
 {
 	return 0;
 }
-static int my_colour(void *renderer, int red, int green, int blue, int alpha)
+static int my_color(void *renderer, int red, int green, int blue, int alpha)
 {
 	return 0;
 }
@@ -486,7 +514,7 @@ static int my_target(void *renderer, void *texture)
 }
 static void my_present(void *renderer)
 {
-	pass(library.show_takes);
+	advance_test_clock(library.show_takes);
 	/* what is drawn into a texture is on no display */
 	library.handed += !library.target;
 }
@@ -508,7 +536,7 @@ static int my_display_mode(int display, int *mode)
 {
 	if (display < 0)
 		return -1;
-	mode[3] = display == 1 ? library.rate : 60;
+	mode[MODE_REFRESH_RATE] = display == 1 ? library.rate : 60;
 	return 0;
 }
 
@@ -538,7 +566,7 @@ static const struct
 	{"SDL_GetRendererInfo", (void *)my_renderer_info, -1, 0},
 	{"SDL_GetRendererOutputSize", (void *)my_output_size, -1, 0}, {"SDL_CreateTexture", (void *)my_texture, 0, 0},
 	{"SDL_DestroyTexture", (void *)my_texture_gone, 0, 0}, {"SDL_UpdateTexture", (void *)my_texture_update, -1, 0},
-	{"SDL_SetTextureBlendMode", (void *)my_texture_set, -1, 0}, {"SDL_SetRenderDrawColor", (void *)my_colour, -1, 0},
+	{"SDL_SetTextureBlendMode", (void *)my_texture_set, -1, 0}, {"SDL_SetRenderDrawColor", (void *)my_color, -1, 0},
 	{"SDL_RenderSetViewport", (void *)my_viewport, -1, 0}, {"SDL_RenderClear", (void *)my_clear, -1, 0},
 	{"SDL_RenderCopy", (void *)my_copy, -1, 0}, {"SDL_RenderPresent", (void *)my_present, 0, 0},
 	{"SDL_RenderReadPixels", (void *)my_read, -1, 0},
@@ -557,9 +585,10 @@ static const struct
 	{"SDL_GL_LoadLibrary", (void *)my_opengl, -1, 0}, {"SDL_GL_UnloadLibrary", (void *)my_opengl_let_go, 0, 0}};
 #define CALLS (sizeof(calls) / sizeof(calls[0]))
 
-/* The loader substitutes failing_call for the selected SDL call. Outside
-   the requested range of failures it forwards the arguments to the fake
-   implementation. Eight words cover every call in the table. */
+/* Return the call's failure result within the range of uses that the test
+   selects. Outside that range, forward the arguments to the fake
+   implementation. __wrap_dlsym gives this function in place of the call
+   named in library.fails. Eight words cover every call in the table. */
 typedef intptr_t (*any_call)(intptr_t, intptr_t, intptr_t, intptr_t, intptr_t, intptr_t, intptr_t, intptr_t);
 static intptr_t failing_call(intptr_t a, intptr_t b, intptr_t c, intptr_t d, intptr_t e, intptr_t f, intptr_t g,
 	intptr_t h)

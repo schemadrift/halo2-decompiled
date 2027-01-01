@@ -18,8 +18,22 @@ from xbe import FUNCTIONS_CSV, ROOT, Xbe, retail_xbe_path
 
 WORST = 10 ** 6  # failure score for a variant that cannot be built or compared
 DEFAULT_TRIES = 200
+BUILD_ERRORS = (SystemExit, StopIteration, ValueError, OSError, KeyError)
 # Compilers per scratch build, separate from --jobs search workers. The default caps parallelism at 16.
 BUILD_JOBS = max(1, int(os.environ.get('HALO2_BUILD_JOBS') or min(16, os.cpu_count() or 1)))
+
+
+def _score_difference(first, lines, length, retail_length):
+    """Count flagged lines plus one point per four whole bytes of length difference.
+    If the listing flags no line, return one point regardless of length."""
+    wrong = [line for line in lines if line.startswith('  !!')]
+    if not wrong:
+        return 1, f'difference at +{first:#x} with no flagged line (1 point)'
+    penalty = abs(length - retail_length) // 4
+    note = wrong[0].strip()
+    if penalty:
+        note += f' (+{penalty} for length)'
+    return len(wrong) + penalty, note
 
 
 class Scorer:
@@ -56,7 +70,7 @@ class Scorer:
             f.write(text)
         try:
             return self.score_image(*self.build())
-        except (SystemExit, StopIteration, ValueError, OSError, KeyError):
+        except BUILD_ERRORS:
             return WORST, 'build failed'
 
     def score_image(self, map_path, exe_path):
@@ -74,7 +88,7 @@ class Scorer:
             m = next(m for m in marked if m.retail == self.va)
             symbol = check.resolve(linkmap, m, standin_calls)
             # The linker can fold identical functions together or omit an unreferenced function.
-            # Reject this variant and let the search continue.
+            # If the target has no matching symbol, reject this variant and let the search continue.
             if symbol is None:
                 return WORST, 'not in the image'
             start, end = linkmap.extent(symbol)
@@ -82,20 +96,14 @@ class Scorer:
             absolute, relative = sorted(image.fixups), sorted(linkmap.rel_fixups)
             # A four-byte fixup can start three bytes before the function and still overlap it.
             window = (start - 3, end)
-            status, first, lines, length = check.check_function(
+            _, first, lines, length = check.check_function(
                 image.read(start, end - start), start, theirs, self.va,
                 fields_within(absolute, *window), fields_within(relative, *window), self.retail.base, self.hi, identity)
-        except (SystemExit, StopIteration, ValueError, OSError, KeyError):
+        except BUILD_ERRORS:
             return WORST, 'build failed'
         if first is None:
             return 0, 'MATCH'
-        # Count differing listing lines and add one point per four whole bytes of length difference.
-        # A difference with no flagged line scores 1, so only a match scores 0.
-        wrong = [l for l in lines if l.startswith('  !!')]
-        score = max(len(wrong), 1)
-        if len(wrong) > 0 and length != len(theirs):
-            score += abs(length - len(theirs)) // 4
-        return score, wrong[0].strip() if wrong else f'difference at +{first:#x}'
+        return _score_difference(first, lines, length, len(theirs))
 
 
 class FastScorer(Scorer):
@@ -140,28 +148,17 @@ def prepare_scratch(scratch):
     # Give the remaining objects the current timestamp to avoid rebuilding
     # everything for a newer header. This assumes the cached objects already
     # reflect the copied headers and build configuration.
-    obj_dir = os.path.join(scratch, 'build', 'obj')
+    obj_dir, sources = os.path.join(scratch, 'build', 'obj'), build.source_objects(scratch)
     for dirpath, _, names in os.walk(obj_dir):
         for name in names:
             if not name.endswith('.obj'):
                 continue
             path = os.path.join(dirpath, name)
-            source = _object_source(name[:-len('.obj')], scratch)
-            if source and os.path.getmtime(source) > os.path.getmtime(path):
+            source = sources.get(name)
+            if source and os.path.getmtime(os.path.join(scratch, source)) > os.path.getmtime(path):
                 os.remove(path)
             else:
                 os.utime(path, None)
-
-
-def _object_source(stem, root):
-    """Return the source path for build/obj/<stem>.obj under root, or None if it has no corresponding .cpp file."""
-    if stem.startswith('stubs_'):
-        path = os.path.join(root, 'src', 'stubs', stem[len('stubs_'):] + '.cpp')
-    elif stem.startswith('standard_'):
-        path = os.path.join(root, 'src', stem[len('standard_'):] + '.cpp')
-    else:
-        path = os.path.join(root, 'src', stem + '.cpp')
-    return path if os.path.exists(path) else None
 
 
 def new_scratch():

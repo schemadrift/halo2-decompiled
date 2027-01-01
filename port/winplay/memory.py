@@ -1,4 +1,4 @@
-"""Read values from the running game without stopping it.
+"""Read values from the running game without stopping it. told_fault() describes exceptions caught during a run.
 
 Watcher finds the process that holds the image and reads its memory through /proc.
 A watch spec names a global in the symbol map, a sequence of address steps and a value type. For example,
@@ -23,7 +23,7 @@ OBJECT_HEADERS = "g_object_headers"
 HEADER_FORMAT = "<hBBII"
 HEADER_SIZE = struct.calcsize(HEADER_FORMAT)
 HEADER_TYPE, HEADER_DATA = 3, 8  # offsets of the object type and data pointer
-UNIT_CENTRE = 0x30
+UNIT_CENTER = 0x30
 DEVICE_GROUP_SIZE = 12
 TAG_ENTRY_SIZE, TAG_DEFINITION = 16, 8  # bytes per tag and offset of its definition pointer
 # Each entry gives (global, uses pool, record size, pointer offset).
@@ -34,12 +34,12 @@ WATCH_RECORDS = {"@": (OBJECT_HEADERS, True, HEADER_SIZE, HEADER_DATA),
                  "#": (OBJECT_HEADERS, True, HEADER_SIZE, None),
                  "%": ("g_device_groups", True, DEVICE_GROUP_SIZE, None),
                  "!": TAG_RECORD}
-# the kinds of value; "unit" is an object's handle, and its value that object's centre
+# the kinds of value; "unit" is an object's handle, and its value that object's center
 WATCH_KINDS = {"u8": "<B", "u16": "<H", "u32": "<I", "i32": "<i", "u64": "<Q", "i16": "<h", "f32": "<f", "f32x2": "<2f",
                "f32x3": "<3f", "f32x4": "<4f", "unit": "<i"}
 WATCH_EVERY = 1.0               # seconds between two reads (--watch-every)
 # names for groups of specs: the render camera's point and forward vector, the first player's unit, and the count of the
-# game's sound work calls, which port/link.py's Windows images keep
+# game's sound work calls, when port/link.py can add the counter to the Windows image
 WATCH_ALIASES = {"camera": ("g_render_view_storage:f32x3", "g_render_view_storage+0xc:f32x3"),
                  "player": ("g_player_records->0x44->0x2c:unit",), "sound-work": ("port_link_work_calls:u32",)}
 # the globals read with no watch that asks for them: the record steps' tables, the look stick's settings and the objects the
@@ -47,7 +47,7 @@ WATCH_ALIASES = {"camera": ("g_render_view_storage:f32x3", "g_render_view_storag
 NAMED_OBJECTS, NAMED_MOST = "g_object_indices_by_name", 0x280
 OWN_NAMES = tuple(sorted(set(w[0] for w in WATCH_RECORDS.values()))) + (
     NAMED_OBJECTS, "g_globals_tag", "g_input_gamepad_globals", "g_player_control_globals")
-# Offsets in s_record_pool (include/data_array.h). No slot at or above the high-water index is in use.
+# Offsets in s_record_pool (include/base/data_array.h). No slot at or above the high-water index is in use.
 POOL_MAXIMUM, POOL_HIGH_WATER, POOL_DATA = 0x20, 0x38, 0x44
 OBJECT_UNIT_TYPES = (0, 1)      # a biped and a vehicle
 OBJECT_MOST = 4096
@@ -60,7 +60,7 @@ def record_offset(layout, handle):
 
 
 def told_fault(e):
-    """A fault of this folder's own that was caught, in words, with the line it came from."""
+    """Describe the caught Python exception E: its type, its message, and the function and line that raised it."""
     at = e.__traceback__
     while at is not None and at.tb_next is not None:
         at = at.tb_next
@@ -78,13 +78,18 @@ def watch_specs(specs):
     Each parsed spec is (text, global, [(step, offset)], kind). The default kind is u32."""
     got, bad = [], []
     for raw in specs:
-        for spec in WATCH_ALIASES.get(raw.strip(), (raw.strip(),)):
-            m = WATCH_SPEC_RE.match(spec)
-            if not m or (m.group(3) or "u32") not in WATCH_KINDS:
+        text = raw.strip()
+        for spec in WATCH_ALIASES.get(text, (text,)):
+            match = WATCH_SPEC_RE.match(spec)
+            if not match:
                 bad.append(raw)
                 continue
-            steps = [(k, int(v, 0)) for k, v in WATCH_STEP_RE.findall(m.group(2) or "")]
-            got.append((spec, m.group(1), steps, m.group(3) or "u32"))
+            name, path, kind = match.groups(default="u32")
+            if kind not in WATCH_KINDS:
+                bad.append(raw)
+                continue
+            steps = [(operator, int(offset, 0)) for operator, offset in WATCH_STEP_RE.findall(path)]
+            got.append((spec, name, steps, kind))
     return got, bad
 
 
@@ -158,7 +163,8 @@ class Watcher:
     # ---- the process
 
     def _find(self, session):
-        """Whether one of the session's processes holds the image, with its PE header at the expected offset from the base."""
+        """Find the session's process that holds the image, with its PE header at the expected offset from the base.
+        Return True and set pid, base and mem for the reads, or return False."""
         if self.header is None:
             self.problem = "the image has no PE header to find its process by"
             return False
@@ -182,7 +188,8 @@ class Watcher:
         return self.pid
 
     def poll(self, second, session):
-        """Every spec read, when it is time."""
+        """Read every spec into samples once EVERY seconds have passed since the last time.
+        While the image's process is not found, count the read in unread instead."""
         if not self.specs or (self.last is not None and second - self.last < self.every):
             return
         self.last = second
@@ -259,7 +266,7 @@ class Watcher:
             return None
         got = struct.unpack(form, raw)
         if kind == "unit":
-            return self.unit_centre(got[0])
+            return self.unit_center(got[0])
         return got[0] if len(got) == 1 else list(got)
 
     # ---- the objects
@@ -270,10 +277,10 @@ class Watcher:
         the same slot. This lookup ignores the salt, so an old handle can give a different object."""
         return self.record("@", handle)
 
-    def unit_centre(self, handle):
-        """The centre of the object of a handle, or None."""
+    def unit_center(self, handle):
+        """The center of the object of a handle, or None."""
         obj = self.object_address(handle)
-        raw = self._read(self.mem, obj + UNIT_CENTRE, 12) if obj else None
+        raw = self._read(self.mem, obj + UNIT_CENTER, 12) if obj else None
         return list(struct.unpack("<3f", raw)) if raw else None
 
     def object_type(self, handle):

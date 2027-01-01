@@ -6,35 +6,15 @@ A hook records the warning format and arguments and simulates the return
 from the formatter.
 """
 import random
-import struct
 
 import pytest
 
 pytest.importorskip('unicorn')
-from unicorn import UC_HOOK_CODE
-from unicorn.x86_const import (
-    UC_X86_REG_EAX, UC_X86_REG_EBX, UC_X86_REG_ECX, UC_X86_REG_EDX,
-    UC_X86_REG_ESI, UC_X86_REG_EDI, UC_X86_REG_EBP, UC_X86_REG_ESP,
-    UC_X86_REG_EIP, UC_X86_REG_EFLAGS,
-)
-from test_solver_rows import HEAP, STACK, STOP, solver_images  # noqa: F401
+from unicorn.x86_const import UC_X86_REG_EAX, UC_X86_REG_ECX, UC_X86_REG_EDX, UC_X86_REG_ESP
+from test_solver_rows import HEAP, STACK, run_call, symbol as address, solver_images  # noqa: F401
+from test_constraint_families import put, words, return_from_hook
 
 OBJECT, HANDLERS, EDGES = HEAP + 0x100, HEAP + 0x6000, HEAP + 0x6100
-
-
-def address(symbols, name):
-    found = {s.va for s in symbols.find(name)}
-    assert len(found) == 1, (name, found)
-    return found.pop()
-
-
-def put(data, va, fmt, *values):
-    """Pack little-endian values into the heap copy at emulated address va."""
-    struct.pack_into('<' + fmt, data, va - HEAP, *values)
-
-
-def words(uc, va, count):
-    return struct.unpack('<' + 'I' * count, uc.mem_read(va, 4 * count))
 
 
 def string(uc, va):
@@ -49,7 +29,7 @@ def string(uc, va):
 
 
 def inputs(seed, mode, alias):
-    """Return the initial heap and six arguments to havok_agent_table_install_pair.
+    """Return the initial heap and six arguments to physlib_agent_table_install_pair.
 
     mode selects ordinary pairs, alternate types or wildcards. A wildcard
     (-1) covers types 1 through 31. alias puts the input handlers inside
@@ -62,7 +42,7 @@ def inputs(seed, mode, alias):
         types = [(-1, 3), (2, -1), (-1, -1)]
     first, second = types[seed % len(types)]
     # Each edge is (type, alternate). Registering type 2 also installs
-    # handlers for types 6 and 8, then for their dependents.
+    # handlers for types 6 and 8, each after its dependents.
     edges = [(6, 2), (7, 6), (8, 2), (9, 3), (10, 9), (11, 8)] if mode == 'alternates' else []
     if edges and seed % 5 == 0:
         edges += [(6, 2)]  # Repeated registrations remain ordered, not deduplicated.
@@ -101,14 +81,6 @@ def execute(uc, entry, resolver, formatter, data, args):
     """
     uc.mem_write(HEAP, bytes(data))
     uc.mem_write(STACK, b'\xcc' * 65536)
-    sp = STACK + 0xe000
-    uc.mem_write(sp, struct.pack('<7I', STOP, *args))
-    saved = [UC_X86_REG_EBX, UC_X86_REG_ESI, UC_X86_REG_EDI, UC_X86_REG_EBP]
-    for reg in saved + [UC_X86_REG_EAX, UC_X86_REG_EDX]:
-        uc.reg_write(reg, 0x12345678)
-    uc.reg_write(UC_X86_REG_ECX, OBJECT)
-    uc.reg_write(UC_X86_REG_ESP, sp)
-    uc.reg_write(UC_X86_REG_EFLAGS, 2)
     trace = []
     calls = []
 
@@ -124,7 +96,7 @@ def execute(uc, entry, resolver, formatter, data, args):
         # The four names describe the new pair followed by the old pair.
         # The installer gives the formatter a limit of 1000 bytes in a
         # 1024-byte local buffer.
-        ret, buffer, capacity, fmt, a, b, c, d = words(machine, stack, 8)
+        _, buffer, capacity, fmt, a, b, c, d = words(machine, stack, 8)
         assert capacity == 1000
         assert STACK <= buffer < STACK + 65536 - 1024
         trace.append(('format', string(machine, fmt), tuple(string(machine, x) for x in (a, b, c, d))))
@@ -132,20 +104,10 @@ def execute(uc, entry, resolver, formatter, data, args):
         machine.reg_write(UC_X86_REG_EAX, 9)
         machine.reg_write(UC_X86_REG_ECX, 0xbadbad01)
         machine.reg_write(UC_X86_REG_EDX, 0xbadbad02)
-        machine.reg_write(UC_X86_REG_ESP, stack + 4)
-        machine.reg_write(UC_X86_REG_EIP, ret)
+        return_from_hook(machine)
 
-    handles = [uc.hook_add(UC_HOOK_CODE, fn, begin=va, end=va) for va, fn in
-               [(entry, observe_call), (resolver, observe_name), (formatter, format_message)]]
-    try:
-        uc.emu_start(entry, STOP, count=500000)
-    finally:
-        for handle in handles:
-            uc.hook_del(handle)
-    assert uc.reg_read(UC_X86_REG_EIP) == STOP
-    # The member function pops the return address and six four-byte arguments.
-    assert uc.reg_read(UC_X86_REG_ESP) == sp + 28
-    assert all(uc.reg_read(reg) == 0x12345678 for reg in saved)
+    hooks = [(entry, observe_call), (resolver, observe_name), (formatter, format_message)]
+    run_call(uc, entry, args, OBJECT, hooks, instruction_budget=500000)
     return bytes(uc.mem_read(HEAP, 65536)), calls, trace
 
 
@@ -154,7 +116,7 @@ def execute(uc, entry, resolver, formatter, data, args):
 def test_agent_registration_against_retail(solver_images, mode, alias):
     retail, compiled, symbols = solver_images
     targets = [address(symbols, name) for name in
-               ['s_havok_collision_dispatcher::havok_agent_table_install_pair', 'havok_shape_type_get_name', 'havok_string_format_with_limit']]
+               ['s_physlib_collision_dispatcher::physlib_agent_table_install_pair', 'physlib_shape_type_get_name', 'physlib_string_format_with_limit']]
     diagnostics = False
     recursive = False
     for seed in range(128):

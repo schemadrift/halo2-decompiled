@@ -14,7 +14,9 @@ OUT_AGAIN = 60              # ticks from one press to get out to the next
 
 def reverse_if_stalled(flight, tick, ticks, moved, ahead):
     """Count slow ticks under forward thrust and return True when the aircraft starts reversing."""
-    flight["slow"] = flight["slow"] + ticks if moved < MIN_FLIGHT_SPEED * ticks and ahead else 0
+    # The first sample that puts the stick forward again still measures motion in reverse.
+    forward = ahead > 0 and tick - ticks >= flight["back"]
+    flight["slow"] = flight["slow"] + ticks if forward and moved < MIN_FLIGHT_SPEED * ticks else 0
     if flight["slow"] >= STANDS_FOR:
         flight["slow"], flight["back"] = 0, tick + BACK_FOR
         return True
@@ -23,15 +25,17 @@ def reverse_if_stalled(flight, tick, ticks, moved, ahead):
 
 class Flying:
     """A flight's state: "line" its places, "i" the one it goes to, "tick" and "last" when and where it was last seen,
-    "slow" how long it has stood, "back" the tick until which it goes backward."""
+    "slow" how long it has stood, "back" the tick until which it goes backward, "out" the tick of the last press to get
+    out. In the seventh level "sag" is how far under the line it aims, "stood" the tick of its last stall, and "away"
+    the tick until which it heads for an earlier place."""
 
     # ---- for every flight
 
     @staticmethod
     def along(line, i, pos, ahead):
-        """Return the point ahead units along the flight path from the nearest point on segment i - 1 to i.
-        For i equal to zero, start at the first point. Continue onto later segments as needed
-        and stop at the end of the path."""
+        """Return a point ahead of the nearest point on the segment from i - 1 to i.
+        Follow the path for ahead units and stop at its end. A segment with identical endpoints
+        counts as one unit of distance. At i equal to zero, the first unit stays at the first point."""
         a, b = line[max(0, i - 1)], line[i]
         long = math.dist(a, b) or 1.0
         at = max(0.0, min(long, sum((p - q) * (e - q) for p, q, e in zip(pos, a, b)) / long)) + ahead
@@ -111,7 +115,7 @@ class Flying:
                 self.log("%.1f s t%d: in volume 80 at %s: its waits are on, and back" % (
                     seconds, tick, self.where(pos)))
             line, places = level6.FLIGHT, range(len(level6.FLIGHT))
-            if not s["globals"].get(27):    # (there and back: whether it has been there says which half to begin on)
+            if not s["globals"].get(27):    # (there by the first five places, back by the rest: whether it has been there says which half to begin on)
                 line = level6.LOOK_ROUND
                 places = range(len(level6.FLIGHT) - 2, len(line)) if self.peeked() else range(5)
         r = s.get("fly")
@@ -119,7 +123,7 @@ class Flying:
             r = s["fly"] = self.begin_flight(seconds, tick, pos, line,
                                              min(places, key=lambda k: math.dist(pos, line[k])))
             if goal == 4053:
-                self.passed(seconds, tick, pos, "the scene behind the volume has put the unit into the flying vehicle")
+                self.passed(seconds, tick, pos, "after the unit entered volume 53, the scene put it in the flying vehicle")
             if goal in ("board6", 4053, "scene7"):
                 self.passed(seconds, tick, pos, "in the vehicle's seat")
         ticks, moved, s["in_flight"] = tick - r["tick"], math.dist(pos, r["last"]), tick
@@ -143,7 +147,10 @@ class Flying:
             seconds, tick, self.where(pos), tick - r["t0"]))
 
     def fly_places(self, tick, pos, r, ticks, moved):
-        """The sixth level's flight, from place to place, slower toward the last one."""
+        """Fly from point to point on level six. Slow down only on the approach to the last two points.
+        On the return to the hall, slow down within 20 units of the current point.
+        On the flight to the landing, slow down only in the last 12 units of the route
+        because about twenty enemies fire at the vehicle there."""
         line, last = r["line"], len(r["line"]) - 1
         while r["i"] < last and math.dist(pos, line[r["i"]]) < (6.0 if r["i"] < last - 1 else 4.0):
             r["i"] += 1
@@ -152,8 +159,12 @@ class Flying:
         if r["i"] == last and (far < 2.0 or flat(pos, to) < 3.0 and pos[2] < to[2] + 1.1):
             self.lands(tick, pos, r)
             return
-        self.steer(tick, pos, r, to, 1.0 if far > 20.0 or r["i"] < last - 1 else 0.6
-                   if far > 8.0 else 0.35, ticks, moved)
+        if line == level6.FLIGHT:
+            left, slow, slower = far + (math.dist(to, line[last]) if r["i"] < last else 0.0), 12.0, 6.0
+        else:
+            left, slow, slower = far, 20.0, 8.0
+        self.steer(tick, pos, r, to, 1.0 if left > slow or r["i"] < last - 1 else 0.6 if left > slower else 0.35,
+                   ticks, moved)
 
     def fly_line(self, seconds, tick, pos, r, ticks, moved):
         """Follow the seventh level's flight path between its waypoints and into the hall.

@@ -2,12 +2,22 @@
    Start with root_times for rounding and products_of_two_vectors for the order of addition.
    Each pattern uses the fewest steps that ask its question.
 
-   float_unit_test.py compiles this file as one that the console's compiler built with SSE, and as one that it built without.
-   It runs each pattern on the same 20,000 inputs and compares the checksum with one from the console compiler's code, or
-   with one worked out by hand. It skips the comparison where the game has no matching function.
+   The float unit (x87) keeps a result at a double's precision. A float store rounds the copy in memory.
+   The next operation can still use the unrounded result. SSE rounds each step to a float.
+   A basic block is a run of instructions without a branch. port/compat/docs/float_rounding.md has the rules that the
+   patterns test.
 
-   The parameters say what a pattern gets. The buffer o holds 24 floats. The first 8 start at zero and the remaining 16 hold
-   input values. v, b and in are input values too. The driver finds a pattern by its first line: keep that in one piece. */
+   float_unit_test.py compiles this file as one that the console's compiler built with SSE, and as one that it built without.
+   It runs each pattern 20,000 times. Each pattern starts with the same seed and gets the same inputs across builds.
+   Calls to fill draw extra numbers, so different patterns can get different inputs after the first run.
+   The driver compares each checksum with one from the console compiler's code or one worked out by hand.
+   It skips the comparison where the game has no matching function.
+
+   The driver finds a pattern by its first line, so keep that in one piece, and picks the arguments by their types.
+   Numbers get one of the inputs each. For a double, the driver multiplies that input by 1.000000123.
+   A float const * points to 16 more inputs followed by 8 zeros so a loop can read ahead to the next
+   iteration. A float * or v3 * is the buffer o of 24 floats, of which the first 8 start at zero and the rest
+   are copies of those 16. An s_fields * points to these copies. */
 
 #include <math.h>
 #include <xmmintrin.h>
@@ -15,8 +25,10 @@
 /* The start of a pattern: T for one that writes its results to o or a record, R for one that returns a float */
 #define T extern "C" void __cdecl
 #define R extern "C" float __cdecl
+/* clang has PORT_ROUNDED from msvc.h, where it rounds x by a store. This one is for the console's compiler, whose code
+   gave most of the checksums. It leaves x as it is. */
 #ifndef PORT_ROUNDED
-#define PORT_ROUNDED(x) (x)       /* the console's compiler, for the checksums */
+#define PORT_ROUNDED(x) (x)
 #endif
 
 /* These stand in the driver's program, so that the compiler does not know what they do. fill gives a vector three input
@@ -127,7 +139,7 @@ T dot_times_cosine(float *o, float const *b, float a) {
 	o[1] = c * b[4] + d * b[8];
 }
 
-/* a value that is used behind a branch, or that a branch or a loop changes */
+/* a value that is used after a branch, or that a branch or a loop changes */
 T unit_vector(float *o) {
 	float l = (float)sqrt(o[8] * o[8] + o[9] * o[9] + o[10] * o[10]);
 	if (l > 0.0001f) {
@@ -179,7 +191,7 @@ T from_integers(float *o, float a, float b) {
 
 R to_integer(float a, float b) { return (float)(int)((float)sqrt(a) * b * 1000.0f); }
 
-/* divisions: by constants, by one number or one sum several times, behind a branch, in a formula and in a loop */
+/* Division by constants, repeated division by one number or sum, and division after a branch, in a formula or in a loop */
 T by_constants(float *o, float a, float b, float c, float d) {
 	o[0] = a / 3.0f;
 	o[1] = b / 2.0f;
@@ -188,7 +200,7 @@ T by_constants(float *o, float a, float b, float c, float d) {
 }
 
 T by_one_number(float *o, float a, float b, float c, float d) { o[0] = a / c; o[1] = b / c; o[2] = d / c; }
-T one_and_another(float *o, float a, float b, float c) { o[0] = 1.0f / c; o[1] = b / c; }
+T one_and_another(float *o, float unused_a, float b, float c) { o[0] = 1.0f / c; o[1] = b / c; }
 T by_one_sum(float *o, float a, float b, float c) { o[0] = a / (b + c); o[1] = b / (b + c); }
 T behind_branch(float *o, float a, float b, float c) { o[0] = a / c; if (o[0] > b) o[1] = b / c; }
 
@@ -247,7 +259,7 @@ T across_a_call(float *o, float a, float b, float c) {
 	o[2] = t * a;
 }
 
-/* what clang's optimiser hides: a store at the end of both arms, a sign cleared in memory, a function written in place */
+/* what clang's optimizer hides: a store at the end of both arms, a sign cleared in memory, a function written in place */
 T both_arms(float *o, float a, float b) {
 	if (a > 1.0f) {
 		float s = 1.0f / (float)sqrt(a);
@@ -328,7 +340,9 @@ T product_by_shared_number(float *o, float a, float b, float c, float e) { o[0] 
 T sum_in_product_by_number(float *o, float a, float b, float c, float e) { o[0] = a / e; o[1] = a * (b + c) / e; }
 T two_factors_by_number(float *o, float a, float b, float c) { o[0] = a / b; o[1] = a * c / b; }
 
-/* a variable of SSE that only the float unit reads */
+/* a result of plain arithmetic, or a number from memory, that the float unit reads. In most of these patterns nothing else
+   reads it in the same basic block. The last two use a result of the float unit more than once instead, the second of
+   them in a loop. */
 T product_for_sine_and_cosine(float *o, float a, float b, float c) {
 	float m = b * c;
 	o[0] = (float)sin(a) * m;
@@ -376,7 +390,7 @@ T field_for_sine_and_cosine(float *o, float const *v, float a, float b) {
 	o[1] = (float)cos(a) * x - b;
 }
 
-T two_fields_turned(float *o, float const *v, float a, float b) {
+T two_fields_turned(float *o, float const *v, float a) {
 	float t = (float)sin(a), u = (float)cos(a), x = v[0], y = v[1];
 	o[0] = x * t + y * u;
 	o[1] = y * t - x * u;
@@ -483,7 +497,7 @@ T three_values_last_first(float *o, float a, float b, float c) {
 	o[4] = u * c;
 }
 
-T three_sums_of_three(float *o, float const *v, float a, float b, float c) {
+T three_sums_of_three(float *o, float a, float b, float c) {
 	float t = a * a, u = b * b, w = c * c;
 	o[0] = t + u;
 	o[1] = u + w;
@@ -609,7 +623,8 @@ T larger_of_two_distances(float *o, float a, float b, float c) {
 }
 
 /* These patterns test when the float unit stores a value that one arm of a branch uses again.
-   When the comparison also uses the value, the float unit stores it before the branch. */
+   When the comparison also uses the value, the float unit stores it before the branch in a file with SSE.
+   Without SSE, it keeps the value unrounded through the branch. */
 T root_in_limit_and_arm(float *o, float a, float b, float c, float e) {
 	float t = (float)sqrt(a) * b;
 	if (t * c > e)
@@ -631,7 +646,7 @@ T root_in_sum_and_arm(float *o, float a, float b, float c, float e) {
 		o[0] = c * t + b;
 }
 
-/* a sine behind a call, and what a function's own variable has of it */
+/* a sine or a cosine that waits through a call, or that multiplies the fields of a vector of the function's own */
 T sine_behind_call(float *o, float const *v, float a) {
 	float t = (float)sin(a);
 	other_call();
@@ -677,7 +692,7 @@ T own_vector_scaled(float *o, float const *v, float a) {
 	o[0] = y.i * u + v[0];
 }
 
-T two_own_vectors_turned(float *o, float const *v, float a) {
+T two_own_vectors_turned(float *o, float const *unused_v, float a) {
 	v3 x, y;
 	fill(&x);
 	fill(&y);
@@ -913,7 +928,7 @@ T variable_for_two_roots(float *o, float a, float b, float c, float e) {
 	o[2] = x;
 }
 
-T roots_of_an_equation(float *o, float a, float b, float c, float e) {
+T roots_of_an_equation(float *o, float a, float b, float unused_c, float e) {
 	float v = b - 3.5f;
 	float x = 0.0f - e, y = v * 2.0f;
 	float q = y * y - x * a * 4.0f;
@@ -942,20 +957,22 @@ T product_with_its_sign_turned(float *o, float a, float b, float c, float e) {
    of the first stores to separate variables. A larger offset or a later store ranks higher.
    If the third product ranks above the first, the console often adds the last two products first.
    Three squares of values read from memory keep their order. So does a sum written over several
-   statements or a sum with a term that is not a product. */
+   statements, or one that has a term that is not a product among its first three.
+   float_order.py still reorders three products if such a term follows them, as in
+   products_and_a_distance. */
 struct rows { v3 i, j, k; float scale; };
 inline float dot(v3 const *a, v3 const *b) { return a->i * b->i + a->j * b->j + a->k * b->k; }
-inline float size(v3 const *a) { return a->i * a->i + a->j * a->j + a->k * a->k; }
+inline float squared_length(v3 const *a) { return a->i * a->i + a->j * a->j + a->k * a->k; }
 inline void away(v3 const *a, v3 const *b, v3 *r) { r->i = b->i - a->i; r->j = b->j - a->j; r->k = b->k - a->k; }
 T products_of_two_vectors(float *o, float const *v) { o[0] = dot((v3 const *)v, (v3 const *)(v + 3)); }
-T squares_in_memory(float *o, float const *v) { o[0] = size((v3 const *)(v + 3)); }
+T squares_in_memory(float *o, float const *v) { o[0] = squared_length((v3 const *)(v + 3)); }
 
 T squares_of_two_differences(float *o, float const *v) {
 	v3 d;
 	away((v3 const *)v, (v3 const *)(v + 6), &d);
-	o[0] = size(&d);
+	o[0] = squared_length(&d);
 	away((v3 const *)(v + 3), (v3 const *)(v + 9), &d);
-	o[1] = size(&d);
+	o[1] = squared_length(&d);
 }
 
 T squares_of_three_variables(float *o, float const *v) {
@@ -1072,7 +1089,7 @@ T product_through_a_vector_root(float *o, float const *v, float a, float b) {
 	o[1] = _mm_sqrt_ss(_mm_set_ss(v[0])).m128_f32[0] * v[1] * m;
 }
 
-/* what clang's optimiser moves or rewrites: a step that stands ahead of a branch, a quotient in double, a comparison with a
+/* what clang's optimizer moves or rewrites: a step that stands ahead of a branch, a quotient in double, a comparison with a
    double, x * 2, and a remainder, which the console calls a function for at its place */
 T differences_ahead_of_a_branch(float *o, float const *v, float c) {
 	v3 d = { v[0] - v[3], v[1] - v[4], v[2] - v[5] };
@@ -1174,7 +1191,7 @@ T fields_of_a_copied_record(float *o, float a, float b) {
 	*(v3 *)(o + 4) = d;
 }
 
-/* one branch of the source whose arm shortens three numbers: clang makes one choice of the factor */
+/* one branch of the source whose arm normalizes a vector: clang makes one choice of the factor */
 T vector_shortened_in_an_arm(float *o, float const *v, float a, float b, float c) {
 	v3 d = *(v3 const *)v;
 	float s = (float)sqrt(d.k * d.k + d.j * d.j + d.i * d.i);
@@ -1243,8 +1260,8 @@ T power_behind_a_branch(float *o, float a, float b, float c) {
 	o[0] = (float)pow(ratio, c) * sign * b;
 }
 
-/* a number stored in a field of the function's own record, and needed again behind a branch, is still on the unit for the step
-   right behind the store */
+/* The step immediately after a store to a local record can still use the value on the float unit,
+   even when the function needs the field again after a branch. */
 T sine_of_a_stored_field(float *o, float a, float b) {
 	v3 r;
 	r.j = a;
@@ -1255,4 +1272,105 @@ T sine_of_a_stored_field(float *o, float a, float b) {
 		o[4] = (float)sin(r.i * b) * s;
 	else
 		keep(&r, o);
+}
+
+/* the console calls floor and ceil with the number as the float unit has it */
+T whole_part_of_a_product(float *o, float a, float b, float c) { o[0] = (float)(long)floor((1.0f - a) * b * c * 100000.0f); }
+
+/* After a branch the float unit reads values computed by SSE from memory. These include record fields
+   and a variable whose square root the float unit takes. */
+T record_made_and_shortened(float *o, float const *v, float a) {
+	v3 d;
+	d.i = v[0] * a;
+	d.j = v[1] * a;
+	d.k = v[2] * a;
+	float s = d.i * d.i + d.j * d.j + d.k * d.k;
+	if (s > 0.5f) {
+		float f = 0.7f / (float)sqrt(s);
+		d.i *= f;
+		d.j *= f;
+		d.k *= f;
+	}
+	o[0] = d.i * a + v[3];
+	o[1] = d.j * a - v[3];
+	o[2] = d.k * v[4];
+}
+T rate_across_a_distance(float *o, float const *v) {
+	v3 d;
+	away((v3 const *)(v + 3), (v3 const *)v, &d);
+	float s = v[6] * v[6] + v[7] * v[7];
+	if (s > 0.5f) {
+		float r = (float)sqrt(s);
+		float t = v[6] * d.i + v[7] * d.j;
+		o[0] = (d.k * r - t / r * v[8]) / (v[8] * v[8] + s);
+	}
+}
+
+/* numbers that only other basic blocks read go to memory, so they are made where the sine and the cosine are */
+T turned_ahead_of_a_branch(float *o, float const *v, float a, float b) {
+	v3 d;
+	float c = (float)cos(a), s = (float)sin(a);
+	d.i = c * v[0] - s * v[1];
+	d.j = s * v[0] + c * v[1];
+	if (b > 1.0f) {
+		o[0] = d.i * b;
+		o[1] = d.j * b;
+	} else {
+		o[0] = d.i + b;
+		o[1] = d.j - b;
+	}
+}
+
+/* each part of a condition is a branch, and both can lead to the zero, which needs neither d.i nor d.j: so these two lie in
+   memory until the last call */
+T angles_within_limits(float *o, float const *v) {
+	v3 d;
+	d.i = dot((v3 const *)v, (v3 const *)(v + 9));
+	d.j = dot((v3 const *)(v + 3), (v3 const *)(v + 9));
+	d.k = dot((v3 const *)(v + 6), (v3 const *)(v + 9));
+	float up = (float)atan2(d.k, sqrt(d.i * d.i + d.j * d.j));
+	if (up > 0.9f || up < -0.8f)
+		o[0] = 0.0f;
+	else
+		o[0] = (float)atan2(d.j, d.i);
+}
+
+/* a comparison with an expression of the float unit is made there too */
+T product_beside_a_product(float *o, float a, float b, float c) {
+	if (a * c * b > (float)sqrt(a * a) * b * c)
+		o[0] = 1.0f;
+}
+
+/* An expression that begins with a variable of the float unit is worked out there (cosine * v->x - sine * v->y), and so is a
+   product of such a variable and a number in memory. One that begins with another number (v->x * sine + cosine * v->y) goes by
+   the other rules, which give it to SSE here */
+T turned_to_both_sides(float *o, float const *v, float a, float b) {
+	float s = 1.0f;
+	if (b > 0.0f) {
+		s = a / b;
+		if (s > 1.0f)
+			s = 1.0f;
+	}
+	float c = (float)sqrt(1.0f - s * s), n = 0.0f - s;
+	o[0] = v[0] * c - n * v[1];
+	o[1] = v[0] * n + c * v[1];
+	o[2] = c * v[0] - s * v[1];
+	o[3] = v[0] * s + c * v[1];
+	o[4] = c * b;
+}
+
+/* A sine and a cosine that each arm of a branch works out for itself stay there. clang would take the cosine of one angle out
+   of both arms, ahead of the branch */
+inline void put_two(float *r, float x, float y) {
+	r[0] = x;
+	r[1] = y;
+}
+inline void turn(float const *v, float s, float c, float *r) {
+	put_two(r, c * v[0] - s * v[1], v[1] * c + v[0] * s);
+}
+T turned_in_each_arm(float *o, float const *v, float a, float b) {
+	if (b > 1.0f)
+		turn(v, (float)sin(-a), (float)cos(a), o);
+	else
+		turn(v, (float)sin(a), (float)cos(a), o);
 }

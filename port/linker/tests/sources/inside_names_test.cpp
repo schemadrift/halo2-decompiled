@@ -4,12 +4,25 @@
    link has to put most of them at those bytes (INSIDE_WANTED says which), so that this
    file sees what the other one writes.
 
-   The PORT_TEST_ macros change names, tables or how they are used. records.py says what
-   the link has to make of it. */
+   The PORT_TEST_ macros change names, tables or how they are used. records.py builds the
+   file with them and says what the link has to make of it:
+   - PORT_TEST_NO_LAST leaves out the definition of g_600308. A second macro replaces
+     its remaining use with g_600520[1]. The link must accept that.
+   - PORT_TEST_WRONG_CONSTANT gives g_600604 another value than the record has. The link
+     must report it and keep the two apart.
+   - PORT_TEST_WRONG_NUMBER adds a name with another start value than the record's,
+     PORT_TEST_WRONG_ADDRESS one whose start value is an address, and PORT_TEST_WRONG_OWN
+     a variable of this file alone. The link must refuse to join each.
+   - PORT_TEST_TABLE asks for 16-byte alignment of g_600304, which lies 4 bytes into its
+     record. The link must refuse it, unless its list of known names joins it and no
+     instruction needs the alignment. PORT_TEST_TABLE_WHOLE and PORT_TEST_TABLE_THROUGH
+     add such an instruction, on the table itself and through a pointer.
+   - PORT_TEST_SMALL_TABLE asks for the same alignment of a table of 12 bytes. The link
+     must accept that. */
 long g_600c0c;
 long g_600004;
 float g_600008[4];
-extern long g_600018;                                   // only INSIDE_WEAK defines it, weakly
+extern long g_600018;                                   // INSIDE_WEAK defines it weakly. The separate link uses lacked.cpp.
 bool g_600103 = false;
 long g_600204 = 2;
 #ifdef PORT_TEST_TABLE
@@ -39,7 +52,7 @@ long *g_600a04 = g_600520;
 #ifdef PORT_TEST_WRONG_OWN
 static long g_600a08; long port_test_inside_own() { return g_600a08++; }
 #endif
-#ifdef PORT_TEST_WRONG_PLACE
+#ifdef PORT_TEST_SMALL_TABLE
 __attribute__((aligned(16))) long g_600a04[3];
 #endif
 #ifdef PORT_TEST_TABLE_WHOLE
@@ -48,9 +61,13 @@ void port_test_inside_whole() { __asm__("movaps %%xmm0, %0" : "=m"(g_600304)); }
 #ifdef PORT_TEST_TABLE_THROUGH
 void port_test_inside_through(long *p) { __asm__("movaps %%xmm0, (%0)" : : "a"(p) : "memory"); }
 #endif
-void *port_test_inside_table();
-/* whether a name has what the other file wrote or its own start value; which: the bit it
-   gets in what the program prints (8 is INSIDE_MAIN's own) */
+/* the address of the record g_600b00 (INSIDE_RECORDS) */
+void *port_test_inside_record();
+/* Return 1 if a name has what the other file wrote, or its own start value, and 0 if not.
+   which is the bit that the answer gets in what the program prints (8 is INSIDE_MAIN's own).
+   Case 9 asks three things of the record g_600b00: whether the table g_600b04 has what was
+   written through the record, whether g_600b0c lies 12 bytes into it, and whether the
+   table's last start value, 8, is in it. */
 long port_test_inside_read(long which)
 {
 	switch (which)
@@ -64,9 +81,11 @@ long port_test_inside_read(long which)
 	case 6: return g_600304[1] == 11;
 	case 7: return g_600904 == 6;
 	case 10: return g_600c0c == 47;
-	case 9: return g_600b04[0] == 1 && &g_600b0c == (long *)port_test_inside_table() + 3 &&
-		((long *)port_test_inside_table())[4] == 8;
+	case 9: return g_600b04[0] == 1 && &g_600b0c == (long *)port_test_inside_record() + 3 &&
+		((long *)port_test_inside_record())[4] == 8;
 	}
 	return 0;
 }
+/* Write through the names. INSIDE_MAIN then prints the records' sum, which must have the 20, 30
+   and 60, and g_600400[8], which must not have the 9: g_600408 stays apart from that record. */
 void port_test_inside_set() { g_600204 = 20; g_600308 = 30; g_600904 = 60; g_600408 = 9; g_600520[0] = 9; }

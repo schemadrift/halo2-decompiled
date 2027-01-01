@@ -157,7 +157,7 @@ PORT_W_INLINE wide_vec PORT_W(choose_lod)(wide_vec rho, float const n[PORT_LOD_F
 #include "graphics_lod.h"
 #pragma GCC diagnostic pop
 
-/* Evaluate the triangle's 1/w plane once for all stages of the span. */
+/* Evaluate the triangle's 1/w plane for the span. Each caller shares the result across its stages. */
 PORT_W_INLINE struct PORT_W(lod_place) PORT_W(locate_pixels)(struct port_lod_planes const *planes,
 	int const *columns, int const *rows)
 {
@@ -170,7 +170,8 @@ PORT_W_INLINE struct PORT_W(lod_place) PORT_W(locate_pixels)(struct port_lod_pla
 	return at;
 }
 
-/* STAGE's levels, and its count and steps of several reads, from an earlier stage that has the same. */
+/* Give STAGE the levels of SOURCE_STAGE, and the count and the steps of its several reads if it takes them. The two have the
+   same settings for levels and reads (port_wide_like_of) and the same planes for u and v (port_wide_triangle_begin). */
 PORT_W_INLINE void PORT_W(copy_lod)(struct port_plan_texture const *t, DWORD stage, int source_stage,
 	wide_vec lods[PORT_PIXEL_LEVELS])
 {
@@ -226,8 +227,10 @@ PORT_W_INLINE wide_vec PORT_W(measure_cube)(struct PORT_W(lod_place) const *at, 
 		port_w_splat(n[PORT_LOD_U_SCALE]), port_w_splat(n[PORT_LOD_V_SCALE]));
 }
 
-/* With no bias or forced minification, all lanes at or below one texel take
-   level zero. Dot-product reads can also skip updating the two minification counts. */
+/* Return 1 if every lane is sure to take level 0 under the magnifying filter, so
+   that the caller can skip the logarithm. With no bias or forced minification
+   that holds when RHO is above 1 in no lane. Dot-product reads can then also
+   skip updating the two minification counts. */
 PORT_W_INLINE int PORT_W(all_magnified)(wide_vec rho, float const n[PORT_LOD_FIELDS])
 {
 	return n[PORT_LOD_BIAS] == 0.0f && !(n[PORT_LOD_HELD] > 0.5f) && !port_w_bits(rho > port_w_splat(1.0f));
@@ -272,6 +275,21 @@ static __attribute__((noinline)) int PORT_W(lods)(struct port_pixel_plan const *
 	return !port_w_bits(odd);
 }
 
+/* Read a cube map with all lanes together, where they all look at one face and the span has a reader for that. Return 1 with
+   the result in OUT, or 0: then the lanes need the general reader. Four lanes always do. */
+PORT_W_INLINE int PORT_W(try_one_face)(struct port_wide_read const *r, int const face[PORT_WIDE_LANES], wide_vec const place[2],
+	wide_vec const *lod, int live, wide_vec out[4])
+{
+#if PORT_WIDE_LANES == 8
+	struct port_plan_texture const *t = r->texture;
+	return t->flat && port_w_bits(*(wide_ivec const *)face == port_w_splati(face[0])) == PORT_W_ALL &&
+		PORT_W(flat)(r, t->faces[face[0]], place[0], place[1], *lod, live, out);
+#else
+	(void)r, (void)face, (void)place, (void)lod, (void)live, (void)out;
+	return 0;
+#endif
+}
+
 /* Use each lane's direction to select a face and a place on it, then
    sample at LOD. Invalid directions give zero and do not count as reads.
    Return a bit for each lane whose face coordinates fall outside the
@@ -285,38 +303,40 @@ static __attribute__((noinline)) int PORT_W(cube)(struct port_wide_read const *r
 	int __attribute__((aligned(32))) face[PORT_WIDE_LANES];
 	wide_vec index, place[3];
 	wide_ivec valid;
-	int counted, part, lane, odd;
+	int counted, part, lane, odd = 0;
 	PORT_W(lod_cube_place)(direction, &index, &place[0], &place[1], &valid);
 	*(wide_ivec *)face = port_w_whole(index);
 	counted = live & port_w_bits(valid);
-#if PORT_WIDE_LANES == 8
-	/* one face in every lane */
-	if (t->flat && port_w_bits(*(wide_ivec *)face == port_w_splati(face[0])) == PORT_W_ALL &&
-		PORT_W(flat)(r, t->faces[face[0]], place[0], place[1], *lod, counted, out))
+	if (!PORT_W(try_one_face)(r, face, place, lod, counted, out))
 	{
-		odd = 0;
-		goto read;
+		for (lane = 0; lane < PORT_WIDE_LANES; lane++)
+			base[lane] = t->faces[face[lane]];
+		odd = PORT_W(sample)(r, base, place, lod, counted, out);
 	}
-#endif
-	for (lane = 0; lane < PORT_WIDE_LANES; lane++)
-		base[lane] = t->faces[face[lane]];
-	odd = PORT_W(sample)(r, base, place, lod, counted, out);
-#if PORT_WIDE_LANES == 8
-read:
-#endif
 	for (part = 0; part < 4; part++)
 		out[part] = (wide_vec)((wide_ivec)out[part] & valid);
 	r->state->counts->cube_lookups += (unsigned long)__builtin_popcount((unsigned)counted);
 	return odd;
 }
 
-/* Count minified reads and reads past level 0 as port_lookup_lod does. */
+/* Count live lanes with LOD above 0 and above 0.25, as port_lookup_lod does.
+   The first count measures minification. The second excludes 0.25, which
+   can mean minification at level 0 alone. Linear mip filtering can still
+   blend in level 1 at a positive LOD of 0.25 or less. */
 PORT_W_INLINE void PORT_W(count_lod)(struct port_pixel_state const *state, wide_vec lod, int live)
 {
 	state->counts->lookups_minified += (unsigned long)__builtin_popcount((unsigned)(live &
 		port_w_bits(lod > port_w_splat(0.0f))));
 	state->counts->lookups_past_level0 += (unsigned long)__builtin_popcount((unsigned)(live &
 		port_w_bits(lod > port_w_splat(0.25f))));
+}
+
+/* Give each lane the texture's own levels. */
+PORT_W_INLINE void PORT_W(base_levels)(struct port_plan_texture const *t, struct port_plan_level const *base[PORT_WIDE_LANES])
+{
+	int lane;
+	for (lane = 0; lane < PORT_WIDE_LANES; lane++)
+		base[lane] = t->level;
 }
 
 /* Average each lane's samples of a flat texture. HOW holds the count
@@ -333,13 +353,12 @@ static __attribute__((noinline)) int PORT_W(spread)(struct port_wide_read const 
 	struct port_plan_level const *base[PORT_WIDE_LANES];
 	wide_ivec count = (wide_ivec)how[0], on = port_w_splati(-1);
 	wide_vec read[4], sum[4], at[3], over;
-	int part, lane, i, odd = 0;
+	int part, i, odd = 0;
 #if PORT_WIDE_LANES == 8
 	if (t->flat && t->together && PORT_W(flat_spread)(r, place, lod, how, live, out))
 		return 0;
 #endif
-	for (lane = 0; lane < PORT_WIDE_LANES; lane++)
-		base[lane] = t->level;
+	PORT_W(base_levels)(t, base);
 	for (part = 0; part < 4; part++)
 		sum[part] = port_w_splat(0.0f);
 	for (i = 0; i < (int)t->most; i++)
@@ -366,12 +385,11 @@ static __attribute__((noinline)) int PORT_W(spread)(struct port_wide_read const 
 	return odd;
 }
 
-/* Load two adjacent texels per lane at byte offsets PLACE from BITS.
-   Return the first texels in one vector and the second texels in another. */
-PORT_W_INLINE void PORT_W(beside_two)(BYTE const *bits, int const place[PORT_WIDE_LANES], wide_ivec out[2])
+/* Load two adjacent texels per lane into separate vectors for the first and second texels.
+   These rows lack the padding that PORT_W(load_pairs) needs for four-word loads. */
+PORT_W_INLINE void PORT_W(load_pairs_at)(__m64 const *const pairs[PORT_WIDE_LANES], wide_ivec out[2])
 {
-#define PORT_W_TWO(lane) _mm_loadh_pi(_mm_loadl_pi(_mm_setzero_ps(), (__m64 const *)(void const *)(bits + place[lane])), \
-	(__m64 const *)(void const *)(bits + place[lane + 1]))
+#define PORT_W_TWO(lane) _mm_loadh_pi(_mm_loadl_pi(_mm_setzero_ps(), pairs[lane]), pairs[lane + 1])
 #if PORT_WIDE_LANES == 8
 	__m256 p = PORT_M(insertf128_ps)(PORT_M(castps128_ps256)(PORT_W_TWO(0)), PORT_W_TWO(4), 1);
 	__m256 q = PORT_M(insertf128_ps)(PORT_M(castps128_ps256)(PORT_W_TWO(2)), PORT_W_TWO(6), 1);
@@ -385,18 +403,25 @@ PORT_W_INLINE void PORT_W(beside_two)(BYTE const *bits, int const place[PORT_WID
 #undef PORT_W_TWO
 }
 
-/* Return 1 where the depth passes port_shadow_test's comparison and 0 elsewhere. */
+/* Shadow maps give offsets in bytes, including each row's pitch. */
+PORT_W_INLINE void PORT_W(beside_two)(BYTE const *bits, int const place[PORT_WIDE_LANES], wide_ivec out[2])
+{
+	__m64 const *pairs[PORT_WIDE_LANES];
+#pragma clang loop unroll(full)
+	for (int lane = 0; lane < PORT_WIDE_LANES; lane++)
+		pairs[lane] = (__m64 const *)(void const *)(bits + place[lane]);
+	PORT_W(load_pairs_at)(pairs, out);
+}
+
+/* Return 1 where the depth passes port_shadow_test's comparison and 0 elsewhere.
+   Each lane of WORDS holds its depth in the top 24 bits, above the stencil byte. */
 PORT_W_INLINE wide_vec PORT_W(compare)(DWORD function, wide_ivec words, wide_vec reference)
 {
-#if PORT_WIDE_LANES == 8
-	wide_vec depth = (wide_vec)PORT_M(cvtepi32_ps)(PORT_M(srli_epi32)((__m256i)words, 8));
-#else
-	wide_vec depth = (wide_vec)_mm_cvtepi32_ps(_mm_srli_epi32((__m128i)words, 8));
-#endif
+	wide_vec depth = port_w_float(port_w_down(words, 8));
 	wide_ivec holds = { 0 };
 	switch (function)
 	{
-	case 0x201: holds = depth < reference; break;   /* less */
+	case PORT_SHADER_COMPARE_LESS: holds = depth < reference; break;
 	case D3DCMP_EQUAL: holds = depth == reference; break;
 	case D3DCMP_LESSEQUAL: holds = depth <= reference; break;
 	case D3DCMP_GREATER: holds = depth > reference; break;
@@ -422,7 +447,9 @@ struct PORT_W(shadow_filter)
 };
 
 /* Project the coordinates and find the first texel and filter weights in each lane.
-   A zero q puts the lane out of range. port_sample_shadow then uses the original coordinates. */
+   Set a bit in F->odd for each lane out of range: a coordinate in texels lies 2^23
+   or further from 0, or is a NaN. A zero q puts the lane out of range.
+   port_sample_shadow then uses the original coordinates. */
 PORT_W_INLINE void PORT_W(project_shadow)(struct port_plan_texture const *t, struct port_sampler const *s,
 	struct PORT_W(shadow_input) const *in, struct PORT_W(shadow_filter) *f)
 {
@@ -459,7 +486,9 @@ PORT_W_INLINE void PORT_W(project_shadow)(struct port_plan_texture const *t, str
 
 /* Compare two adjacent depths per row and select the four results for filtering.
    At a clamped edge either texel can stand for both. At the last column
-   the first requested texel is the second one loaded. */
+   the first requested texel is the second one loaded.
+   Add a bit to F->odd for each lane that filters and whose second column is
+   neither of the two loaded, as where it wraps to the other side. */
 PORT_W_INLINE void PORT_W(compare_shadow_texels)(struct port_sampler const *s, DWORD function,
 	struct PORT_W(shadow_filter) *f, wide_vec c[4])
 {
@@ -490,26 +519,31 @@ PORT_W_INLINE void PORT_W(compare_shadow_texels)(struct port_sampler const *s, D
 	}
 }
 
-/* Substitute the border colour for texels beyond the map and filter each distinct component, red first. */
+/* Substitute the border color for texels beyond the map and reuse the filtered result for equal adjacent components. */
 PORT_W_INLINE void PORT_W(apply_shadow_border)(struct port_sampler const *s, struct PORT_W(shadow_filter) const *f,
 	wide_vec const c[4], wide_vec out[4])
 {
 	wide_ivec on_u = port_w_splati(-(s->address_u == D3DTADDRESS_BORDER));
 	wide_ivec on_v = port_w_splati(-(s->address_v == D3DTADDRESS_BORDER)), x[2], y[2];
+	unsigned previous = 0;
 	int part, texel;
 	x[0] = ((f->i < 0) | (f->i > f->last_x)) & on_u;
 	x[1] = ((f->i + 1 < 0) | (f->i + 1 > f->last_x)) & on_u;
 	y[0] = ((f->j < 0) | (f->j > f->last_y)) & on_v;
 	y[1] = ((f->j + 1 < 0) | (f->j + 1 > f->last_y)) & on_v;
-	for (part = 0; part < 4 && port_w_bits(x[0] | x[1] | y[0] | y[1]); part++)
+	if (!port_w_bits(x[0] | x[1] | y[0] | y[1]))
+		return;
+	for (part = 0; part < 4; part++)
 	{
 		unsigned number = s->border >> (part == 3 ? 24 : 16 - 8 * part) & 0xff;
-		wide_vec border = port_w_splat(port_over_255[number]), d[4];
-		if (part && number == (s->border >> (part == 3 ? 0 : 24 - 8 * part) & 0xff))
+		wide_vec border, d[4];
+		if (part && number == previous)
 		{
 			out[part] = out[part - 1];
 			continue;
 		}
+		previous = number;
+		border = port_w_splat(port_over_255[number]);
 		for (texel = 0; texel < 4; texel++)
 			d[texel] = port_w_select(x[texel & 1] | y[texel >> 1], border, c[texel]);
 		out[part] = PORT_W(filter_channel)(d[0], d[1], d[2], d[3], f->a, f->b);

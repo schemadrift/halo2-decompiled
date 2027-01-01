@@ -1,14 +1,17 @@
-/* port/checks/undefined.c: the undefined-behaviour checker of a Windows program (states.py --checked --windows).
+/* port/checks/undefined.c: the undefined-behaviour checker of a Windows program (states.py --checked --windows,
+   and menus.py --windows).
 
    The compiler comes with the checker's library for the host's programs, and with none for a 32-bit Windows one. In its
    smallest form the checker needs no library: the compiler calls a function for each kind of finding and tells it
    nothing, so all that is known is the place of the call. Those functions are here. Each place is written once, a line
    with its kind and its address, to the file that HALO2_PORT_CHECKS_REPORTS names (unset: the standard error), and the
-   program goes on. run.py finds the function at each address in the program's map.
+   program goes on. reports.py finds the function at each address in the program's map.
 
    And there is one look at the memory that the port's own files take from the C library: host/states.cpp asks after each
    tick whether something was written past the end of a block. Under Wine with its heap's warnings on (WINEDEBUG=warn+heap)
-   each block has marked bytes behind it, and Wine's own line names the block.
+   each block has marked bytes after it, and Wine's own line names the block.
+
+   test_minimal in command_test.py builds this file into a Linux program. The branch without _WIN32 is for that.
 
    In a program built without PORT_CHECKS_MINIMAL this file is empty. */
 
@@ -45,7 +48,8 @@ static uintptr_t port_checks_seen[PORT_CHECKS_MOST];
 static int port_checks_count;
 static volatile int port_checks_held;
 
-/* whether this place is a new one; a full table takes no more */
+/* Notes a place and returns 1 the first time it comes, and 0 after that. A full table takes no more: a new place then
+   gives 0 too, and is not reported. */
 UNCHECKED static int port_checks_new_place(uintptr_t place)
 {
 	int i, is_new;

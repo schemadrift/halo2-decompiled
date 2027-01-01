@@ -5,9 +5,8 @@ import struct
 import pytest
 
 pytest.importorskip('unicorn')
-from unicorn import UC_HOOK_CODE
 from unicorn.x86_const import UC_X86_REG_EAX, UC_X86_REG_ECX, UC_X86_REG_ESP, UC_X86_REG_EIP
-from test_solver_rows import HEAP, STOP, solver_images  # noqa: F401
+from test_solver_rows import HEAP, STOP, code_hooks, solver_images  # noqa: F401
 from test_solver_validation import address, execute
 
 SCRATCH, ALLOCATOR, TABLE = HEAP + 0x1000, HEAP + 0x1100, HEAP + 0x1180
@@ -63,8 +62,8 @@ def make_case(seed):
 
 def run_workspace(uc, entry, solver, globals_, seed, data, args):
     uc.mem_write(HEAP, bytes(data))
-    for name, value in [('g_484b38', SCRATCH), ('g_havok_memory_allocator', ALLOCATOR),
-                        ('g_havok_timing_buffer_cursor', TIMERS), ('g_havok_timing_buffer_limit', TIMERS + (16 if seed & 2 else 0))]:
+    for name, value in [('g_484b38', SCRATCH), ('g_physlib_memory_allocator', ALLOCATOR),
+                        ('g_physlib_timing_buffer_cursor', TIMERS), ('g_physlib_timing_buffer_limit', TIMERS + (16 if seed & 2 else 0))]:
         uc.mem_write(globals_[name], struct.pack('<I', value))
     calls = []
 
@@ -116,15 +115,13 @@ def run_workspace(uc, entry, solver, globals_, seed, data, args):
         machine.reg_write(UC_X86_REG_ESP, sp + cleanup)
         machine.reg_write(UC_X86_REG_EIP, ret)
 
-    hooks = [uc.hook_add(UC_HOOK_CODE, hook, begin=a, end=a)
-             for a in (ALLOCATE, RELEASE, EXPORT, IMPORT, BUILD, solver)]
-    try: execute(uc, entry, args)
-    finally:
-        for handle in hooks: uc.hook_del(handle)
+    targets = (ALLOCATE, RELEASE, EXPORT, IMPORT, BUILD, solver)
+    with code_hooks(uc, [(target, hook) for target in targets]):
+        execute(uc, entry, args)
     actual = bytearray(uc.mem_read(HEAP, 65536))
-    timer_cursor = words(uc, globals_['g_havok_timing_buffer_cursor'], 1)[0]
+    timer_cursor = words(uc, globals_['g_physlib_timing_buffer_cursor'], 1)[0]
     if seed & 2:
-        assert words(uc, TIMERS, 1)[0] == globals_['g_havok_solver_jacobian_count_label']
+        assert words(uc, TIMERS, 1)[0] == globals_['g_physlib_solver_jacobian_count_label']
         put(actual, TIMERS, 'I', 0x4153f4)
     assert uc.mem_read(SCRATCH + 16, 1) == b'\0'
     return actual, calls, timer_cursor
@@ -132,11 +129,11 @@ def run_workspace(uc, entry, solver, globals_, seed, data, args):
 
 def test_solver_workspace_against_retail(solver_images):
     retail, compiled, symbols = solver_images
-    globals_ = {'g_484b38': 0x484b38, 'g_havok_memory_allocator': 0x480118, 'g_havok_timing_buffer_cursor': 0x480154,
-                'g_havok_timing_buffer_limit': 0x480158, 'g_havok_solver_jacobian_count_label': 0x4153f4}
+    globals_ = {'g_484b38': 0x484b38, 'g_physlib_memory_allocator': 0x480118, 'g_physlib_timing_buffer_cursor': 0x480154,
+                'g_physlib_timing_buffer_limit': 0x480158, 'g_physlib_solver_jacobian_count_label': 0x4153f4}
     mapped = {name: address(symbols, name) for name in globals_}
-    entry = address(symbols, 'havok_island_solve_constraints')
-    solver = address(symbols, 'havok_solver_execute_constraints')
+    entry = address(symbols, 'physlib_island_solve_constraints')
+    solver = address(symbols, 'physlib_solver_execute_constraints')
     for seed in range(324):
         data, args = make_case(seed)
         expected = run_workspace(retail, 0x31c100, 0x31c940, globals_, seed, data, args)
@@ -146,11 +143,11 @@ def test_solver_workspace_against_retail(solver_images):
                                                in enumerate(zip(actual[0], expected[0])) if a != b][:20])
 
 
-def test_kind_object_factory_against_retail(solver_images):
+def test_shared_deactivator_factory_against_retail(solver_images):
     retail, compiled, symbols = solver_images
-    entry = address(symbols, 'havok_deactivator_create_no_sleep')
-    allocator = address(symbols, 'g_havok_memory_allocator')
-    tables = {s.va for s in symbols.symbols if s.name == '??_7kind_object_3192b0@@6B@'}
+    entry = address(symbols, 'physlib_deactivator_create_no_sleep')
+    allocator = address(symbols, 'g_physlib_memory_allocator')
+    tables = {s.va for s in symbols.symbols if s.name == '??_7c_physlib_shared_deactivator@@6B@'}
     assert len(tables) == 1
     table = tables.pop()
     for seed in range(64):
@@ -173,9 +170,8 @@ def test_kind_object_factory_against_retail(solver_images):
                 machine.reg_write(UC_X86_REG_ESP, sp + 12)
                 machine.reg_write(UC_X86_REG_EIP, ret)
 
-            handle = uc.hook_add(UC_HOOK_CODE, hook, begin=ALLOCATE, end=ALLOCATE)
-            try: result = execute(uc, function)
-            finally: uc.hook_del(handle)
+            with code_hooks(uc, [(ALLOCATE, hook)]):
+                result = execute(uc, function)
             assert result == BUFFER and calls == [(8, 0x26)]
             assert words(uc, BUFFER, 1)[0] == vtable
             actual = bytearray(uc.mem_read(HEAP, 65536))

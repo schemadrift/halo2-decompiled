@@ -86,7 +86,9 @@ static inline __attribute__((always_inline)) uint32_t port_shader_constant(struc
 	return ids[i];
 }
 
-/* Compare bit patterns so positive and negative zero have distinct IDs. */
+/* Return the ID of a float constant, which is made once. The bits are compared, so that 0 and -0 are two constants. A new one
+   that the full table has no room for gives 0. Where only the instructions run out of room, the module fails too, but the ID
+   is given all the same. */
 uint32_t port_const_f(struct port_spirv *s, float value)
 {
 	uint32_t bits;
@@ -95,12 +97,13 @@ uint32_t port_const_f(struct port_spirv *s, float value)
 		&s->constants, PORT_SHADER_FLOATS);
 }
 
-/* a 32-bit signed integer constant (made once); those from 0 to PORT_U_VECTORS_ROOM - 1, the uniform block's vectors
-   among them, are found by their value */
-uint32_t port_const_index(struct port_spirv *s, int value)
+/* Return the ID of a 32-bit signed integer constant, which is made once. Use this for small numbers.
+   Each from 0 to PORT_U_VECTORS_ROOM - 1, the uniform block's vectors among them, has a place of its own
+   and takes no room in port_const_bits's table. Any other value goes to port_const_bits. */
+uint32_t port_const_int(struct port_spirv *s, int value)
 {
 	if (value < 0 || value >= PORT_U_VECTORS_ROOM)
-		return port_const_i(s, (uint32_t)value);
+		return port_const_bits(s, (uint32_t)value);
 	if (!s->int_ids[value])
 	{
 		s->int_ids[value] = port_new_id(s);
@@ -109,8 +112,10 @@ uint32_t port_const_index(struct port_spirv *s, int value)
 	return s->int_ids[value];
 }
 
-/* a 32-bit integer constant (made once here, apart from port_const_index's table) */
-uint32_t port_const_i(struct port_spirv *s, uint32_t value)
+/* Return the ID of a 32-bit integer constant, which is made once in a table of PORT_SHADER_INTS values.
+   Use this for large numbers and bit patterns. A small number asked for here is a second constant, apart from
+   port_const_int's. A new value that the full table has no room for gives 0 and fails the module. */
+uint32_t port_const_bits(struct port_spirv *s, uint32_t value)
 {
 	return port_shader_constant(s, s->t_int, value, s->int_values, s->int_value_ids, &s->ints, PORT_SHADER_INTS);
 }
@@ -186,7 +191,8 @@ uint32_t port_discard_if(struct port_spirv *s, uint32_t condition)
 
    A card's division may be off by 2.5 units in the last place, and its square root by more.
    Even one step can change a depth equality test or select the next texel.
-   The exact shaders correct the card's initial result with integer arithmetic. */
+   The exact shaders and the lighter shader's depth conversion correct the card's result with integers.
+   By default they skip correction on devices known to divide exactly. */
 
 /* whether the host device's own quotients are the nearest ones (graphics_shader.h) */
 static int port_shader_divides;
@@ -196,30 +202,38 @@ void port_shader_divider(int exact)
 	port_shader_divides = exact != 0;
 }
 
-/* HALO2_PORT_VULKAN_DIVISION, for tests: how the exact fragment shaders divide. All but the first take the exact steps,
-   also where the device is known to need none */
+/* HALO2_PORT_VULKAN_DIVISION controls rounding tests where a fragment shader needs exact division.
+   All three named settings force correction of reciprocals and square roots,
+   even on a device that needs no correction. The simulated error adds one step
+   to the card's result when the input's low bit is set. */
 enum
 {
-	PORT_DIVISION_NEEDED,           /* unset or anything else: as the device needs it */
-	PORT_DIVISION_RECIPROCAL,       /* reciprocal: the first quotient is a card's reciprocal's (port_card_inverse) */
-	PORT_DIVISION_RECIPROCAL_SOME,  /* reciprocal-some: only in the shapes with an alpha test, as two programs of one
-	                                   card may divide in two ways */
-	PORT_DIVISION_CARD              /* card: the first quotient is the device's own */
+	PORT_DIVISION_NEEDED,           /* Unset or any other value uses the device's usual setting. */
+	PORT_DIVISION_RECIPROCAL,       /* reciprocal simulates the error in every shape. */
+	PORT_DIVISION_RECIPROCAL_SOME,  /* reciprocal-some simulates it only in shapes with an alpha test.
+	                                   Two programs on the same card may divide differently. */
+	PORT_DIVISION_CARD              /* card uses the device's result without a simulated error. */
 };
 static int port_division = -1;      /* not read yet */
 
-void port_shader_division_of(struct port_shader_key const *key, struct port_spirv *s)
+/* Set whether this shader corrects the card's reciprocals and square roots.
+   Tests can also request a simulated rounding error. */
+void port_shader_set_division(struct port_shader_key const *key, struct port_spirv *s)
 {
-	if (port_division < 0)
+	/* Several workers can build the first shapes together. They all read the
+	   same setting and publish only this number. */
+	int mode = __atomic_load_n(&port_division, __ATOMIC_RELAXED);
+	if (mode < 0)
 	{
 		char const *v = getenv("HALO2_PORT_VULKAN_DIVISION");
-		port_division = !v ? PORT_DIVISION_NEEDED : !strcmp(v, "reciprocal") ? PORT_DIVISION_RECIPROCAL :
+		mode = !v ? PORT_DIVISION_NEEDED : !strcmp(v, "reciprocal") ? PORT_DIVISION_RECIPROCAL :
 			!strcmp(v, "reciprocal-some") ? PORT_DIVISION_RECIPROCAL_SOME : !strcmp(v, "card") ? PORT_DIVISION_CARD :
 			PORT_DIVISION_NEEDED;
+		__atomic_store_n(&port_division, mode, __ATOMIC_RELAXED);
 	}
-	s->simulate_rounding_error = port_division == PORT_DIVISION_RECIPROCAL ||
-		(port_division == PORT_DIVISION_RECIPROCAL_SOME && key->alpha_function != 0);
-	s->steps = port_division != PORT_DIVISION_NEEDED || !port_shader_divides;
+	s->simulate_rounding_error = mode == PORT_DIVISION_RECIPROCAL ||
+		(mode == PORT_DIVISION_RECIPROCAL_SOME && key->alpha_function != 0);
+	s->corrects_rounding = mode != PORT_DIVISION_NEEDED || !port_shader_divides;
 }
 
 /* Simulate a card's rounding error for tests by adding the input's low bit to the result's bits. */
@@ -229,7 +243,7 @@ static uint32_t port_shader_test_error(struct port_spirv *s, uint32_t input, uin
 	if (!s->simulate_rounding_error)
 		return result;
 	bits = port_unary(s, OP_BITCAST, s->t_int, result);
-	low = port_binary_int(s, OP_BITWISE_AND, port_unary(s, OP_BITCAST, s->t_int, input), port_const_index(s, 1));
+	low = port_binary_int(s, OP_BITWISE_AND, port_unary(s, OP_BITCAST, s->t_int, input), port_const_int(s, 1));
 	return port_unary(s, OP_BITCAST, s->t_float, port_binary_int(s, OP_IADD, bits, low));
 }
 
@@ -258,15 +272,15 @@ static uint32_t port_card_inverse(struct port_spirv *s, uint32_t b)
 static uint32_t port_nearest_inverse(struct port_spirv *s, uint32_t b)
 {
 	uint32_t near = port_card_inverse(s, b);
-	uint32_t bits = port_unary(s, OP_BITCAST, s->t_int, b), low = port_const_i(s, 0x7fffff),
-		hidden = port_const_i(s, 0x800000);
+	uint32_t bits = port_unary(s, OP_BITCAST, s->t_int, b), low = port_const_bits(s, 0x7fffff),
+		hidden = port_const_bits(s, 0x800000);
 	/* the number and the first quotient without their signs */
-	uint32_t size = port_binary_int(s, OP_BITWISE_AND, bits, port_const_i(s, 0x7fffffff));
+	uint32_t size = port_binary_int(s, OP_BITWISE_AND, bits, port_const_bits(s, 0x7fffffff));
 	uint32_t first = port_binary_int(s, OP_BITWISE_AND, port_unary(s, OP_BITCAST, s->t_int, near),
-		port_const_i(s, 0x7fffffff));
+		port_const_bits(s, 0x7fffffff));
 	/* the inverse's exponent in its place, from the bits of 2 to the 127 less the number's */
-	uint32_t start = port_binary_int(s, OP_BITWISE_AND, port_binary_int(s, OP_ISUB, port_const_i(s, 0x7f000000), size),
-		port_const_i(s, 0x7f800000));
+	uint32_t start = port_binary_int(s, OP_BITWISE_AND, port_binary_int(s, OP_ISUB, port_const_bits(s, 0x7f000000), size),
+		port_const_bits(s, 0x7f800000));
 	uint32_t from = port_new_id(s), m = port_binary_int(s, OP_BITWISE_OR,
 		port_binary_int(s, OP_BITWISE_AND, size, low), hidden);
 	uint32_t steps, rest, made, can_correct;
@@ -276,28 +290,28 @@ static uint32_t port_nearest_inverse(struct port_spirv *s, uint32_t b)
 		port_binary_int(s, OP_BITWISE_OR, start, low));
 	steps = port_binary_int(s, OP_BITWISE_OR, port_binary_int(s, OP_BITWISE_AND, from, low), hidden);
 	/* Double the remainder. Add m for rounding and 8*m to start the search four steps below the estimate. */
-	rest = port_binary_int(s, OP_ISUB, port_binary_int(s, OP_IMUL, m, port_const_index(s, 9)),
+	rest = port_binary_int(s, OP_ISUB, port_binary_int(s, OP_IMUL, m, port_const_int(s, 9)),
 		port_binary_int(s, OP_IMUL, steps, port_binary_int(s, OP_IADD, m, m)));
 	/* Each step costs 2*m of the doubled remainder. A carry out of the significand increments the exponent. */
-	made = port_binary_int(s, OP_ISUB, from, port_const_index(s, 4));
+	made = port_binary_int(s, OP_ISUB, from, port_const_int(s, 4));
 	for (k = 2; k >= 0; k--)
 	{
 		uint32_t less = port_binary_int(s, OP_ISUB, rest,
-			port_binary_int(s, OP_SHIFT_LEFT_LOGICAL, m, port_const_index(s, k + 1)));
-		uint32_t fits = port_relation(s, OP_SGREATEREQUAL, less, port_const_index(s, 0));
+			port_binary_int(s, OP_SHIFT_LEFT_LOGICAL, m, port_const_int(s, k + 1)));
+		uint32_t fits = port_relation(s, OP_SGREATEREQUAL, less, port_const_int(s, 0));
 		if (k)
 			rest = port_select_int(s, fits, less, rest);
-		made = port_select_int(s, fits, port_binary_int(s, OP_IADD, made, port_const_index(s, 1 << k)), made);
+		made = port_select_int(s, fits, port_binary_int(s, OP_IADD, made, port_const_int(s, 1 << k)), made);
 	}
 	/* the number's sign */
 	made = port_binary_int(s, OP_BITWISE_OR, made,
-		port_binary_int(s, OP_BITWISE_AND, bits, port_const_i(s, 0x80000000u)));
+		port_binary_int(s, OP_BITWISE_AND, bits, port_const_bits(s, 0x80000000u)));
 	/* only where the number's exponent is 1 to 252 (one compare without a sign), and the first quotient at most 8 steps
 	   outside its range */
-	can_correct = port_relation(s, OP_ULESS, port_binary_int(s, OP_ISUB, size, hidden), port_const_i(s, 0x7e000000));
+	can_correct = port_relation(s, OP_ULESS, port_binary_int(s, OP_ISUB, size, hidden), port_const_bits(s, 0x7e000000));
 	can_correct = port_binary_bool(s, OP_AND, can_correct,
 		port_relation(s, OP_ULESS, port_binary_int(s, OP_IADD, port_binary_int(s, OP_ISUB, first, from),
-		port_const_index(s, 8)), port_const_index(s, 17)));
+		port_const_int(s, 8)), port_const_int(s, 17)));
 	return port_select(s, can_correct, port_unary(s, OP_BITCAST, s->t_float, made), near);
 }
 
@@ -305,10 +319,11 @@ static uint32_t port_nearest_inverse(struct port_spirv *s, uint32_t b)
    several values with the same divisor can share this reciprocal. */
 uint32_t port_inverse(struct port_spirv *s, uint32_t b)
 {
-	return s->steps ? port_nearest_inverse(s, b) : port_card_inverse(s, b);
+	return s->corrects_rounding ? port_nearest_inverse(s, b) : port_card_inverse(s, b);
 }
 
-/* Emit the card's square root. The interface permits the reciprocal of the inverse root.
+/* Emit the card's square root. Vulkan lets a card take one over its inverse square root instead,
+   so the result can be further off than a quotient.
    As in port_card_inverse, tests can add a step when the input's lowest bit is set. */
 static uint32_t port_card_root(struct port_spirv *s, uint32_t x)
 {
@@ -328,30 +343,30 @@ static uint32_t port_card_root(struct port_spirv *s, uint32_t x)
 static uint32_t port_nearest_root(struct port_spirv *s, uint32_t x)
 {
 	uint32_t near = port_unary(s, OP_BITCAST, s->t_int, port_card_root(s, x));
-	uint32_t bits = port_unary(s, OP_BITCAST, s->t_int, x), low = port_const_i(s, 0x7fffff),
-		hidden = port_const_i(s, 0x800000);
-	uint32_t e = port_binary_int(s, OP_SHIFT_RIGHT_LOGICAL, bits, port_const_index(s, 23));
+	uint32_t bits = port_unary(s, OP_BITCAST, s->t_int, x), low = port_const_bits(s, 0x7fffff),
+		hidden = port_const_bits(s, 0x800000);
+	uint32_t e = port_binary_int(s, OP_SHIFT_RIGHT_LOGICAL, bits, port_const_int(s, 23));
 	/* the root's exponent in its place */
 	uint32_t start = port_binary_int(s, OP_SHIFT_LEFT_LOGICAL, port_binary_int(s, OP_SHIFT_RIGHT_LOGICAL,
-		port_binary_int(s, OP_IADD, e, port_const_i(s, 127)), port_const_index(s, 1)), port_const_index(s, 23));
+		port_binary_int(s, OP_IADD, e, port_const_bits(s, 127)), port_const_int(s, 1)), port_const_int(s, 23));
 	/* X's low 32 bits */
 	uint32_t radicand_low = port_binary_int(s, OP_SHIFT_LEFT_LOGICAL,
 		port_binary_int(s, OP_BITWISE_OR, port_binary_int(s, OP_BITWISE_AND, bits, low), hidden),
-		port_binary_int(s, OP_ISUB, port_const_index(s, 24),
-		port_binary_int(s, OP_BITWISE_AND, e, port_const_index(s, 1))));
+		port_binary_int(s, OP_ISUB, port_const_int(s, 24),
+		port_binary_int(s, OP_BITWISE_AND, e, port_const_int(s, 1))));
 	uint32_t from = port_new_id(s), steps;
 	int k;
 	/* the card's root held within that exponent, and its 24 bits less 16 steps */
 	PORT_OP(s, &s->code, OP_EXT, s->t_int, from, s->glsl, GLSL_SCLAMP, near, start,
 		port_binary_int(s, OP_BITWISE_OR, start, low));
 	steps = port_binary_int(s, OP_ISUB, port_binary_int(s, OP_IADD, port_binary_int(s, OP_ISUB, from, start), hidden),
-		port_const_index(s, 16));
+		port_const_int(s, 16));
 	for (k = 4; k >= 0; k--)
 	{
-		uint32_t t = port_binary_int(s, OP_IADD, steps, port_const_index(s, 1 << k));
+		uint32_t t = port_binary_int(s, OP_IADD, steps, port_const_int(s, 1 << k));
 		uint32_t left = port_binary_int(s, OP_ISUB, radicand_low,
-			port_binary_int(s, OP_IMUL, t, port_binary_int(s, OP_ISUB, t, port_const_index(s, 1))));
-		steps = port_select_int(s, port_relation(s, OP_SLESS, port_const_index(s, 0), left), t, steps);
+			port_binary_int(s, OP_IMUL, t, port_binary_int(s, OP_ISUB, t, port_const_int(s, 1))));
+		steps = port_select_int(s, port_relation(s, OP_SLESS, port_const_int(s, 0), left), t, steps);
 	}
 	return port_unary(s, OP_BITCAST, s->t_float,
 		port_binary_int(s, OP_IADD, start, port_binary_int(s, OP_ISUB, steps, hidden)));
@@ -360,7 +375,7 @@ static uint32_t port_nearest_root(struct port_spirv *s, uint32_t x)
 /* a square root, corrected when requested, as port_inverse is */
 uint32_t port_root(struct port_spirv *s, uint32_t x)
 {
-	return s->steps ? port_nearest_root(s, x) : port_card_root(s, x);
+	return s->corrects_rounding ? port_nearest_root(s, x) : port_card_root(s, x);
 }
 
 /* Divides k by a constant using its two-part reciprocal (graphics_shader.h's PORT_OVER_ pairs).
@@ -390,24 +405,24 @@ uint32_t port_to_whole(struct port_spirv *s, uint32_t x)
 {
 	uint32_t bits, e, m, up, down, magnitude, signed_value, out_of_range, unshifted;
 	bits = port_unary(s, OP_BITCAST, s->t_int, x);
-	e = port_binary_int(s, OP_BITWISE_AND, port_binary_int(s, OP_SHIFT_RIGHT_LOGICAL, bits, port_const_index(s, 23)),
-		port_const_i(s, 0xff));
-	m = port_binary_int(s, OP_BITWISE_OR, port_binary_int(s, OP_BITWISE_AND, bits, port_const_i(s, 0x7fffff)),
-		port_const_i(s, 0x800000));
-	unshifted = port_const_i(s, PORT_UNSHIFTED_EXPONENT);
+	e = port_binary_int(s, OP_BITWISE_AND, port_binary_int(s, OP_SHIFT_RIGHT_LOGICAL, bits, port_const_int(s, 23)),
+		port_const_bits(s, 0xff));
+	m = port_binary_int(s, OP_BITWISE_OR, port_binary_int(s, OP_BITWISE_AND, bits, port_const_bits(s, 0x7fffff)),
+		port_const_bits(s, 0x800000));
+	unshifted = port_const_bits(s, PORT_UNSHIFTED_EXPONENT);
 	up = port_binary_int(s, OP_SHIFT_LEFT_LOGICAL, m,
 		port_binary_int(s, OP_BITWISE_AND, port_binary_int(s, OP_ISUB, e, unshifted),
-		port_const_index(s, 7)));
+		port_const_int(s, 7)));
 	down = port_binary_int(s, OP_SHIFT_RIGHT_LOGICAL, m,
 		port_binary_int(s, OP_BITWISE_AND, port_binary_int(s, OP_ISUB, unshifted, e),
-		port_const_index(s, 31)));
+		port_const_int(s, 31)));
 	magnitude = port_select_int(s, port_relation(s, OP_SGREATEREQUAL, e, unshifted), up, down);
-	magnitude = port_select_int(s, port_relation(s, OP_SLESS, e, port_const_i(s, PORT_FLOAT_EXPONENT_BIAS)),
-		port_const_index(s, 0), magnitude);
-	signed_value = port_select_int(s, port_relation(s, OP_SLESS, bits, port_const_index(s, 0)),
-		port_binary_int(s, OP_ISUB, port_const_index(s, 0), magnitude), magnitude);
-	out_of_range = port_relation(s, OP_SGREATEREQUAL, e, port_const_i(s, PORT_SIGN_EXPONENT));
-	return port_select_int(s, out_of_range, port_const_i(s, 0x80000000u), signed_value);
+	magnitude = port_select_int(s, port_relation(s, OP_SLESS, e, port_const_bits(s, PORT_FLOAT_EXPONENT_BIAS)),
+		port_const_int(s, 0), magnitude);
+	signed_value = port_select_int(s, port_relation(s, OP_SLESS, bits, port_const_int(s, 0)),
+		port_binary_int(s, OP_ISUB, port_const_int(s, 0), magnitude), magnitude);
+	out_of_range = port_relation(s, OP_SGREATEREQUAL, e, port_const_bits(s, PORT_SIGN_EXPONENT));
+	return port_select_int(s, out_of_range, port_const_bits(s, 0x80000000u), signed_value);
 }
 
 /* Converts a whole float from 0 up to but excluding 2^23 to an integer in fewer steps than port_to_whole.
@@ -418,19 +433,19 @@ uint32_t port_to_whole_small(struct port_spirv *s, uint32_t x)
 {
 	return port_binary_int(s, OP_BITWISE_AND,
 		port_unary(s, OP_BITCAST, s->t_int, port_add(s, x, port_const_f(s, 8388608.0f))),
-		port_const_i(s, 0x7fffff));
+		port_const_bits(s, 0x7fffff));
 }
 
 /* Converts a whole float of magnitude below 2^31 to a signed integer in fewer steps than port_to_whole.
    It converts the high and low halves separately. Adding 1.5 times 2^23 to the high half lets it be negative
    while preserving its bits in the low 16 bits of the sum. */
-uint32_t port_to_whole_far(struct port_spirv *s, uint32_t x)
+uint32_t port_to_whole_in_range(struct port_spirv *s, uint32_t x)
 {
 	uint32_t high, low;
 	high = port_glsl1(s, GLSL_FLOOR, port_mul(s, x, port_const_f(s, 1.0f / 65536.0f)));
 	low = port_sub(s, x, port_mul(s, high, port_const_f(s, 65536.0f)));
 	high = port_unary(s, OP_BITCAST, s->t_int, port_add(s, high, port_const_f(s, 12582912.0f)));
 	low = port_unary(s, OP_BITCAST, s->t_int, port_add(s, low, port_const_f(s, 8388608.0f)));
-	return port_binary_int(s, OP_BITWISE_OR, port_binary_int(s, OP_SHIFT_LEFT_LOGICAL, high, port_const_index(s, 16)),
-		port_binary_int(s, OP_BITWISE_AND, low, port_const_i(s, 0xffff)));
+	return port_binary_int(s, OP_BITWISE_OR, port_binary_int(s, OP_SHIFT_LEFT_LOGICAL, high, port_const_int(s, 16)),
+		port_binary_int(s, OP_BITWISE_AND, low, port_const_bits(s, 0xffff)));
 }

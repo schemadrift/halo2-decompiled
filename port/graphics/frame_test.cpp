@@ -27,7 +27,7 @@ static void *g_device;            /* the game's g_render_device */
 static D3DSurface *g_back;        /* g_frame_buffer_surfaces[0] */
 static D3DSurface *g_depth;       /* g_frame_buffer_depth_surface */
 static D3DSurface *g_front;
-static bool g_drawing;    /* the drawing backend is on, */
+static bool g_drawing;    /* the Vulkan backend is on (the checks call it the drawing backend), */
 static bool g_checking;   /* and with its check, so the memory is kept alongside the image */
 
 /* the test's own copy of the back buffer: what the frame must hold */
@@ -96,12 +96,13 @@ static void clear_whole_picture(void)
 	fill_masked_rectangle(g_expected, 0, 0, 640, 480, 0xffffffffu, 0);
 }
 
-/* render_target_clear's clear of the viewport, in the channels the device's flags name (0x10 red, 0x20 green,
-   0x40 blue, 0x80 alpha) */
+enum { CLEAR_RED = 0x10, CLEAR_GREEN = 0x20, CLEAR_BLUE = 0x40, CLEAR_ALPHA = 0x80 };
+
+/* Clear the viewport and apply the selected channels to the expected color buffer. */
 static void clear_viewport(DWORD x, DWORD y, DWORD width, DWORD height, DWORD flags, DWORD color)
 {
-	DWORD mask = ((flags & 0x10) ? 0x00ff0000u : 0) | ((flags & 0x20) ? 0x0000ff00u : 0) |
-		((flags & 0x40) ? 0x000000ffu : 0) | ((flags & 0x80) ? 0xff000000u : 0);
+	DWORD mask = ((flags & CLEAR_RED) ? 0x00ff0000u : 0) | ((flags & CLEAR_GREEN) ? 0x0000ff00u : 0) |
+		((flags & CLEAR_BLUE) ? 0x000000ffu : 0) | ((flags & CLEAR_ALPHA) ? 0xff000000u : 0);
 	set_viewport(x, y, width, height);
 	D3DDevice_Clear(0, NULL, flags, color, 1.0f, 0);
 	fill_masked_rectangle(g_expected, x, y, width, height, mask, color);
@@ -156,7 +157,7 @@ static bool game_writes_rectangle(long left, long top, long right, long bottom, 
 	return same;
 }
 
-/* back_buffer_swap's end of a frame */
+/* Present the frame as the game's back_buffer_swap does, print its "frame" line and exchange the test's two copies. */
 static void present(void)
 {
 	D3DDevice_SetBackBufferScale(1.0f, 1.0f);
@@ -182,13 +183,20 @@ static bool backend_holds_expected(void)
 	return port_backend_read_back_buffer(g_read, bytes) == bytes && memcmp(g_read, g_expected, bytes) == 0;
 }
 
+/* A surface's memory, as a lock gives it, against a copy. ADDRESS_BITS are set in the address at which it is read. */
+static bool locked_rows_match(D3DSurface *surface, DWORD const *expected, DWORD address_bits)
+{
+	D3DLOCKED_RECT locked;
+	D3DSurface_LockRect(surface, &locked, NULL, 0);
+	bool const same = rows_match((BYTE const *)((DWORD)locked.pBits | address_bits), locked.Pitch, expected);
+	D3DSurface_UnlockRect(surface);
+	return same;
+}
+
 /* the back buffer's memory, as a lock gives it, against the copy */
 static bool memory_holds_expected(void)
 {
-	D3DLOCKED_RECT locked;
-	D3DSurface_LockRect(g_back, &locked, NULL, 0);
-	BYTE *bits = (BYTE *)((DWORD)locked.pBits | PORT_VIDEO_WRITE_COMBINED);
-	return rows_match(bits, locked.Pitch, g_expected);
+	return locked_rows_match(g_back, g_expected, PORT_VIDEO_WRITE_COMBINED);
 }
 
 /* the front buffer's memory, as a lock gives it (any newer pixels from the backend's image
@@ -196,14 +204,10 @@ static bool memory_holds_expected(void)
 static bool shown_holds_expected(void)
 {
 	D3DSurface *front = NULL;
-	D3DLOCKED_RECT locked;
 	D3DDevice_GetBackBuffer(-1, D3DBACKBUFFER_TYPE_MONO, &front);
 	if (!front)
 		return false;
-	D3DSurface_LockRect(front, &locked, NULL, 0);
-	BYTE *bits = (BYTE *)((DWORD)locked.pBits | PORT_VIDEO_WRITE_COMBINED);
-	bool same = rows_match(bits, locked.Pitch, g_shown);
-	D3DSurface_UnlockRect(front);
+	bool const same = locked_rows_match(front, g_shown, PORT_VIDEO_WRITE_COMBINED);
 	D3DResource_Release(front);
 	return same;
 }
@@ -219,9 +223,7 @@ static bool depth_holds_expected(void)
 /* the depth buffer's memory, as a lock gives it, against the copy */
 static bool depth_memory_holds_expected(void)
 {
-	D3DLOCKED_RECT locked;
-	D3DSurface_LockRect(g_depth, &locked, NULL, 0);
-	return rows_match((BYTE *)locked.pBits, locked.Pitch, g_depth_expected);
+	return locked_rows_match(g_depth, g_depth_expected, 0);
 }
 
 struct depth_counts
@@ -249,6 +251,16 @@ static counts read_counts(void)
 	return c;
 }
 
+/* Return true if each active path counted the expected clears. Checking Vulkan runs both paths. */
+template <typename Counts>
+static bool clear_counts_match(Counts const &before, Counts const &after, unsigned long clears)
+{
+	return after.backend_clears == before.backend_clears + (g_drawing ? clears : 0) &&
+		after.software_clears == before.software_clears + (!g_drawing || g_checking ? clears : 0);
+}
+
+enum { X87_53_BITS = 0x200, X87_64_BITS = 0x300, X87_PRECISION_MASK = 0x300 };
+
 /* Sets the x87 precision for color and depth clear tests.
    Use 0x200 for the game's 53 bits and 0x300 for the host's 64 bits.
    Does nothing on ARM, where there is no x87 unit and doubles already have 53 bits of precision. */
@@ -257,7 +269,7 @@ static void x87_precision(unsigned short bits)
 #if defined(__i386__) || defined(__x86_64__)
 	unsigned short word;
 	__asm__ __volatile__("fnstcw %0" : "=m"(word));
-	word = (unsigned short)((word & ~0x300) | bits);
+	word = (unsigned short)((word & ~X87_PRECISION_MASK) | bits);
 	__asm__ __volatile__("fldcw %0" : : "m"(word));
 #else
 	(void)bits;
@@ -291,9 +303,8 @@ static void first_frame(void)
 	clear_viewport(0, 60, 640, 360, CLEAR_COLOR, 0x80204060);
 	counts after = read_counts();
 	TEST_CHECK("frame", "the two clears were done where the backend keeps its pixels (both places with the check)",
-		after.backend_clears == before.backend_clears + (g_drawing ? 2 : 0) &&
-		after.software_clears == before.software_clears + (!g_drawing || g_checking ? 2 : 0));
-	TEST_CHECK("frame", "the clear fills the viewport with the colour word and the rest stays, byte for byte",
+		clear_counts_match(before, after, 2));
+	TEST_CHECK("frame", "the clear fills the viewport with the color word and the rest stays, byte for byte",
 		backend_holds_expected());
 	TEST_CHECK("frame", "render_target_clear_full_screen's clear leaves the caller's viewport", kept.Y == 60 && kept.Height == 360);
 	bool same = game_writes_rectangle(200, 150, 440, 330, 1, true);
@@ -340,24 +351,21 @@ static void third_frame(void)
 	expect_depth_clear(0, 60, 640, 360, CLEAR_DEPTH | CLEAR_STENCIL, 1.0f, 0);
 	counts after = read_counts();
 	depth_counts depth_after = read_depth_counts();
-	TEST_CHECK("frame", "depth and stencil alone (flags 3) leave the colour as it is",
+	TEST_CHECK("frame", "depth and stencil alone (flags 3) leave the color as it is",
 		backend_holds_expected() && after.uncleared == before.uncleared + 1);
 	TEST_CHECK("depth", "and clear the depth buffer's viewport to depth 1 and stencil 0, where the backend keeps it",
-		depth_holds_expected() &&
-		depth_after.backend_clears == depth_before.backend_clears + (g_drawing ? 1 : 0) &&
-		depth_after.software_clears == depth_before.software_clears + (!g_drawing || g_checking ? 1 : 0));
+		depth_holds_expected() && clear_counts_match(depth_before, depth_after, 1));
 	/* render_target_clear translates the game's alpha flag 0x10 to the device's 0x80.
 	   The three clears select alpha, then red, then green and blue, in device flags. */
-	clear_viewport(0, 60, 320, 180, 0x80, 0x00ffffff);
-	clear_viewport(320, 60, 320, 180, 0x10, 0x5a000000 | 0x00a50000);
-	clear_viewport(0, 240, 320, 180, 0x60, 0x00123456);
+	clear_viewport(0, 60, 320, 180, CLEAR_ALPHA, 0x00ffffff);
+	clear_viewport(320, 60, 320, 180, CLEAR_RED, 0x5a000000 | 0x00a50000);
+	clear_viewport(0, 240, 320, 180, CLEAR_GREEN | CLEAR_BLUE, 0x00123456);
 	counts masked = read_counts();
 	/* Vulkan draws into the selected channels without downloading the image.
 	   The software path clears memory, also when checking Vulkan. */
 	TEST_CHECK("frame", "a clear of some channels is drawn on the backend's image with no copy back (in memory too "
 		"with the check), and done in memory on the headless device",
-		masked.software_clears == after.software_clears + (!g_drawing || g_checking ? 3 : 0) &&
-		masked.backend_clears == after.backend_clears + (g_drawing ? 3 : 0) && masked.downloads == after.downloads);
+		clear_counts_match(after, masked, 3) && masked.downloads == after.downloads);
 	bool same = game_writes_rectangle(300, 200, 340, 260, 1, true);
 	TEST_CHECK("frame", "clears of one and two channels change those bytes of each pixel only", same);
 	present();
@@ -371,10 +379,10 @@ static void fourth_frame(void)
 	clear_every_level(16);
 	TEST_CHECK("frame", "256 clears: every byte value of every channel comes back as it went in",
 		backend_holds_expected());
-	x87_precision(0x200);
+	x87_precision(X87_53_BITS);
 	clear_every_level(40);
 	bool same = backend_holds_expected();
-	x87_precision(0x300);
+	x87_precision(X87_64_BITS);
 	TEST_CHECK("frame", "the same at the game's floating-point precision (53 bits)", same);
 	game_writes_rectangle(64, 100, 576, 400, 1, false);
 	present();
@@ -404,11 +412,11 @@ static void fifth_frame(void)
 		clear_depth(i * 2, 300, 2, 8, CLEAR_DEPTH | CLEAR_STENCIL, (float)i / 255.0f, i);
 	TEST_CHECK("depth", "256 clears: every stencil byte and 256 depths come back as the nearest 24-bit step",
 		depth_holds_expected());
-	x87_precision(0x200);
+	x87_precision(X87_53_BITS);
 	for (DWORD i = 0; i < 256; i++)
 		clear_depth(i * 2, 320, 2, 8, CLEAR_DEPTH | CLEAR_STENCIL, 1.0f - (float)i / 300.0f, 255 - i);
 	bool same = depth_holds_expected();
-	x87_precision(0x300);
+	x87_precision(X87_64_BITS);
 	TEST_CHECK("depth", "the same at the game's floating-point precision (53 bits)", same);
 	/* words the game would write into the depth buffer's memory itself
 	   (a lock, as back_buffer_swap reads it): kept, and a later clear
@@ -444,7 +452,7 @@ static void fifth_frame(void)
 	TEST_CHECK("depth", "a clear after the lock keeps what the memory held", depth_holds_expected());
 	D3DDevice_SetRenderTarget(g_back, g_depth);
 	present();
-	TEST_CHECK("frame", "the colour is untouched by the depth clears: the fifth frame is the third (its buffer), "
+	TEST_CHECK("frame", "the color is untouched by the depth clears: the fifth frame is the third (its buffer), "
 		"byte for byte", shown_holds_expected());
 }
 
@@ -485,9 +493,7 @@ static void swizzled_level_as_target(void)
 	TEST_CHECK("frame", "a clear of a swizzled render texture's level (small_render_targets_create's) fills it in the swizzled "
 		"order, a viewport's rectangle the rectangle's own words, none of it counted as not cleared (by the "
 		"drawing backend on its image when it is on)",
-		level && in_order && after.uncleared == before.uncleared &&
-		after.backend_clears == before.backend_clears + (g_drawing ? 2 : 0) &&
-		after.software_clears == before.software_clears + (!g_drawing || g_checking ? 2 : 0));
+		level && in_order && after.uncleared == before.uncleared && clear_counts_match(before, after, 2));
 	/* small_render_targets_dispose releases a render texture's surface and the
 	   texture while the surface may still be the target: a clear
 	   after that must not read the surface that went */
@@ -502,9 +508,11 @@ static void swizzled_level_as_target(void)
 		after.uncleared == before.uncleared + 1 && backend_holds_expected());
 }
 
-/* the game's colour view of the depth buffer as the target (frame_buffers_create's
-   g_frame_buffer_depth_color_surface: the back buffer's words over the depth buffer's data;
-   surface_select_with_viewport's case 3), and a render texture's level */
+/* Check that color clears through the game's view of the depth buffer change its words
+   and leave the back buffer intact. A later depth clear must preserve the stencil bytes.
+   frame_buffers_create makes g_frame_buffer_depth_color_surface from the back buffer's
+   description and the depth buffer's data. surface_select_with_viewport selects it in case 3.
+   Then test a texture level as a render target and present the unchanged back buffer. */
 static void other_targets(void)
 {
 	static D3DSurface view;
@@ -524,10 +532,10 @@ static void other_targets(void)
 		*first == 0x01020304 && *inner == 0xa1b2c3d4 && *last == 0x01020304);
 	TEST_CHECK("frame", "and leaves the back buffer as it was", backend_holds_expected());
 	/* that memory is the depth buffer's: its words are now the
-	   colour view's, and a depth clear after it starts from them */
+	   color view's, and a depth clear after it starts from them */
 	fill_masked_rectangle(g_depth_expected, 0, 0, g_width, g_height, 0xffffffffu, 0x01020304);
 	fill_masked_rectangle(g_depth_expected, 8, 8, 16, 16, 0xffffffffu, 0xa1b2c3d4);
-	TEST_CHECK("depth", "the depth buffer holds what the colour view cleared", depth_holds_expected());
+	TEST_CHECK("depth", "the depth buffer holds what the color view cleared", depth_holds_expected());
 	D3DDevice_SetRenderTarget(&view, g_depth);
 	clear_depth(16, 16, 32, 32, CLEAR_DEPTH, 0.5f, 0);
 	TEST_CHECK("depth", "and a depth clear after it changes the depth part of those words alone",
@@ -661,7 +669,8 @@ static void clear_expected_buffers(void)
 		g_expected[i] = g_shown[i] = g_depth_expected[i] = 0;
 }
 
-/* On a resize, Reset gives the existing surfaces new memory.
+/* Check the clears, the game's writes and the presented frame after Reset makes the buffers 720 x 480.
+   On a resize, Reset gives the existing surfaces new memory.
    The test keeps using g_back and g_depth without fetching them again. */
 static void reset_to_another_size(void)
 {
@@ -683,7 +692,8 @@ static void reset_to_another_size(void)
 		backend_holds_expected() && memory_holds_expected());
 }
 
-/* the game creates two devices, one after the other */
+/* Check that a second device clears and presents after the first is released.
+   The game creates two devices, one after the other. */
 static void a_second_device(void)
 {
 	D3DPRESENT_PARAMETERS parameters = present_parameters(720, 480);
@@ -715,7 +725,7 @@ static void totals_and_release(void)
 		"frames_checked %lu frames_different %lu\n",
 		total.software_clears, total.backend_clears, total.uncleared, total.uploads, total.downloads,
 		total.frames_written, total.frames_checked, total.frames_different);
-	TEST_CHECK("frame", "the drawing backend did the whole-colour clears (it is on), or none (headless)",
+	TEST_CHECK("frame", "the drawing backend did the whole-color clears (it is on), or none (headless)",
 		g_drawing ? total.backend_clears > CLEAR_THRESHOLD && total.uploads > 0 && (g_checking ? total.downloads == 0 : total.downloads > 0)
 			: total.backend_clears == 0 && total.uploads == 0 && total.downloads == 0);
 	TEST_CHECK("frame", "with the check, every presented frame's image was compared with the memory and none differed",
@@ -737,6 +747,7 @@ static void totals_and_release(void)
 }
 
 /* Checks that the frame file's writer thread has the runtime's alternate signal stack if it runs.
+   port_frame_writer_fault_stack gives 0 for a thread without it and -1 if the thread has not run.
    frame_tests.py also requires the thread to run in EVERY_MODES. */
 static void writer_thread_stack(void)
 {

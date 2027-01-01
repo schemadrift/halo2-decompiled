@@ -9,8 +9,8 @@ rate](../../README.md#how-to-help). The tables name the game's functions, with t
 - **The main loop** (`main_loop_run_frame`, main_loop_frame.cpp) makes one picture a turn. `main_time_advance_frame`
   (main_frame_timing.cpp) gives the time since the last one, counted in the display's refreshes over the display's rate
   (`g_video_refresh_rate`, 60 or 50). In a game it waits for at least two refreshes, which is what holds the game to
-  **30 pictures a second**; `main_time_wait_for_vblank` does the waiting. The menus' screens behind the main menu wait
-  for one, so they are drawn up to 60 times a second as they are.
+  **30 pictures a second**; `main_time_wait_for_vblank` does the waiting. Outside the title and main menu,
+  menu screens wait for one refresh and can already draw 60 times a second.
 - **Updates**: `game_time_compute_frame_ticks` (game_time.cpp) turns that time into 30 updates a second. It
   keeps what is left over for the next picture, so a picture has none, one or two; more than two are dropped and the
   game runs slower than the clock. `game_loop_tick` (game_loop.cpp) is one update.
@@ -31,7 +31,7 @@ alone.
 |---|---|---|---|---|
 | `player_control_apply_look_delta` | player_control_view.cpp | the player's view levels itself while walking, by a share of the *update's* length; the up and down limits of a seat move by 0.0123 (0.7 degrees) | levels twice as fast; limits close twice as fast | counted |
 | `player_control_build_action` | player_control_action_builder.cpp | counts pictures: how long the zoom button is held (over 15 goes back to the old zoom when let go), and how long the stick is forward before the view levels itself | half as long to hold, half as long to wait | counted |
-| `simulation_controller_set_action` | simulation_event_queue.cpp | keeps a player's action for the update; the next picture's replaces it | a button let go before the next update is **lost**, and so is the one action that `player_control_read_gamepad` gives for a single picture (bit 8 of the third word), whenever that picture has no update. Actions must add up until an update has taken them | counted |
+| `simulation_controller_set_action` | simulation_event_queue.cpp | keeps a player's action for the update; the next picture's replaces it | a button let go before the next update is **lost**, and so is the one action that `player_control_read_gamepad` gives for a single picture (the first picture of the accept button), whenever that picture has no update. Actions must add up until an update has taken them | counted |
 | `simulation_world_submit_local_actions` | simulation_world_and_updates.cpp | hands the players' actions on; a guest in a system link or online game sends them | sent twice as often | counted, a guest's part read |
 | `fade_list_rank_and_fade`, from `light_gather_visible` and `shadow_gather_casters` | render_lights_shadows_sky.cpp | the lights (3) and shadows (4) that a window draws fade in and out in 14 and 20 pictures (steps of 0.01 and 0.005 that add up) | twice as fast | counted |
 | `object_render_state_update_lighting`, `packed_color_approach`, `vector3d_approach_direction_and_length` | object_lighting_update.cpp, render_lights_shadows_sky.cpp | the light on an object: asked for again after 3 to 60 pictures, then blended by a share a picture | light follows twice as fast, and twice the work | counted |
@@ -40,11 +40,10 @@ alone.
 | `level_wind_update`, `level_wind_sample_noise` | level_wind.cpp | the wind of a map's areas: a random step a picture, and gusts placed by a count of pictures | gusts twice as fast (smoke, sparks, chains) | `level_wind_update` counted |
 | `weather_particles_update` | view_projection_and_weather.cpp | rain and snow: fall by the time, but the sideways drift takes a random step a picture | drifts more restlessly | read |
 | `layered_fog_update_wind` | view_projection_and_weather.cpp | drifting fog: moves by the time, turns by a share a picture | turns twice as fast | counted in the menus |
-| `exposure_update`, `exposure_histogram_measure_range` | fullscreen_passes.cpp | the picture's brightness, looked at every 8 pictures and a fifth of each look counts | the eye gets used to light twice as fast | `exposure_update` counted |
 | `screen_transition_smooth_progress` | render_lights_shadows_sky.cpp | the menus' change of screen, smoothed by 0.92 a picture | smooths half as long | read |
-| `liquid_draw` | liquid_draw.cpp | electric arcs that belong to no object: 1/30 of a second at each drawing | run twice as fast (four times with two windows) | read |
+| `liquid_draw` | liquid_draw.cpp | electric arcs on an object that have no record of their own: 1/30 of a second at each drawing | run twice as fast (four times with two windows) | read |
 | `hud_draw_player_messages` | hud_message_display.cpp | while the score list is open, messages are kept by adding one update a picture to their time | they get younger, and stay longer afterwards | counted |
-| `window_manager_update` | window_manager.cpp | the menus' clock adds the picture's time in *whole* milliseconds | loses 0.67 of each 16.67: menus 4 percent slow (1 percent now) | counted |
+| `window_manager_update` | window_manager.cpp | the menus' clock adds the picture's time in *whole* milliseconds | loses 0.67 of each 16.67: 4 percent slow. Other menu screens already lose that much at 60. At 30 pictures the loss is 1 percent | counted |
 
 ## No harm: counts of pictures that only wait or remember
 
@@ -56,6 +55,7 @@ alone.
 | `texture_cache_update_scale` | texture_cache_bitmaps.cpp | textures' sharpness when their cache is full, by steps of 0.01 to 0.05: reacts sooner |
 | `particle_emitter_update_particles` | particle_simulation.cpp | whether particles were drawn in the last picture |
 | `antennas_chains_advance_all` | flexible_chain.cpp | a chain rests when it was not drawn for 5 pictures |
+| `exposure_update` | fullscreen_passes.cpp | the pictures between two looks at the brightness. The game never takes a look: its only call, in `screen_effects_draw`, sets the exposure back |
 
 ## Right at any rate: these take the picture's time
 

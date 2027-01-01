@@ -65,25 +65,27 @@ struct port_system_monitor
 	uint32_t flags;
 };
 
-/* where a window goes when it is shown (3: maximised), minimised, maximised
-   and neither */
+/* How a window is shown, and where it goes. show is its state (3: maximized).
+   minimized and maximized are its places in those states. normal is its place
+   when it is neither. */
 struct port_system_placement
 {
 	uint32_t size, flags, show;
-	struct port_system_point minimised, maximised;
+	struct port_system_point minimized, maximized;
 	struct port_system_rect normal;
 };
 
-/* a device-independent bitmap's header; a negative height is rows top first */
+/* a device-independent bitmap's header; a negative height is rows top first.
+   The size given to Windows ends before colors, which the port leaves zero */
 struct port_system_bitmap
 {
 	uint32_t size;
 	int32_t width, height;
 	uint16_t planes, bits;
 	uint32_t compression, image_size;
-	int32_t x_per_metre, y_per_metre;
-	uint32_t colours_used, colours_important;
-	uint32_t colours[4];
+	int32_t x_per_meter, y_per_meter;
+	uint32_t colors_used, colors_important;
+	uint32_t colors[4];
 };
 
 /* a device whose raw input is asked for */
@@ -116,17 +118,22 @@ enum
 #define PORT_SYSTEM_DISPLAY_HEIGHT 1
 #define PORT_SYSTEM_DESKTOP_WIDTH 78
 #define PORT_SYSTEM_DESKTOP_HEIGHT 79
-#define PORT_SYSTEM_MINIMISED 1u        /* the kind of a size message */
+#define PORT_SYSTEM_MINIMIZED 1u        /* the kind of a size message */
+#define PORT_SYSTEM_HIDE 0              /* for show_window: hidden, or shown and made active */
+#define PORT_SYSTEM_SHOW 5
 #define PORT_SYSTEM_CLASS "port window" /* the name of the window's class */
 
 /* ---- the system's calls (window_system_calls.c) ---- */
 
+/* The Windows calls that the port uses, under the port's own names.
+   The lists in window_system_calls.c give the Windows name of each member. */
 struct port_system_calls
 {
 	/* the program, the window's class and the window */
 	void *(PORT_SYSTEM_CALL *module)(const char *name);
 	uint16_t (PORT_SYSTEM_CALL *register_class)(const struct port_system_class *window_class);
 	void *(PORT_SYSTEM_CALL *load_cursor)(void *instance, const char *name);
+	void *(PORT_SYSTEM_CALL *load_icon)(void *instance, const char *name);
 	void *(PORT_SYSTEM_CALL *create)(uint32_t extended, const char *class_name, const char *title, uint32_t style,
 		int x, int y, int width, int height, void *parent, void *menu, void *instance, void *parameter);
 	int (PORT_SYSTEM_CALL *show_window)(void *window, int how);
@@ -147,7 +154,7 @@ struct port_system_calls
 	int (PORT_SYSTEM_CALL *post)(void *window, uint32_t message, uintptr_t wparam, intptr_t lparam);
 	uintptr_t (PORT_SYSTEM_CALL *set_timer)(void *window, uintptr_t number, uint32_t milliseconds, void *routine);
 	uint32_t (PORT_SYSTEM_CALL *queue_status)(uint32_t kinds);
-	/* where it is: its size and place, the displays, and where it goes maximised and restored */
+	/* where it is: its size and place, the displays, and where it goes maximized and restored */
 	int (PORT_SYSTEM_CALL *adjust)(struct port_system_rect *rect, uint32_t style, int menu, uint32_t extended);
 	int (PORT_SYSTEM_CALL *place)(void *window, void *after, int x, int y, int width, int height, uint32_t flags);
 	int (PORT_SYSTEM_CALL *client)(void *window, struct port_system_rect *rect);
@@ -172,6 +179,7 @@ struct port_system_calls
 	int (PORT_SYSTEM_CALL *clip)(const struct port_system_rect *rect);
 	int (PORT_SYSTEM_CALL *clip_now)(struct port_system_rect *rect);
 	int (PORT_SYSTEM_CALL *show_cursor)(int show);
+	int (PORT_SYSTEM_CALL *put_pointer)(int x, int y);
 	void *(PORT_SYSTEM_CALL *take_mouse)(void *window);
 	int (PORT_SYSTEM_CALL *leave_mouse)(void);
 	/* the keys and the mouse's motion. map_key: a virtual key's scan code. key_now: whether a key is down by the keys
@@ -183,13 +191,13 @@ struct port_system_calls
 		uint32_t size);
 	uint32_t (PORT_SYSTEM_CALL *raw_data)(void *input, uint32_t command, void *data, uint32_t *size,
 		uint32_t header_size);
-	/* the window in front of all others, and this one put there; the program's own text window (NULL: none), and the
-	   window that another one belongs to */
+	/* the window in front of all others, and this one put there; the program's own text window, which is its console
+	   window (NULL: none), and the window that another one belongs to */
 	void *(PORT_SYSTEM_CALL *front)(void);
 	int (PORT_SYSTEM_CALL *to_front)(void *window);
 	void *(PORT_SYSTEM_CALL *text_window)(void);
 	void *(PORT_SYSTEM_CALL *owner)(void *window, uint32_t which);
-	/* Display density, keeping the display awake, disabling window ghosting
+	/* Display density (DPI), keeping the display awake, disabling window ghosting
 	   and the input method editor, and the system clock in milliseconds. */
 	int (PORT_SYSTEM_CALL *density_aware)(void);
 	uint32_t (PORT_SYSTEM_CALL *execution_state)(uint32_t state);
@@ -204,15 +212,19 @@ struct port_system_calls
 	uint32_t (PORT_SYSTEM_CALL *first_density)(void);
 	int (PORT_SYSTEM_CALL *adjust_for)(struct port_system_rect *rect, uint32_t style, int menu, uint32_t extended,
 		uint32_t density);
+	/* A call that only Wine has, NULL on Windows: where it is not NULL, the program runs under Wine. It is never called. */
+	const char *(*wine_version)(void);
 };
 extern struct port_system_calls port_system;
 
-/* Initialise port_system before opening the window. Return 0 if user32.dll
+/* Initialize port_system before opening the window. Return 0 if user32.dll
    cannot be loaded, otherwise 1. port_system_leave_calls releases the library. */
 int port_system_take_calls(void);
 void port_system_leave_calls(void);
 /* the time as a message is stamped with it, in milliseconds */
 uint32_t port_system_now(void);
+/* Wait on the window's thread. Requests that other threads send to it are answered meanwhile. */
+void port_system_wait(uint32_t milliseconds);
 
 /* ---- the window (window_system.c) ---- */
 
@@ -239,8 +251,15 @@ int port_system_is_looping(void);
 int port_system_hold(int on);
 /* the window has another place or size: the pointer's room follows it */
 void port_system_hold_follows(void);
+/* Mark the pointer's hold as uncertain. Under Wine on Wayland the mouse filter
+   tries to renew it if the pointer is hidden and the previous report is less than 100 ms old. */
+void port_system_doubt_hold(void);
 /* a press on the title bar or the frame made the window active: the pointer is the player's until its release */
 void port_system_frame_pressed(void);
+/* Around a change to full screen or back, where the program runs under Wine: the pointer let go at the
+   middle of SMALL, the window's place without full screen, and held again some time after the change. */
+void port_system_change_begins(const struct port_system_rect *small);
+void port_system_change_ends(void);
 /* Is a frame press still active or pointer confinement deferred? */
 int port_system_hold_waits(void);
 /* After processing messages, check for missed Shift releases, finish
@@ -249,7 +268,7 @@ void port_system_input_turn(void);
 
 /* ---- its size and its place (window_system_place.c) ---- */
 
-/* Create and show the window, centred in the main display's work area
+/* Create and show the window, centered in the main display's work area
    when it fits. Return 1 on success or 0 if creation fails. */
 int port_system_make_window(void);
 /* a new size of its inside, and the size it has now (0 x 0: none) */
@@ -273,8 +292,9 @@ void port_system_place_turn(void);
    Returns 1 if drawn, with the destination rectangle in *picture, otherwise 0. */
 int port_system_show(const unsigned char *pixels, unsigned width, unsigned height, unsigned pitch,
 	struct port_window_picture *picture);
-/* Redraw the last frame on the dedicated window thread if no new frame
-   has arrived recently and the presenting thread is not drawing. */
+/* Redraw the last saved frame on the dedicated window thread if the
+   drawing lock is free and the presenting thread has not tried to draw
+   recently. A failed attempt also restarts the wait. */
 void port_system_draw_last(void);
 
 #endif

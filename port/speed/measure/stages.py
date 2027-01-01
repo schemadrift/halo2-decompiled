@@ -7,14 +7,14 @@ from measure.folders import ROOT
 # the software drawing's files in port/graphics (graphics_NAME), by its three stages
 DRAWING_STAGES = [
     ("software pixel stage",
-     "pixel.c samplers.c texel_reads.c pixel_colour.c plan.c plan_colour.c plan_levels.c plan_unchanged.c "
+     "pixel.c samplers.c texel_reads.c pixel_colors.c plan.c plan_color.c plan_levels.c plan_unchanged.c "
      "wide.c combiners.c combiners_eight.c kept.c texels.c plan.h combiners.h lod.h lanes.h halves.h neon.h"),
     ("software raster stage", "triangles.c triangles_cut.c triangles_named.c triangles_internal.h planes.c raster.c "
      "raster_plain.c raster_list.c raster_hidden.c raster_internal.h stages.h"),
     ("software drawing's queue", "queue.c queue_triangles.c queue_state.c queue_rows.c queue_visibility.c "
      "queue_internal.h queue.h bands.c meets.c threads.c census.c"),
 ]
-# a source file's stage: the first row whose beginning it has
+# A source file takes the first matching row. A port/ prefix can also follow any slash in the path.
 FILE_STAGES = [("port/graphics/graphics_" + name, "%s (graphics_%s)" % (stage, name))
                for stage, names in DRAWING_STAGES for name in names.split()] + [
     # (each a part of the file that takes it in)

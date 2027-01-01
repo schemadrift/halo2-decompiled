@@ -2,8 +2,11 @@
    (saves_test.cpp): the host's calls that the runtime makes for a save, by
    their names on each system, and what else the test asks of the host. */
 
+/* The flags of open that are the same on each system: O_RDONLY, O_WRONLY, the
+   access mode mask (O_ACCMODE) and O_TRUNC. HOST_MAKE below is O_CREAT. */
 enum { HOST_READ_ONLY = 0, HOST_WRITE_ONLY = 1, HOST_ACCESS_MASK = 3, HOST_EMPTY = 0x200 };
 enum { HOST_ERROR_BIT = 0x20000000u, /* PORT_ERROR_HOST in runtime.h */
+	/* errno's numbers, in this order: EPERM, EIO, EACCES, EINVAL, ENOSPC */
 	HOST_NOT_ALLOWED = 1, HOST_FAILS = 5,
 	HOST_REFUSED = 13, HOST_NO_CALL = 22, HOST_NO_ROOM = 28 };
 
@@ -42,13 +45,12 @@ extern "C" long long __cdecl lseek64(int file, long long offset, int origin);
 extern "C" int __cdecl read(int file, void *bytes, unsigned int size);
 #define HOST_READ read
 enum { HOST_MAKE = 0x40, HOST_WRITE_ACCESS = 2, HOST_SIGKILL = 9 };
-extern "C" int *__cdecl __errno_location(void);
 extern "C" int __cdecl kill(int process, int signal);
 extern "C" int __cdecl getpid(void);
 extern "C" int __cdecl chmod(const char *path, unsigned int mode);
 extern "C" int __cdecl symlink(const char *aim, const char *path);
 extern "C" int __cdecl readlink(const char *path, char *aim, unsigned int size);
-static void host_error(int e) { *__errno_location() = e; }
+static void host_error(int e) { host_errno() = e; }
 static void host_end() { kill(getpid(), HOST_SIGKILL); }
 static bool host_there(const char *path) { return access(path, 0) == 0; }
 #else
@@ -74,7 +76,6 @@ extern "C" int __cdecl _read(int file, void *bytes, unsigned int size);
 #define HOST_READ _read
 enum { HOST_MAKE = 0x100, HOST_SHARE_WRITE = 2, HOST_FORCED_EXIT = 77 };
 #define HOST_CURRENT_PROCESS ((void *)-1)
-extern "C" int *__cdecl _errno(void);
 extern "C" unsigned long *__cdecl __doserrno(void);
 extern "C" __declspec(dllimport) int __stdcall TerminateProcess(void *process, unsigned int status);
 extern "C" __declspec(dllimport) void *__stdcall CreateFileW(const unsigned short *path, unsigned long access,
@@ -85,7 +86,7 @@ extern "C" int __cdecl port_host_chmod(const char *path, unsigned int mode);
 #define chmod port_host_chmod
 static void host_error(int e)
 {
-	*_errno() = e;
+	host_errno() = e;
 	*__doserrno() = 0;
 }
 static void host_end() { TerminateProcess(HOST_CURRENT_PROCESS, HOST_FORCED_EXIT); }
@@ -97,7 +98,7 @@ enum { HOST_NEW_FILE = HOST_WRITE_ONLY | HOST_MAKE | HOST_EMPTY };
 extern "C" int __cdecl HOST_UTIME(const char *path, const long long *times);
 
 /* Give stale saves a fixed time well before any file created by the test. */
-static const long long OLD_SAVE_TIME = 1000000000;
+static const long long OLD_SAVE_TIME = 1000000000, EARLIER_SAVE_TIME = 900000000; /* 2001 and 1998 */
 
 /* Set both the access and modification times to seconds since the Unix epoch. */
 static void host_age(const char *path, long long seconds)

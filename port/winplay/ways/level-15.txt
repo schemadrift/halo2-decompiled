@@ -1,0 +1,68 @@
+# Route for run.py --level-way through the fifteenth and last campaign level (81 trigger volumes).
+# See ../docs/way_files.md for the instructions, including goals, onward and edges.
+
+level 81
+
+# Walking points give the center of the player's character (the unit) in world coordinates.
+start 0 0 0 0
+
+# Follow planned routes across open ground on foot. Enter the halls (structure 1) through volume 0
+# and return through volume 6. Each sN/V goal names the part of the level to load (N) and the box to enter (V).
+goals 46 9 11 13 48 49 47 19 15 s1/0 20 25 27 28/29 s1/6 33 37 38 64 39 40 41 s2/8 69 55 54
+
+# the first hall's west door and the stairs behind it. An ally opens the door once the unit is near
+way 17  -3.5 -27.9 16.35  -4.7 -27.9 16.35  -6.5 -27.7 16.35  -7.7 -25.5 16.35
+way 17  -7.9 -21.7 16.35  -6.7 -20.3 16.35  -5.3 -18.9 15.95  -4.5 -17.5 16.1
+way 17  -4.5 -15.5 17.1  -4.7 -13.7 17.9  -6.1 -13.1 18.35  -7.1 -12.9 18.35
+way 20  -7.1 -12.9 18.35  -7.1 -10.9 18.35  -8.1 -7.3 18.35  -9.1 -6.1 18.35
+way 25  -9.1 -6.1 18.35  -10.3 -4.7 18.35  -10.9 -3.3 18.35  -10.5 -2.3 18.35
+way 25  -8.5 -2.3 18.35  -6.7 -3.1 18.35  -5.3 -4.5 18.35  -3.5 -4.7 19.1
+# (over a bridge 3 wide between a gallery and the next hall, with a drop of 9 on both sides)
+way 25  -1.5 -4.7 19.3  -0.4 -4.3 19.3  -0.2 -2.7 19.3  -0.2 0.9 18.9
+way 25  -0.2 4.7 18.7  -0.7 8.1 18.4  -4.5 8.7 18.35  -8.3 8.3 18.35
+way 25  -10.9 9.1 18.35  -13.1 12.3 18.35  -13.5 13.9 18.7
+# up a ramp, out of the first halls into a room of the level's structure 0, and through it
+way 27  -13.5 13.9 18.7  -15.1 15.3 19.4  -15.7 17.1 19.6  -15.7 19.1 20.2
+way 27  -15.9 20.1 20.35  -15.5 23.3 20.35  -13.9 24.1 20.35  -12.3 24.1 20.35
+# Keep walking through 27. Its script also waits for structure 0, which loads a few steps farther on.
+onward 27 29 0
+way 29  -12.3 24.1 20.35  -10.5 24.3 20.35  -8.7 25.1 20.35  -7.3 25.7 20.35
+way 29  -5.9 24.7 20.2  -4.7 24.1 20.0  -3.1 23.1 20.35  -1.3 23.1 20.35
+way 29  0.7 23.1 20.2  2.7 23.1 20.2  4.5 23.9 19.85  6.5 23.9 20.2
+way 28  6.5 23.9 20.2  6.9 22.7 20.2  7.7 22.3 20.2  9.3 23.5 20.2
+way 28  10.1 24.1 20.2
+# up again, in structure 1, to a hall of pillars and its far door
+way 6  10.1 24.1 20.2  12.1 24.1 20.3  14.1 24.1 20.3  16.1 24.1 20.35
+way 6  17.9 23.7 20.35  19.3 23.5 20.35  20.1 21.9 20.35
+way 33  20.1 21.9 20.35  20.1 19.7 20.35  20.1 17.9 21.2  20.1 16.3 21.75
+# Leave 33 at once for 37 via 53 to close in on the squads firing from the far end.
+# The hall opens only when they fall. The script tests 53 for an ally, so the player needn't stop there.
+onward 33 37 0
+way 53  20.1 16.3 21.75  20.3 14.5 21.75  20.5 12.7 21.75  21.9 12.3 21.75
+way 53  25.5 12.1 21.75  27.1 11.1 21.75  30.1 10.1 21.75  31.3 8.7 21.75
+way 53  32.5 7.7 21.75  34.1 8.7 21.75  35.5 10.1 21.75
+way 37  35.5 10.1 21.75  37.3 10.5 21.75  38.7 11.9 21.75  39.7 13.5 21.75
+way 37  41.9 13.3 21.75  43.5 12.1 21.75  46.1 12.1 21.75  49.9 12.1 21.75
+way 37  51.5 10.9 21.75  51.9 9.1 21.75  51.9 5.1 21.75  52.5 2.7 21.75
+# out of the last door, structure 0 again, to a ledge over the shore
+# (volume 37's wait asks for structure 0 too, which volume 2 at that door brings: on without a stand)
+onward 37 38 0
+way 38  52.5 2.7 21.75  51.9 0.9 21.75  51.7 -0.3 21.7  51.9 -2.1 21.5
+way 38  52.3 -3.9 21.5  52.3 -7.9 21.5  53.1 -8.7 21.6  56.7 -9.9 21.6
+way 38  58.5 -10.5 21.6
+# Wait in cover between the ledge's two doors. There are more enemies outside than the unit has rounds for.
+# Stand in line with the narrow outer door, far enough back for it to shut.
+stand 38  51.8 1.9 21.75
+# Allies leave flying vehicles on the ledge. The walking machine patrols the shore until the flying squads
+# are beaten, then goes on to shoot the last hall's door open. This route leaves those squads alone.
+# This route takes script global 33 as the signal that the door is open. After 2,400 s of waiting for
+# that flag, the player can try the flight to 64 even if the flag is still clear.
+after 64  global 33 not 0 most 2400
+board 64  46.0 -18.3 21.75  44.0 -14.5 21.75  41.9 -20.5 14.0
+fly 64  46.0 -18.0 24.0  88.0 -46.0 24.0  100.0 -45.0 28.0  120.0 -30.0 30.0
+fly 64  150.0 -35.0 29.5  169.0 -37.0 29.0  169.0 -23.0 29.0  148.0 12.0 29.0
+fly 64  119.0 39.0 30.0  70.0 90.0 30.0  45.0 120.0 28.0  24.0 135.0 25.5
+fly 64  22.0 147.0 24.5
+
+# the bridge between the first halls, and the ledge over the shore
+edges 25 38 64

@@ -1,13 +1,14 @@
 """A weapon in each hand: when the unit takes a second one beside the first, and the left hand's trigger.
 
 The game lets go of the left weapon at a blow, and with one in that hand the left trigger fires it and throws no
-grenade (src/player_control_gamepad_input.cpp). So the driver strikes with both hands full only once they are empty."""
+grenade (player_control_gamepad_input.cpp). So the driver strikes with both hands full only once they are empty."""
 from driver import watches
 from driver.geometry import flat
 
 # held down, the button takes the weapon on the floor into the left hand; a short press puts that one down again
 TAKE_LEFT = "press y-button 25t"
 NEAR = 3.0                  # so far the unit goes for a second one
+MAX_WEAPON_AGE_TICKS = 60   # how long a sighting on the ground is good for
 
 
 class BothHands:
@@ -40,11 +41,13 @@ class BothHands:
         """A short trip to a weapon for the left hand, or None. None while an enemy is near: it can be one that the unit
         has just run past."""
         s = self.s
-        near = [x for x in s.get("beside", ()) if 0 <= tick - x[1] <= 60 and flat(x[0], pos) <= NEAR and
-                self.can_fetch(x[0], pos)] if self.wants_left(tick) and self.alone(pos) else ()
+        if not self.wants_left(tick) or not self.alone(pos):
+            return None
+        near = [place for place, seen in s.get("beside", ()) if 0 <= tick - seen <= MAX_WEAPON_AGE_TICKS
+                and flat(place, pos) <= NEAR and self.can_fetch(place, pos)]
         if not near:
             return None
-        place, _ = min(near, key=lambda x: flat(x[0], pos))
+        place = min(near, key=lambda p: flat(p, pos))
         s["beside"] = []
         s.setdefault("weapons_tried", []).append((place, tick))
         self.log("t%d a second weapon at %s, %.1f away: into the left hand" % (

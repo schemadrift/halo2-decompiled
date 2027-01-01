@@ -16,6 +16,7 @@ from typing import NamedTuple
 
 import disc_checks
 import map_pack_checks
+import map_pack_form_checks
 import test_tools as tools
 
 # ---------------------------------------------------------------------------
@@ -31,7 +32,7 @@ FIXUP_COUNT_RE = re.compile(r"^port runtime: sse fix-up: (\d+) moves made unalig
                             r"(place|places|places or more)$")
 FIXUP_PLACES_KEPT = 64
 # a line of the runtime's report of a stack overflow on Linux
-# (sse_fixup.c): the thread, the instruction, the address, the stack pointer,
+# (fault_report_linux.h): the thread, the instruction, the address, the stack pointer,
 # the thread's stack kept by port_host_fault_stack and how far below its
 # bottom the address lies, and the callers
 STACK_OVERFLOW_LINE_RE = re.compile(
@@ -40,13 +41,13 @@ STACK_OVERFLOW_LINE_RE = re.compile(
     r"\((\d+) KB\), the address (\d+) bytes below its bottom; callers((?: 0x[0-9a-f]{8})+| \(none found\))$")
 STACK_OVERFLOW_REACH = 0x10000
 CALLER_LIMIT_BYTES = 0x100  # distance from the start of the calling function
-# what a handler with a long report of its own has the runtime write behind it
+# The line the runtime writes after a handler's long report
 STACK_OVERFLOW_LAST_LINE = 'port runtime: the game has ended at a fault. The line further up that begins "port runtime: stack overflow" says at which'
 
 
 def stack_overflow_checks(output, errors):
-    """On Linux: the runtime's report of each stack overflow the test's
-    children made (its NOTE line counts them), one whole line each, the
+    """On Linux: the runtime's report of each stack overflow the test
+    expects to be reported (its NOTE line counts them), one whole line each, the
     address within 64 KB below the thread's kept stack, on the main thread
     and on the others as many times as counted."""
     counted = re.search(r"^NOTE stack overflow reports: (\d+) \(main thread (\d+), others (\d+)\)$", output, re.M)
@@ -208,9 +209,12 @@ DRIVES_ROOM_LINES = {
                 r"there: start it again\.",
     "room-forbidden": r"the game cannot write in FOLDER \([^)]+\), so it can keep no profile and no saved game, and it has "
                       r"ended\. .*",
+    "room-away": r"the folder FOLDER is not there, so the game can keep no profile and no saved game, and it has ended\. .*",
     "room-many": r"there are as many profiles and other saves in FOLDER as the game can list: 2\. .* so the game has ended\. "
                  r"Start it again and delete those .*",
 }
+# what the start says of a folder of u: that is not there and cannot be made
+DRIVES_AWAY_LINE = r"the folder \S.*/away/saves is not there and cannot be made, so the game can keep no profile .* start the game again\. .*"
 DRIVES_PREFIX = "port runtime: drives: "
 # drives_test.cpp's runs on both hosts, as windows_tests.RUNS has them: (what
 # the run shows, its extra environment). ROOT stands for the test's root,
@@ -232,6 +236,7 @@ DRIVES_RUNS = [
     ("too little room for a save", {"HALO2_PORT_TEST_MODE": "room", "HALO2_PORT_DRIVE_U": "SMALL"}),
     ("room for a save after all", {"HALO2_PORT_TEST_MODE": "room-now", "HALO2_PORT_DRIVE_U": "ROOT/shared"}),
     ("no right to write a save", {"HALO2_PORT_TEST_MODE": "room-forbidden", "HALO2_PORT_DRIVE_U": "ROOT/forbidden"}),
+    ("the drive with the saves away", {"HALO2_PORT_TEST_MODE": "room-away", "HALO2_PORT_DRIVE_U": "ROOT/away/saves"}),
     ("as many saves as the game can list", {"HALO2_PORT_TEST_MODE": "room-many", "HALO2_PORT_DRIVE_U": "ROOT/shared"}),
 ]
 # the second copy's exit status, which a start file may look for
@@ -240,8 +245,9 @@ DRIVES_STATUS = {"second": 2, "second-saves": 2, "second-maps": 2}
 
 def make_drives_folders(root, stem):
     """the folders drives_test.cpp reads: files on a full device, a folder
-    nobody may write in, a file nobody may open, a folder and a file that
-    cannot be read, and saved games"""
+    nobody may write in, a file nobody may open, a file that cannot be
+    read, and saved games. test.py adds the Linux-only folder that cannot
+    be listed for the duration of the run."""
     if stem != "drives_test":
         return
     for name in ("full", "forbidden", "held", "shut", "failing"):
@@ -253,8 +259,7 @@ def make_drives_folders(root, stem):
     (root / "shut").chmod(0o444)
     (root / "failing" / "a.map").symlink_to("/proc/self/mem")
     (root / "forbidden").chmod(0o555)
-    # (another user's; a folder of the test's own with no right to read it could not be cleared away after the run)
-    (root / "unlisted").symlink_to("/proc/1/fd")
+    (root / "away").symlink_to("not-there")
     # Make the saves that port_saves_start in save_folders.c finds at startup.
     # The last two digits of each folder name identify the case.
     # 01 and 02 are interrupted saves. 03 is complete. Another program may
@@ -303,15 +308,19 @@ def room_line_checks(output, lines, mode):
     line = lines[-1] if lines else ""
     m = re.fullmatch(DRIVES_ROOM_LINES[mode].replace("FOLDER", r"(?P<folder>\S.*?)"), line)
     folder = m.group("folder") if m else ""
-    ends = {"room-forbidden": "/forbidden", "room-now": "/shared", "room-many": "/shared"}.get(mode)
+    ends = {"room-forbidden": "/forbidden", "room-away": "/away/saves", "room-now": "/shared", "room-many": "/shared"}.get(mode)
     good = bool(m) and (folder.endswith(ends) if ends else "port-runtime-test-" in folder)
     if good and mode == "room":
         wants, free, missing = (float(m.group(i)) for i in (2, 3, 4))
         blocks = re.search(r"^BLOCKS (\d+)", output, re.M)
         good = bool(blocks) and abs(wants - int(blocks.group(1)) * SAVE_BLOCK_BYTES / 1e6) < REQUEST_TOLERANCE_MB and \
             abs(free + missing - wants) < TOTAL_TOLERANCE_MB and missing > MIN_SHORTFALL_MB
-    return [("PASS" if good else "FAIL", "XLaunchNewImage", "tells the player why the page for making room ended the game%s"
-             % ("" if good else " (it says: %s)" % (line or "nothing")))]
+    checks = [("PASS" if good else "FAIL", "XLaunchNewImage", "tells the player why the page for making room ended the game%s"
+               % ("" if good else " (it says: %s)" % (line or "nothing")))]
+    if mode == "room-away":
+        said = [line for line in lines if re.fullmatch(DRIVES_AWAY_LINE, line)]
+        checks.append(("PASS" if len(said) == 1 else "FAIL", "port_drive_fault", "the start says that the saves' folder is not there"))
+    return checks
 
 
 def drives_line_checks(output, errors, mode):
@@ -353,34 +362,57 @@ def drives_line_checks(output, errors, mode):
 
 # what the player reads as a disk goes away and comes back (lost_files_test.cpp), each once for every time it does
 LOST_DISK_LINES = {
-    "goes": re.compile(r"^the folder \S.*[/\\]n is no longer there: its drive was unplugged, or its network is down\. "
-                       r"The game stands still until it is back: plug it in again, and it goes on\.$"),
-    "returns": re.compile(r"^the folder \S.*[/\\]n is there again, and the game goes on\.$"),
-    "own": re.compile(r"^the folder of your copy of the game, \S.*[/\\]data, is no longer there: "),
+    "goes": re.compile(r"^the folder \S.*[/\\][nz] is no longer there: its drive was unplugged, or its network is down\. "
+                       r"The game waits for it: plug it in again, and it goes on\.$"),
+    "returns": re.compile(r"^\S.*[/\\][nz] is there again, and the game goes on\.$"),
+    "saves": re.compile(r"^the folder \S.*[/\\]u is no longer there: .* The game cannot save anything until it is back: "),
+    "save fails": re.compile(r"^\S.*[/\\]u cannot be written to: .* or it is failing\. "),
+    "own": re.compile(r"^the folder of your copy of the game, \S.*[/\\]copy, is no longer there: "),
+    "own fails": re.compile(r"^\S.*[/\\]copy cannot be read: .* or it is failing\. "),
     "fails": re.compile(r"^\S.*[/\\]n cannot be (?:read|written to): .* or it is failing\. ")}
 
 
+def lost_disk_message(line):
+    """The name in LOST_DISK_LINES of a line for the player, or the line itself if it is none of them."""
+    for name, pattern in LOST_DISK_LINES.items():
+        if pattern.search(line[len(DRIVES_PREFIX):]):
+            return name
+    return line
+
+
 def lost_disk_line_checks(output, errors, mode):
-    """The player hears of the disk each time that the game waits for it and goes on, and once of one that fails until
-    the next return: a disk that was away and back before the game asked for anything counts as that too."""
-    said = [next((what for what, line in LOST_DISK_LINES.items() if line.search(text[len(DRIVES_PREFIX):])), text)
-            for text in errors.replace("\r", "").splitlines()
-            if text.startswith(DRIVES_PREFIX) and " free, and the game may take " not in text]
+    """The lines for the player that lost_files_test.cpp leads to, all of them and in their order: two for each wait of
+    the game's that is not "without a word", as the disk goes and as it is back, and one for a disk that fails, until the
+    next return. A disk that goes away and comes back before the game waits does not count as such a return."""
+    output, errors = output.replace("\r", ""), errors.replace("\r", "")
+    said = [lost_disk_message(line) for line in errors.splitlines()
+            if line.startswith(DRIVES_PREFIX) and " free, and the game may take " not in line]
     waited = ["goes", "returns"]
+    profile_waits = sum(int(times) for times in re.findall(r"^the game waited for the stick (\d+) times$", output, re.M))
+    # Five of the six g_save_steps cause a wait, both beside the old save and when overwriting it. A disk that returns
+    # immediately after interrupting a write causes none. Also count a write past the old end, a partial write and a read.
+    save_waits = 2 * 5 + 3
     want = [                      # by the test's functions, in the order of its main:
         *waited,                  # copy_is_read_on
+        *waited * 2, "fails",     # file_is_refused_as_the_disk_returns, the second time for good
         *waited, *waited,         # copy_in_the_making_begins_anew
         "fails",                  # writes_that_only_seem_to_work
         *waited, "fails",         # checkpoint_is_not_trusted
-        "own", *waited, *waited,  # own_files_wait_with_the_copies
-        *waited,                  # image_waits_with_the_copies
+        *waited * 3, "own", *waited, "own fails",  # own_files_wait_with_the_copies, for a folder
+        *waited * 4,              # and for an image: the player has read of their copy of the game once
         *waited,                  # dead_file_seems_to_work
+        "fails", "returns",       # names_are_remembered, for the disk that is given up and then takes files again
+        *waited, *waited,         # window_answers_meanwhile
+        *waited * 6,              # names_wait
+        *waited * profile_waits,  # names_wait_with_the_copies
+        *waited * save_waits, "saves",  # save_waits_with_the_copies
+        "save fails",             # the end of the same function
         "fails"]                  # failing_disk
     if "this copy's own again" in output:
         want += waited            # folder_is_locked_again, which Linux alone has
     good = said == want
     return [("PASS" if good else "FAIL", "port_drive_back", "the player hears each time that the disk is away and that it is back, "
-             "and once each of the player's own files and of a disk that fails%s" % ("" if good else " (it says: %s)" % "; ".join(said)))]
+             "and once each of the player's own files, of a save and of a disk that fails%s" % ("" if good else " (it says: %s)" % "; ".join(said)))]
 
 
 def user_folder_line_checks(output, errors, mode):
@@ -393,7 +425,8 @@ def user_folder_line_checks(output, errors, mode):
 
 
 # ---------------------------------------------------------------------------
-# The gamepads and written code
+# gamepad_windows_test.cpp, gamepad_test.cpp, gamepad_twice_test.cpp and gamepad_map_test.cpp; and memory_test.cpp, whose
+# patterns for a crash in written code are used by written_code_report_checks at the end of this section
 
 # the first line of the Windows start-up's report of a crash
 CRASH_AT = re.compile(r"^port windows: crash: exception 0x[0-9a-f]{8} at (0x[0-9a-f]{8}) ")
@@ -418,7 +451,7 @@ def overflow_report_checks(output, errors, mode):
 
 # the crash report's words for a crash inside code written at run time (memory_test.cpp's crash way: byte 0x1230 of its
 # block): a line of its own on Windows and in the last line there (windows/start_crash.h), within the crash's line on Linux
-# (sse_fixup.c)
+# (fault_report_linux.h)
 WRITTEN_CODE_LINE_RE = re.compile(r"^port windows: the crash is in written code: (0x[0-9a-f]{8}) is byte 0x00001230 of "
                                   r"the block \"port test code\"$")
 WRITTEN_CODE_LAST_RE = re.compile(r"^port windows: the program crashed: .*; in the written code \"port test code\" \+ 0x00001230, "
@@ -477,6 +510,9 @@ def joypad_line_checks(errors):
     return [("PASS" if good else "FAIL", "XGetDeviceChanges", "says once why a player's lines do nothing (%s)" % " / ".join(lines))]
 
 
+# SwitchCounts, HalvesCounts and PlayStationCounts say how often a run has to say each thing about its gamepads.
+# Their fields stand in the order of the patterns in switch_checks, halves_checks and playstation_checks, which
+# compare them by place alone. A field "total" is for the last pattern, an empty one that takes every line.
 class SwitchCounts(NamedTuple):
     playing: int
     silent: int = 0
@@ -506,70 +542,88 @@ class PlayStationCounts(NamedTuple):
     disconnected: int = 0
 
 
+def guessed_order_checks(errors):
+    """Check that the one pad nobody knows is said to have a guessed order of its controls."""
+    plays = re.findall(r"port runtime: gamepads: a gamepad that .* \((\w+:\w+)\) is in port 1 all the same", errors)
+    guessed = re.findall(r"port runtime: gamepads: the list is that of PlayStation pads, .* the one with (\w+) in its first word", errors)
+    return [("PASS" if len(plays) == 8 and plays[-1] == "1234:0006" and guessed == ["341200000600"] else "FAIL", "XGetDeviceChanges",
+             "says of the pad that nobody knows, and of no other, that its order is guessed (%d play, guessed: %s)" % (len(plays), guessed))]
+
+
+def switch_checks(errors, mode):
+    """Count what is said of the Switch Pro Controllers."""
+    said = tuple(len(re.findall(r"port runtime: gamepads: (?:a|the) Switch Pro Controller \(057e:2009\) " + words, errors)) for words in (
+        r"plays in port \d", "is plugged in and does not answer", "takes nothing for its motors", ""))
+    wanted = {
+        "switch": SwitchCounts(playing=4, total=4),
+        "switch-open": SwitchCounts(playing=1, total=2),
+        "switch-silent": SwitchCounts(playing=6, silent=1, motors_held=1, total=8),
+        "switch-end": SwitchCounts(playing=2, total=2),
+        "switch-crash": SwitchCounts(playing=2, total=2),
+    }[mode]
+    return [("PASS" if said == wanted else "FAIL", "port_report_pads_search",
+             "what is said of the pads (it plays: %d, it does not answer: %d, its motors are kept: %d, all lines: %d)" % said)]
+
+
+def halves_checks(errors, mode):
+    """Count what is said of the gamepads in two halves."""
+    said = tuple(len(re.findall("port runtime: gamepads: " + words, errors)) for words in (
+        r"the (?:left|right) half of a gamepad is there \(057e:20\w\w\)\. It plays once the (?:left|right) one is there too",
+        r"the two halves of a gamepad \(057e:20\w\w and 057e:20\w\w\) play in port \d",
+        r"a side of a charging grip \(057e:200e\) does not answer",
+        r"a Joy-Con \(057e:200[67]\) is plugged in and does not answer\. Switch it off",
+        r"a Joy-Con \(057e:2006\) is there beside an Xbox pad",
+        r"the Joy-Con \(057e:2006\) in port 2 is shown to Windows as an Xbox pad too",
+        r"nothing comes from the Joy-Con \(057e:20\w\w\) any more", ""))
+    wanted = {
+        "halves": HalvesCounts(waiting=14, paired=11, disconnected=3, total=28),
+        "halves-together": HalvesCounts(waiting=0, paired=2, total=2),
+        "halves-mute": HalvesCounts(waiting=2, paired=3, silent_grip=1, silent_half=1, total=7),
+        "halves-grip": HalvesCounts(waiting=3, paired=3, silent_grip=2, silent_half=1, total=9),
+        "halves-beside": HalvesCounts(waiting=0, paired=1, beside_xbox=1, also_xbox=1, total=3),
+    }[mode]
+    return [("PASS" if said == wanted else "FAIL", "port_report_pads_search", "what is said of the halves (one waits: %d, two "
+             "play: %d, a side of the grip is silent: %d, a half is: %d, they may be an Xbox pad: %d, they are one: %d, one fell silent: %d, all lines: %d)"
+             % said)]
+
+
+def playstation_checks(errors, mode):
+    """Count what is said of the PlayStation gamepads."""
+    said = [(name, len(re.findall(words, errors.replace("\r", "")))) for name, words in (
+        ("it plays", r"a PlayStation gamepad \(054c:0(?:ce6|9cc|ba0)\) plays in port \d"),
+        ("it is there beside an Xbox pad", r"a PlayStation gamepad \(054c:0ce6\) is there beside an Xbox pad"),
+        ("it is that one", r"the PlayStation gamepad \(054c:0ce6\) in port 1 is shown to Windows as an Xbox pad too"),
+        ("its form is its own", r"a PlayStation gamepad \(054c:0ce6\) reports in a form of its own"),
+        ("nobody knows it", r"gamepad library does not know"),
+        ("its motors are kept", r"the PlayStation gamepad \(054c:09cc\) takes nothing for its motors"),
+        ("it refuses them", r"the PlayStation gamepad \(054c:(?:09cc|0ce6)\) refuses what its motors are sent"),
+        ("it fell silent", r"nothing comes from the PlayStation gamepad \(054c:0ce6\) any more"))]
+    wanted = {
+        "playstation": PlayStationCounts(playing=6, motors_held=1, motors_refused=1),
+        "playstation-order": PlayStationCounts(playing=3),
+        "playstation-beside": PlayStationCounts(playing=5, beside_xbox=3, also_xbox=1),
+        "playstation-form": PlayStationCounts(playing=1, unknown_format=1),
+        "playstation-wireless": PlayStationCounts(playing=6, disconnected=2),
+        "playstation-crash": PlayStationCounts(playing=1),
+        "playstation-kept": PlayStationCounts(playing=1),
+        "playstation-adapter": PlayStationCounts(playing=3),
+        "playstation-busy": PlayStationCounts(playing=4, motors_refused=1, disconnected=1),
+    }[mode]
+    return [("PASS" if tuple(n for _, n in said) == wanted else "FAIL", "port_report_pads_search",
+             "what is said of the pads (%s)" % ", ".join("%s: %d" % one for one in said))]
+
+
 def gamepad_line_checks(output, errors, mode):
     """Check the Windows gamepad test's messages for the selected mode.
     The controller tests count reports about connections, button mappings and motors.
-    Each model the gamepad library does not recognize gets one warning unless another
-    gamepad is playing. The stack overflow tests check the crash report."""
+    The two unknown models in the test each get one warning unless another gamepad
+    is playing. The two PlayStation pads held by another program get a message each
+    in either case. The stack overflow tests check the crash report."""
     if mode == "joypads-sticks":
-        plays = re.findall(r"port runtime: gamepads: a gamepad that .* \((\w+:\w+)\) is in port 1 all the same", errors)
-        guessed = re.findall(r"port runtime: gamepads: the list is that of PlayStation pads, .* the one with (\w+) in its first word", errors)
-        return [("PASS" if len(plays) == 8 and plays[-1] == "1234:0006" and guessed == ["341200000600"] else "FAIL", "XGetDeviceChanges",
-                 "says of the pad that nobody knows, and of no other, that its order is guessed (%d play, guessed: %s)" % (len(plays), guessed))]
-    if (mode or "").startswith("switch"):
-        said = tuple(len(re.findall(r"port runtime: gamepads: (?:a|the) Switch Pro Controller \(057e:2009\) " + words, errors)) for words in (
-            r"plays in port \d", "is plugged in and does not answer", "takes nothing for its motors", ""))
-        wanted = {
-            "switch": SwitchCounts(playing=4, total=4),
-            "switch-open": SwitchCounts(playing=1, total=2),
-            "switch-silent": SwitchCounts(playing=6, silent=1, motors_held=1, total=8),
-            "switch-end": SwitchCounts(playing=2, total=2),
-            "switch-crash": SwitchCounts(playing=2, total=2),
-        }[mode]
-        return [("PASS" if said == wanted else "FAIL", "port_report_pads_search",
-                 "what is said of the pads (it plays: %d, it does not answer: %d, its motors are kept: %d, all lines: %d)" % said)]
-    if (mode or "").startswith("halves"):
-        said = tuple(len(re.findall("port runtime: gamepads: " + words, errors)) for words in (
-            r"the (?:left|right) half of a gamepad is there \(057e:20\w\w\)\. It plays once the (?:left|right) one is there too",
-            r"the two halves of a gamepad \(057e:20\w\w and 057e:20\w\w\) play in port \d",
-            r"a side of a charging grip \(057e:200e\) does not answer",
-            r"a Joy-Con \(057e:200[67]\) is plugged in and does not answer\. Switch it off",
-            r"a Joy-Con \(057e:2006\) is there beside an Xbox pad",
-            r"the Joy-Con \(057e:2006\) in port 2 is shown to Windows as an Xbox pad too",
-            r"nothing comes from the Joy-Con \(057e:20\w\w\) any more", ""))
-        wanted = {
-            "halves": HalvesCounts(waiting=14, paired=11, disconnected=3, total=28),
-            "halves-together": HalvesCounts(waiting=0, paired=2, total=2),
-            "halves-mute": HalvesCounts(waiting=2, paired=3, silent_grip=1, silent_half=1, total=7),
-            "halves-grip": HalvesCounts(waiting=2, paired=2, silent_grip=1, silent_half=1, total=6),
-            "halves-beside": HalvesCounts(waiting=0, paired=1, beside_xbox=1, also_xbox=1, total=3),
-        }[mode]
-        return [("PASS" if said == wanted else "FAIL", "port_report_pads_search", "what is said of the halves (one waits: %d, two "
-                 "play: %d, a side of the grip is silent: %d, a half is: %d, they may be an Xbox pad: %d, they are one: %d, one fell silent: %d, all lines: %d)"
-                 % said)]
-    if (mode or "").startswith("playstation"):
-        said = [(name, len(re.findall(words, errors.replace("\r", "")))) for name, words in (
-            ("it plays", r"a PlayStation gamepad \(054c:0(?:ce6|9cc|ba0)\) plays in port \d"),
-            ("it is there beside an Xbox pad", r"a PlayStation gamepad \(054c:0ce6\) is there beside an Xbox pad"),
-            ("it is that one", r"the PlayStation gamepad \(054c:0ce6\) in port 1 is shown to Windows as an Xbox pad too"),
-            ("its form is its own", r"a PlayStation gamepad \(054c:0ce6\) reports in a form of its own"),
-            ("nobody knows it", r"gamepad library does not know"),
-            ("its motors are kept", r"the PlayStation gamepad \(054c:09cc\) takes nothing for its motors"),
-            ("it refuses them", r"the PlayStation gamepad \(054c:(?:09cc|0ce6)\) refuses what its motors are sent"),
-            ("it fell silent", r"nothing comes from the PlayStation gamepad \(054c:0ce6\) any more"))]
-        wanted = {
-            "playstation": PlayStationCounts(playing=6, motors_held=1, motors_refused=1),
-            "playstation-order": PlayStationCounts(playing=3),
-            "playstation-beside": PlayStationCounts(playing=5, beside_xbox=3, also_xbox=1),
-            "playstation-form": PlayStationCounts(playing=1, unknown_format=1),
-            "playstation-wireless": PlayStationCounts(playing=6, disconnected=2),
-            "playstation-crash": PlayStationCounts(playing=1),
-            "playstation-kept": PlayStationCounts(playing=1),
-            "playstation-adapter": PlayStationCounts(playing=3),
-            "playstation-busy": PlayStationCounts(playing=4, motors_refused=1, disconnected=1),
-        }[mode]
-        return [("PASS" if tuple(n for _, n in said) == wanted else "FAIL", "port_report_pads_search",
-                 "what is said of the pads (%s)" % ", ".join("%s: %d" % one for one in said))]
+        return guessed_order_checks(errors)
+    for family, checks in (("switch", switch_checks), ("halves", halves_checks), ("playstation", playstation_checks)):
+        if (mode or "").startswith(family):
+            return checks(errors, mode)
     if mode == "others":
         lines = re.findall(r"\((\w+:\w+)\) that its .* the one with (\w+) in its first word\.", errors.replace("\r", ""))
         if lines != [("1234:0003", "341200000300"), ("1234:0004", "341200000400")]:
@@ -590,11 +644,14 @@ def gamepad_line_checks(output, errors, mode):
 
 
 def written_code_report_checks(output, errors, mode):
-    """In the memory test's crash way: the crash report's line (a read of
-    address 0x10) and the block's name, in the same line on Linux, on Windows in
-    the next one, which repeats the address. In its way without addresses above 2 GB: the line
-    that says what the game needs, once; in every other way, no such
-    line."""
+    """Check the memory test's crash reports and memory warnings.
+    In crash mode the instruction reads address 0x10. Linux names the
+    code block on the crash line. Windows names it on the next line,
+    which repeats the instruction's address. The final Windows message
+    also names the block and gives the instruction's offset in it.
+    In low mode the system provides no addresses above 2 GB. Expect one
+    message explaining what the game needs. In all remaining modes,
+    expect no memory warnings."""
     if mode == "low":
         said = [line for line in errors.replace("\r", "").splitlines()
                 if line.startswith(("port runtime: the game", "port runtime: the graphics memory"))]
@@ -629,7 +686,9 @@ def written_code_report_checks(output, errors, mode):
 # places_test.cpp's runs: (what the run shows, its extra environment).
 # PORT_TEST_SITS is where something of the host's sits and in how many of the
 # program's first starts. On Linux what sits there in each start stays; on Windows a new process has its places before
-# anything else is in it
+# anything else is in it.
+# PORT_TEST_AGAIN is how often the program has to start again: "3" is exactly three times, "3+" three times or more.
+# PORT_TEST_STOPPED is the number of new processes in which the runtime cannot reserve its places
 PLACES_SITS = "the second view's place taken as the program starts"
 PLACES_RUNS_LINUX = [
     (None, {}),
@@ -643,6 +702,9 @@ PLACES_RUNS_LINUX = [
     ("the program's own status", {"HALO2_PORT_TEST_MODE": "status", "PORT_TEST_SITS": "f3800000 1", "PORT_TEST_AGAIN": "1"}),
     ("taken in every start", {"HALO2_PORT_TEST_MODE": "lacking", "PORT_TEST_SITS": "f3800000 1000", "PORT_TEST_AGAIN": "20"}),
     ("no leave to start again", {"HALO2_PORT_TEST_MODE": "no-start", "PORT_TEST_AGAIN": "0", "PORT_TEST_NO_START": "1"}),
+    # The large stack puts a library in the second view. Occupy the first as well.
+    ("both views taken and no leave to start again", {"HALO2_PORT_TEST_MODE": "no-start", "PORT_TEST_AGAIN": "0",
+                                                     "PORT_TEST_NO_START": "1", "PORT_TEST_SITS": "83800000 1"}),
     ("the first view's place taken in every start", {
         "HALO2_PORT_TEST_MODE": "lacking-first", "PORT_TEST_SITS": "83800000 1000", "PORT_TEST_AGAIN": "20",
         "PORT_TEST_FIXED_LAYOUT": "1"}),
@@ -677,9 +739,11 @@ PLACES_RUNS_WINDOWS = [
         "HALO2_PORT_START_AGAIN": "20 other memory of the program sits there"}),
 ]
 # the stack's room a run is given (its soft limit, in bytes), by mode, with
-# the host's address randomisation off: the libraries then lie in the second
+# the host's address randomization off: the libraries then lie in the second
 # view's place every time, until the runtime lowers the limit
 PLACES_STACK = {"stack": 200 << 20, "no-start": 200 << 20}
+# the exit status of a run, by mode: 2 is the runtime's own (memory.c, PORT_PLACES_STATUS), 37 is what places_test.cpp
+# returns, and 41 and 42 are what it ends the first process with
 PLACES_STATUS = {"status": 37, "lacking": 2, "lacking-first": 2, "refused": 2, "no-start": 2, "ended": 41, "closed": 42}
 # the runs whose standard error is read this many seconds after their end:
 # a second process that is still there says so on it
@@ -706,6 +770,9 @@ def places_line_checks(output, errors, mode):
     errors = errors.replace("\r", "")
     said = [line for line in errors.splitlines() if line.startswith("port runtime: ")]
     host = re.search(r"^on (Linux|Windows), (\d+) more starts$", output, re.M)
+    # With both views occupied, memory.c reports the second one.
+    if mode == "lacking-first" and "both graphics views are taken" in output:
+        mode = "lacking"
     lacking = PLACES_LACKING_RE.get(mode)
     told = {name: len(line.findall(errors)) for name, line in PLACES_LACKING_RE.items()}
     new = 1 if host and host.group(1) == "Windows" and host.group(2) != "0" and not lacking else 0
@@ -744,11 +811,8 @@ FIRST_RUNS = [(shows, {"HALO2_PORT_TEST_MODE": mode}) for shows, mode in (
 # ---------------------------------------------------------------------------
 # finish_test.cpp
 
-# finish_test.cpp's runs, on both hosts: the program ended in the middle of
-# a save, by what (HALO2_PORT_TEST_MODE), and how long the end may wait, in
-# milliseconds (files.c: 250 quiet after a save, no new one after 1,000,
-# 3,000 at most), with room for a busy host above and for the clocks'
-# rounding below
+# finish_test.cpp's runs on both hosts: what the program writes and how
+# it ends (HALO2_PORT_TEST_MODE)
 FINISH_RUNS = [
     ("the window closed in the middle of a save", {"HALO2_PORT_TEST_MODE": "window"}),
     ("the program ended in the middle of a save", {"HALO2_PORT_TEST_MODE": "exit"}),
@@ -757,8 +821,14 @@ FINISH_RUNS = [
     ("a save nobody goes on with", {"HALO2_PORT_TEST_MODE": "stuck"}),
     ("the first write of all by an exit-time function", {"HALO2_PORT_TEST_MODE": "late"}),
 ]
+# the exit status, by mode: 0xC000013A is what Windows gives for an event of the text window
+# (windows_start_tests.CONSOLE_EVENT_STATUS; test.py has another for Linux), 38 is finish_test.cpp's TEST_EXIT_STATUS
 FINISH_STATUS = {"window": 0xC000013A, "exit": 38, "again": 38, "copy": 38, "stuck": 38, "late": 38}
+# how long the end may wait, by mode, in milliseconds: the least and the most
+# (files.c: 250 quiet after a save, no new one after 1,000, 3,000 at most),
+# with room for a busy host above and for the clocks' rounding below
 FINISH_WAITS = {"exit": (240, 3000), "again": (990, 3000), "copy": (0, 990), "stuck": (2990, 9000)}
+# a save as finish_test.cpp writes it: 16 pieces of 64 words of 4 bytes, each word the save's number, and then the mark
 FINISH_PIECES, FINISH_WORDS, FINISH_MARK = 16, 64, b"WHOLE SAVE\0"
 
 
@@ -773,9 +843,12 @@ def finish_save(path):
 
 
 def finish_file_checks(root, output, mode):
-    """what the player finds after finish_test.cpp has ended: the save under
-    way is whole and the new one, the next has its file if it has its
-    folder, and the end waited as long as it had to and no longer"""
+    """Check the saves and shutdown delay after finish_test.cpp ends.
+    In window, exit and again modes the save in progress must be complete
+    and newer than the original. Window and exit also require exactly one
+    nonempty save folder with a complete copy of save 3. Late mode checks
+    the file written during exit. FINISH_WAITS gives the allowed shutdown
+    times for exit, again, copy and stuck modes."""
     checks = []
     drive = next((d for d in (root / "u", root / "U") if d.is_dir()), root / "u")
     if mode in ("window", "exit", "again"):
@@ -844,7 +917,8 @@ LOG_CUT = re.compile(r"port runtime: the log had grown past 1 MB: (\d+) KB of li
 def log_file_checks(root, output, mode):
     """the log log_test.cpp left: its length; whole lines alone; the first
     ones and the last ones, with nothing missing in either part; one line
-    between them that says how much is"""
+    between them that says how much is; and the lines on the sound's device,
+    which went once more than it came back in the crash's run, else as often"""
     whole = (root / "log.txt").read_bytes()
     text = whole.replace(b"\r\n", b"\n").decode(errors="replace")
     cuts = list(LOG_CUT.finditer(text))
@@ -853,12 +927,12 @@ def log_file_checks(root, output, mode):
     # what is left of a part when its own lines are taken out: the runtime's
     # others, whole
     others = [line for part in (begin, end) for line in LOG_LINE.sub("", part).split("\n") if line]
-    strange = [line[:60] for line in others if not line.startswith(("port runtime: ", "port test: ", "port windows: "))]
+    strange = [line[:60] for line in others if not line.startswith(("port runtime: ", "port test: ", "port windows: ", "sound: "))]
     follow = [all(b == a + 1 for a, b in zip(row, row[1:]))
               for part in numbers for who in "ab" for row in [[n for w, n in part if w == who]]]
     last = {who: max([n for part in numbers for w, n in part if w == who] or [0]) for who in "ab"}
     if mode == "endless":
-        # (the cut's own last part is behind the first by then, and the crash's lines behind that)
+        # By then the last part of the cut follows the first, and the crash lines come last.
         return [("PASS" if LOG_CRASH_WINDOWS.search(text) else "FAIL", "port_log_settle",
                  "a crash's lines are written after two seconds when a cut does not end")]
     checks = [(not strange, "every line of the log is whole" + ("; not: %r" % strange[:3] if strange else "")),
@@ -879,6 +953,7 @@ def log_file_checks(root, output, mode):
                        "a setting that is no number is said" if mode == "wrong" else "nothing is said of the setting"))
         checks += [(not cuts and last["a"] == 20000 and numbers[0][0] == ("a", 1), "the whole log is there")]
         return [("PASS" if good else "FAIL", "port_log_watch", what) for good, what in checks]
+    # the number of the last line that each thread of log_test.cpp writes, by mode (20000 in whole and wrong)
     want = {"long": 60010, "memory": 60010, "crash": 60000, "two": 30000}[mode]
     bytes_per_line = 101 if b"\r\n" in whole else 100
     written = bytes_per_line * (last["a"] + last["b"])
@@ -894,6 +969,10 @@ def log_file_checks(root, output, mode):
         (last["a"] == want and last["b"] == (want if mode == "two" else 0) and len(numbers[1]) > 2000,
          "and its end (%d lines)" % len(numbers[1])),
         (abs(written - kept - said) < 4096, "the line says how much (%d KB; %d are)" % (said >> 10, (written - kept) / 1024))]
+    if mode != "two":
+        gone, back = text.count("output: no sound device now"), text.count("output: a sound device opened")
+        checks.append((gone - back == (1 if mode == "crash" else 0),
+                       "it still tells whether there is a sound device (gone %d times, back %d)" % (gone, back)))
     if mode == "crash":
         checks.append((re.search(r"\nport runtime: the game crashed: .*\n\Z", text) is not None or
                        LOG_CRASH_WINDOWS.search(end) is not None, "the crash's lines are there and the last ones"))
@@ -913,18 +992,16 @@ def counter_reading_checks(root, output, mode):
     In the resulting assembly, a reading must call port_time_stamp or
     call port_time_stamp_in_place immediately after rdtsc."""
     naming = {}
-    for base in ("src", "include"):
-        for path in (tools.ROOT / base).rglob("*"):
-            if path.suffix in (".cpp", ".h") and path.is_file():
-                text = re.sub(r"//[^\n]*|/\*.*?\*/", " ", path.read_text(errors="replace"), flags=re.S)
-                if re.search(r"\brdtsc\b", text):
-                    naming[path] = set(re.findall(r'#include\s*[<"]([^">]+)[">]', text))
+    for path in (tools.ROOT / path for path in tools.source_tree.by_name().values()):
+        text = re.sub(r"//[^\n]*|/\*.*?\*/", " ", path.read_text(errors="replace"), flags=re.S)
+        if re.search(r"\brdtsc\b", text):
+            naming[path] = set(re.findall(r'#include\s*[<"]([^">]+)[">]', text))
     files = sorted(path for path in naming if path.suffix == ".cpp")
     included = set().union(*(naming[path] for path in files))
     wrong = []
     for header in sorted(path.name for path in naming if path.suffix == ".h" and path.name not in included):
         line = re.compile(r'^\s*#include\s*"%s"' % re.escape(header), re.M)
-        user = next((path for path in sorted((tools.ROOT / "src").glob("*.cpp"))
+        user = next((path for path in (tools.ROOT / path for path in tools.source_tree.sources())
                      if line.search(path.read_text(errors="replace"))), None)
         if user is None:
             wrong.append("%s is in no file" % header)
@@ -983,7 +1060,9 @@ def runs_of(test, runs, windows=False):
 
 
 def run_settings(extra, root, small, prefix=""):
-    """a run's extra environment with ROOT, SMALL and LONG put in"""
+    """Gives a run's extra environment with folders in place of three words. ROOT at the start of a value becomes the test's
+    root, SMALL the folder on a small disk, and LONG a folder with a very long path (map_pack_checks.long_folder).
+    PREFIX is what the program sees before a host path: "Z:" under Wine, nothing on Linux."""
     return {name: prefix + small if value == "SMALL" else map_pack_checks.long_folder(prefix + str(root)) if value == "LONG" else
             prefix + str(root) + value[4:] if value.startswith("ROOT") else value for name, value in extra.items()}
 
@@ -994,7 +1073,8 @@ FILE_CHECKS = {"time_stamp_test.cpp": counter_reading_checks, "disc_files_test.c
 # from its output, its standard error and its mode
 ERROR_CHECKS = {"memory_test.cpp": written_code_report_checks, "places_test.cpp": places_line_checks,
                 "sse_fixup_test.cpp": fixup_report_checks, "console_test.cpp": console_line_checks,
-                "map_packs_test.cpp": map_pack_checks.pack_line_checks, "disc_files_test.cpp": disc_checks.image_line_checks,
+                "map_packs_test.cpp": map_pack_checks.pack_line_checks, "disc_files_test.cpp": disc_checks.player_line_checks,
+                "map_pack_forms_test.cpp": map_pack_form_checks.form_line_checks,
                 "drives_test.cpp": drives_line_checks, "files_test.cpp": user_folder_line_checks,
                 "lost_files_test.cpp": lost_disk_line_checks,
                 "gamepad_windows_test.cpp": gamepad_line_checks, "gamepad_test.cpp": closed_gamepad_checks,

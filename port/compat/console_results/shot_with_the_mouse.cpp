@@ -1,7 +1,9 @@
 // Checks aim assistance and target tracking for shots at a target beside the crosshair.
-// The mouse and both gamepad modes record the target and time. Only the assisted gamepad shot bends toward it.
+// Three kinds of shot record the target and time: one with the mouse, one with a gamepad, and one whose target carries
+// k_aim_tracking_only, the mark of a mouse shot from another machine (include/players/mouse_aim.h). Only the gamepad shot with
+// aim assistance bends toward the target.
 
-#include "../../../src/aim_assist.cpp"
+#include "../../../src/players/aim_assist.cpp"
 #include "check.h"
 
 s_record_pool *g_object_headers, *g_player_records;
@@ -61,7 +63,7 @@ static void port_test(void)
 	/* Tag zero supplies both the weapon limits and the target biped's flags and range. */
 	static union
 	{
-		s_aim_assist_weapon_definition weapon;
+		s_weapon_definition weapon;
 		s_biped_definition biped;
 	} definition;
 	static s_current_game game;
@@ -85,17 +87,17 @@ static void port_test(void)
 	tag.bytes = (byte *)&definition;
 	s_unit_record *unit = units;
 	unit->weapon_object_indices[0] = 1;
-	unit->secondary_weapon_index = NONE;
+	unit->secondary_weapon_slot = NONE;
 	s_unit_aim_target aim = {};
 	aim.target_object_index = 2;
 	aim.target_marker_index = NONE;
 	aim.primary_aim_strength = 1.0f;
 
-	enum { mouse_aim, gamepad_assisted, gamepad_tracking_only, mode_count };
+	enum { mouse_aim, gamepad_assisted, remote_mouse_aim, mode_count };
 	for (int mode = 0; mode < mode_count; ++mode)
 	{
 		mouse = mode == mouse_aim;
-		aim.aim_flags_low = mode == gamepad_tracking_only ? k_aim_tracking_only : 0;
+		aim.aim_flags_low = mode == remote_mouse_aim ? k_aim_tracking_only : 0;
 		player.last_shot_target_index = NONE;
 		player.last_shot_target_time = 0;
 		point3f origin = {};

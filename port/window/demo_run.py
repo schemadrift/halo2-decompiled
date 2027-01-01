@@ -1,7 +1,7 @@
 """Start port/link.py, watch for the game's window and report the run's outcome.
 Start with run_link to follow the running game or report_run to read its logs and reports.
 
-The link runs in a separate session so demo.py receives the terminal's Ctrl+C first.
+The link runs in a separate session so that only demo.py receives the terminal's Ctrl+C.
 LinkRun.hand_on decides which processes to signal. A window that fails to open also requests a stop."""
 
 import os
@@ -68,18 +68,26 @@ def no_window_advice(words, program="linux"):
 
 
 def windows_run_asked(link):
-    """the seconds the link's --windows-run after -- asks the Windows
-    program to run (WINDOWS_RUN_SECONDS where it names no number), or None
-    when it is not among the options"""
+    """Return the seconds requested by the last --windows-run after --, or None if absent.
+    Use WINDOWS_RUN_SECONDS when the option has no numeric value."""
     seconds = None
     for i, word in enumerate(link):
-        if word == WINDOWS_RUN_OPTION or word.startswith(WINDOWS_RUN_OPTION + "="):
-            text = word[len(WINDOWS_RUN_OPTION) + 1:] if "=" in word else link[i + 1] if i + 1 < len(link) else ""
-            try:
-                seconds = float(text)
-            except ValueError:
-                seconds = WINDOWS_RUN_SECONDS
+        name, separator, text = word.partition("=")
+        if name != WINDOWS_RUN_OPTION:
+            continue
+        if not separator and i + 1 < len(link):
+            text = link[i + 1]
+        try:
+            seconds = float(text)
+        except ValueError:
+            seconds = WINDOWS_RUN_SECONDS
     return seconds
+
+
+def windows_desktop_asked(words):
+    """Return whether these words of a link ask for the Windows program on a desktop of Wine's own (--windows-desktop,
+    alone or with =SIZE)."""
+    return any(word == WINDOWS_DESKTOP_OPTION or word.startswith(WINDOWS_DESKTOP_OPTION + "=") for word in words)
 
 
 def windows_game(out):
@@ -145,8 +153,7 @@ class LinkRun:
     def __init__(self, command, tree, env, out, state, window, images):
         self.out, self.state, self.window, self.images = out, state, window, images
         self.waiting = list(images)     # the programs whose windows have said nothing yet
-        self.desktop = any(word == WINDOWS_DESKTOP_OPTION or word.startswith(WINDOWS_DESKTOP_OPTION + "=")
-                           for word in command)
+        self.desktop = windows_desktop_asked(command)
         self.began = time.time()
         self.link = subprocess.Popen(command, cwd=tree, env=env, start_new_session=True)
         self.handled = 0                # the interrupts so far
@@ -161,7 +168,8 @@ class LinkRun:
         if not said:
             return True
         if len(self.waiting) > 1 and run_reports(self.out, self.began):
-            # the first program's run is over (its report is written) and its window never said: this is the next
+            # A report exists, so assume this message belongs to the next program.
+            # The first program can finish before we read its message.
             self.waiting.pop(0)
         program = self.waiting.pop(0)
         whose = "the Windows program's" if program == "windows" else "the"
@@ -206,7 +214,7 @@ class LinkRun:
             send, whom, number = os.kill, self.link.pid, signal.SIGINT
         elif self.ends_by_group and count <= 2:
             # Under Wine the link expects the game to receive the interrupt too and waits for it before reporting.
-            # A second interrupt makes the game's console handler end it immediately.
+            # If the game receives a second console event, its handler lets the system end it immediately.
             words = self.windows_words(first)
             send, whom, number = os.killpg, self.link.pid, signal.SIGINT
         elif game:
@@ -232,10 +240,13 @@ class LinkRun:
 
 
 def run_link(command, tree, env, out, state=None, window=None, images=("linux",)):
-    """Run command in tree with environment env and return the link's exit status.
+    """Run command in tree with environment env and return the link's exit status, negative if a signal ended it.
 
-    Read the optional state file in images order, removing it between programs.
-    Print each result and replace window's contents with the latest kind, words and program.
+    out is the link's output folder, where the game and the reports are looked for.
+    images names the programs the link runs, in order: "windows", "linux", both or none.
+    Poll the optional state file while the link runs. Remove it after reading a message
+    if another program is expected. A program can finish before its message is read.
+    Print each message read and replace window's contents with the latest kind, words and program.
 
     Ctrl+C, hang-up, termination and a failed window all request a stop,
     which LinkRun.hand_on passes to whoever ends the run well."""
@@ -268,9 +279,11 @@ def print_folder_lines(lines, prefix, heading):
 
 
 def report_run(out, began, sound):
-    """Summarise logs and reports in out written since began.
+    """Summarize logs and reports in out written since began.
     Print window and frame data, graphics and file diagnostics, physics
-    messages, optional sound messages and the reason the run ended.
+    messages, sound messages and the reason the run ended.
+    sound is the dict of the run's sound settings. If it is empty, the run
+    is silent and the sound messages are left out.
     Save the full frame table beside each log that contains frame rows."""
     for log in run_logs(out, began):
         text, read = log_text(log, began)
@@ -303,8 +316,9 @@ def report_run(out, began, sound):
             if drawn.group(1) == "off":
                 print("  so no graphics device drew it: the game drew with its own software path, on the processor, "
                       "its slowest (--cards lists the devices here)")
-        # A missing map can give only a black picture. The game's screens can give other reasons for
-        # a full disk, an unwritable folder or a second copy of the game.
+        # Repeat the log's lines on the game's data and drives, since the picture may not tell the cause.
+        # A missing map can give only a black picture. For a full disk, an unwritable folder or a second
+        # copy of the game, the game's screens can give a wrong reason.
         lines = text.splitlines()
         print_folder_lines(lines, DATA_LINE,
                            "what is wrong with the folder of the game's data (the game's own lines in the run's log):")

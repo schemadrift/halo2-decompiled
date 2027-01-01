@@ -2,7 +2,7 @@
    through Vulkan. It is on with HALO2_PORT_GRAPHICS=vulkan, and on Android where that is not set;
    docs/vulkan.md, "The Vulkan backend", has the rules it draws by.
 
-   For each colour target and depth buffer the device works on, the backend keeps an image on the
+   For each color target and depth buffer the device works on, the backend keeps an image on the
    card. The game reads and writes its targets' memory itself, so each image notes which of the two
    is newer: the memory's pixels go to the image before the backend works on it, and the image's
    come back before the game gets to the memory. A color image keeps a pixel's four bytes in the
@@ -13,12 +13,14 @@
    at each drawn frame's present image and memory are compared.
 
    When the loader, a card or a later call fails, the log says so once and the software path draws
-   on. After a loss the backend tries to open a card again (vulkan/lost_card.h).
+   on. After a loss the backend tries to open a card again unless retries are disabled
+   or the loss limit is reached (vulkan/lost_card.h).
 
    This file finds the loader, chooses the card and opens it. Start at port_vulkan_on.
    On the first call it checks the settings. If Vulkan is requested, port_vulkan_start
    tries the available cards. Follow port_vulkan_start_one in vulkan/device.h back
-   here to port_vulkan_load and port_vulkan_pick.
+   here to port_vulkan_pick. Its call to port_vk_choose ranks the cards
+   and checks the name in HALO2_PORT_VULKAN_DEVICE.
 
    The files in vulkan/ divide the rest of the backend by subject. They form one
    translation unit with this file. Each is included once in the order below and
@@ -45,14 +47,16 @@
 #include "vulkan_api.h"
 #include "../runtime/host_memory.h"
 #include "../window/window.h"
-/* (without that file nothing watches the addresses; the three words port_vulkan_room is asked with) */
+/* Without window_room.c nothing watches the program's free address space. The enum names the three requests
+   that port_vulkan_room answers */
 #if __has_include("../window/window_room.c")
 #define PORT_VK_ROOM_WATCH 1
 #else
 enum { PORT_WINDOW_ROOM_FITS, PORT_WINDOW_ROOM_HOLD, PORT_WINDOW_ROOM_LET_GO };
 #endif
 
-/* The loader was built for the host's own 32-bit rules: on Linux a 64-bit
+/* PORT_VULKAN_SIZE stops the build if a structure does not have the size the loader expects.
+   The loader was built for the host's own 32-bit rules: on Linux a 64-bit
    member sits on a 4-byte boundary, on Windows on an 8-byte one (so a
    structure with one there may be padded within and at its end). A build
    of this file that lays structures out another way (the alignment switch
@@ -131,6 +135,7 @@ PORT_VULKAN_CALLS(PORT_VULKAN_POINTER)
 PORT_VULKAN_CALLS_ASKED(PORT_VULKAN_POINTER)
 #undef PORT_VULKAN_POINTER
 
+#include "vulkan/light_numbers.h"
 #include "vulkan/state.h"
 
 /* ---- failing ---- */
@@ -149,6 +154,21 @@ int PORT_VK_CLOCK(clockid_t which, struct timespec *out);
 #define PORT_VK_CLOCK clock_gettime
 #endif
 static int port_vk_trying;               /* a start on one card of several: not said yet */
+#ifdef __ANDROID__
+static void port_vk_report_failure(const char *what)
+{
+	fprintf(stderr, "graphics: drawing in software: %s\n", what);
+}
+#else
+static void port_vk_report_failure(const char *what)
+{
+	fprintf(stderr, "graphics: Vulkan backend off, the processor draws from here on, which is slow: %s. %s\n", what,
+		strstr(what, "HALO2_PORT_VULKAN_DEVICE") ? "Take that setting out, and the game chooses a card" :
+		"Install the graphics card's current driver (on Linux its 32-bit part too); check-pc, beside the program, says "
+		"what is missing");
+}
+#endif
+
 /* Turns off the Vulkan backend, saves the reason and returns 0.
    The software path takes over. The images stay as they are and
    nothing reads them again. Report the failure once, unless startup
@@ -158,14 +178,7 @@ static int port_vulkan_fail(char const *what)
 {
 	port_vk_shapes_no_more();
 	if (!port_vk_lost && !port_vk_trying)
-#ifdef __ANDROID__
-		fprintf(stderr, "graphics: drawing in software: %s\n", what);
-#else
-		fprintf(stderr, "graphics: Vulkan backend off, the processor draws from here on, which is slow: %s. %s\n", what,
-			strstr(what, "HALO2_PORT_VULKAN_DEVICE") ? "Take that setting out, and the game chooses a card" :
-			"Install the graphics card's current driver (on Linux its 32-bit part too); check-pc, beside the program, says "
-			"what is missing");
-#endif
+		port_vk_report_failure(what);
 	port_vk_why = what;
 	port_vulkan_state = -1;
 	return 0;
@@ -430,8 +443,10 @@ static int port_vk_subgroups_of(VkPhysicalDeviceSubgroupProperties *subgroups)
 	return 1;
 }
 
-/* the choice made for the backend, and the device's first queue family that
-   draws and computes, or the first that draws */
+/* port_vulkan_pick chooses the card and its queue family, and notes what the shaders must know of
+   the card. It returns 1, or 0 through port_vulkan_fail if there is no card or no queue that draws.
+   The family is the first that draws and computes, or the first that draws.
+   The choice of the card: */
 static int port_vk_take;                         /* which: PORT_VK_TAKE_ANY until a card is lost */
 static unsigned port_vk_passed;                  /* those that could not be used */
 static int port_vk_place, port_vk_left;          /* the one chosen last, and how many graphics cards after it */
@@ -460,10 +475,11 @@ static int port_vulkan_pick(void)
 		   vector in place of its flat rows (graphics_shader_vertex.c) */
 		port_vk_few_parts = properties.rest.limits.maxVertexOutputComponents < 4 * PORT_VULKAN_CORNER_VECTORS ||
 			properties.rest.limits.maxFragmentInputComponents < 4 * PORT_VULKAN_CORNER_VECTORS;
-		port_shader_few_parts(port_vk_few_parts);
-		/* the subgroup reads on llvmpipe at Vulkan 1.1 */
+		port_shader_set_few_outputs(port_vk_few_parts);
+		/* make sure that the name ends */
 		properties.deviceName[sizeof(properties.deviceName) - 1] = 0;
-		/* (llvmpipe divides by the processor's own instruction) */
+		/* llvmpipe divides by the processor's own instruction. At Vulkan 1.1 its shaders can also
+		   read a triangle's flat numbers from their subgroup's first lane (vulkan/state.h) */
 		port_vk_divides = port_vk_processor && strstr(properties.deviceName, "llvmpipe") != NULL;
 		port_vk_first_lane = !(lane && !strcmp(lane, "0")) && !port_vk_few_parts && port_vk_instance_11 && properties.apiVersion >= VK_API_VERSION_1_1 &&
 			strstr(properties.deviceName, "llvmpipe") != NULL;
@@ -524,7 +540,7 @@ static void port_vk_code_open(void);
 static void PORT_HOST_CALL port_vk_memory_handed_on(void *address, size_t length, unsigned long protection);
 
 /* set when the host device was opened with its rasterization order
-   attachment access extension: the colour passes have their colour
+   attachment access extension: the color passes have their color
    attachment as an input attachment too, read in the order the pixels
    are drawn, and the pixel stage's shaders that blend do the blend
    themselves in the software path's steps (graphics_shader_combine.c); else the
@@ -532,16 +548,32 @@ static void PORT_HOST_CALL port_vk_memory_handed_on(void *address, size_t length
    for that) */
 static int port_vk_blend_reads;
 /* set when the host device was opened with the same extension's depth read in order as
-   well (and port_vk_blend_reads): the pass with the colour image has the depth buffer's
-   image as its second input attachment, and the pixel stage's shaders that work out
-   their own depth test it early (graphics_shader_fragment.c's
+   well (and port_vk_blend_reads). A pass with both color and depth images has the depth
+   image as its second input attachment. In that pass, shaders that work out their own
+   depth test it early when the depth and stencil settings allow it
+   (vulkan/shaders.h's port_vk_depth_read_of, graphics_shader_fragment.c's
    port_shader_early_depth_test, struct port_shader_key's depth_read).
    HALO2_PORT_VULKAN_DEPTH_READ=0 leaves it off */
 static int port_vk_depth_reads;
 /* set where the card shades the lighter way (docs/shaders.md): port_vk_light_choose */
 static int port_vk_light;
-/* and there, where its samplers take several reads along a slant, and where it
-   holds a depth past the range's end at that end */
+/* How the lighter vertex shader finds a corner. Only SHARED uses an indexed draw. */
+enum { PORT_VK_OWN, PORT_VK_SHARED, PORT_VK_CHIP };
+static int port_vk_corner_mode;
+static size_t port_vk_corner_range = PORT_VULKAN_VERTEX_BYTES;
+/* Byte offset of this part in the corner buffer. In the lighter way, each
+   part stores its corner numbers immediately after the space for corners. */
+static size_t port_vk_corners_at(size_t part)
+{
+	return part * (PORT_VULKAN_VERTEX_BYTES + (port_vk_light ? PORT_VULKAN_NUMBER_BYTES : 0));
+}
+/* Byte offset of this part's list of corner numbers in the lighter way. */
+static size_t port_vk_numbers_at(size_t part)
+{
+	return port_vk_corners_at(part) + PORT_VULKAN_VERTEX_BYTES;
+}
+/* set in the lighter way alone: where the card's samplers take several reads along
+   a slant, and where it holds a depth past the range's end at that end */
 static int port_vk_slants, port_vk_clamps;
 
 /* whether the host names an extension: the instance's (physical NULL) or
@@ -570,9 +602,10 @@ static int port_vulkan_start_one(void);
 static void port_vk_release(void);
 int PORT_WINDOW_CALL port_vulkan_room(int what, unsigned megabytes);
 
-/* the backend on the best card that can be used: one that cannot be opened,
-   cannot draw on the game's color images or has no queue that draws gives
-   its place to the next unless a card was asked for by name */
+/* Starts the backend on the best card that can be used. Returns 1, or 0 through
+   port_vulkan_fail if none can. A card that cannot be opened, cannot draw on the
+   game's color images or has no queue that draws gives its place to the next
+   unless a card was asked for by name */
 static int port_vulkan_start(void)
 {
 	port_vk_passed = 0;
@@ -648,15 +681,15 @@ int port_vulkan_on(void)
 	return state > 0;
 }
 
-/* 1 where the pixel stage's shaders read the triangle's flat
-   numbers from their subgroup's first lane (port_vk_first_lane) */
+/* 1 when the backend is on and first-lane reads are enabled for exact pixel shaders
+   (port_vk_first_lane). Lighter shading ignores this setting. */
 int port_vulkan_first_lane(void)
 {
 	return port_vulkan_on() && port_vk_first_lane;
 }
 
-/* the lanes of the device's subgroup where the shaders read
-   the first lane (port_vk_subgroup_size), else 0 */
+/* The device's subgroup size when port_vulkan_first_lane returns 1,
+   else 0. This applies even when lighter shading is selected. */
 unsigned long port_vulkan_subgroup_lanes(void)
 {
 	return port_vulkan_on() && port_vk_first_lane ? (unsigned long)port_vk_subgroup_size : 0;

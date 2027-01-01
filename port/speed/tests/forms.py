@@ -1,5 +1,7 @@
-"""Tests drawing configurations and their measurement for the speed test runner, without the game.
-The checks cover a form's settings, the order and averages of turns, and access to a running program's memory."""
+"""Tests of compare_forms.py and the parts of measure/ that it uses, without the game.
+A form is a name with settings of the drawing. A turn is a stretch of a run drawn by one form.
+The checks cover a form's settings, the order and averages of turns, a run's processors and its way of drawing, and
+access to a running program's memory."""
 import argparse
 import os
 import shutil
@@ -50,14 +52,15 @@ def processors_of_a_run():
           processors.own_processors(range(10), 8, 0, nodes) == set(range(2, 10)), held + near)
 
 
-def means():
+def turn_means_and_summary():
+    """Check turn measurements across a counter wrap, comparisons within rounds and the summary table."""
     mean, error = turn_tables.mean_error([1.0, 2.0, 3.0, 4.0])
     check("turns: a mean and its standard error, none for one value", mean == 2.5 and close(error, 0.6454972) and
           turn_tables.mean_error([5.0]) == (5.0, None) and turn_tables.mean_error([]) == (None, None))
     # (the load doubles in the second round)
     turns = [{"form": form, "round": number, "work": work, "fps": 10.0, "got": 2.0, "draws": 697.0}
              for form, number, work in ((0, 0, 100.0), (1, 0, 80.0), (1, 1, 160.0), (0, 1, 200.0))]
-    rows = first, second = turn_tables.summarise(["start", "end"], turns, 4)
+    rows = first, second = turn_tables.summarize(["start", "end"], turns, 4)
     check("turns: a form against the first of the same round, whatever the load between rounds",
           first["turns"] == second["turns"] == 2 and first["less"] is None and close(second["less"], 0.2) and
           close(second["less_error"], 0) and second["work"] == 120.0 and close(second["most"], 4000 / 120.0), rows)
@@ -90,7 +93,7 @@ def names_of_a_program():
 
 
 def memory_of_a_run():
-    """Check that the test runner can read a variable across a program restart and write it afterward.
+    """Check that compare_forms.Game can read a variable across a program restart and write it afterward.
     The program restarts itself as the port does to set up its memory layout.
     It waits for a byte from the test before calling execv. It signals after
     setting port_own to 5. The same signal can occur if execv fails.
@@ -114,18 +117,18 @@ int main(int argc, char **argv)
         return
     process = subprocess.Popen([program], start_new_session=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
     game = compare_forms.Game(os.path.dirname(program), process, symbols.addresses_of(program, {"port_own"}))
-    got = [game.number("port_own")]
+    got = [game.read_number("port_own")]
     process.stdin.write(b"1")
     process.stdout.read(1)
-    got.append(game.number("port_own"))
+    got.append(game.read_number("port_own"))
     game.set({"port_own": 7})
-    got.append(game.number("port_own"))
+    got.append(game.read_number("port_own"))
     process.kill()
     process.wait()
     process.stdin.close()
     process.stdout.close()
     try:
-        game.number("port_own")
+        game.read_number("port_own")
         gone = False
     except compare_forms.GameEnded:
         gone = True

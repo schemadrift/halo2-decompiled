@@ -1,8 +1,11 @@
 // Checks the slot address a command script passes to its child behavior.
-// The evaluator needs the full address.
-// @part a differ: the slot a script's behaviour hands on
+// The console pushes all four bytes of the address, and the evaluator needs them all.
+// With GAME_BUILD off, the original callback type declares the argument as bool.
+// The cast in this test turns every nonzero address into true before the call.
+// With GAME_BUILD on, the argument is a long and keeps all four bytes.
+// @part a differ: the slot a script's behavior hands on
 
-#include "../../../src/actor_behavior_command_script.cpp"
+#include "../../../src/ai/behaviors/actor_behavior_command_script.cpp"
 #include "numbers.h"
 
 s_slot_handler *g_actor_behavior_handler_table[k_slot_type_count];
@@ -37,7 +40,7 @@ static void port_test(void)
 	((s_command_script_behavior_state *)&actor->slots[0])->child_active = true;
 	for (int i = 0; i < 20000; i++)
 	{
-		/* The first two arguments have the same low byte but different upper bytes. */
+		/* The first two slot values have the same low byte but different upper bytes before the cast. */
 		long slot = i == 0 ? 0 : i == 1 ? (long)0xffffff00 : (long)port_step();
 		port_argument = ~slot; /* A missing call must also fail the comparison. */
 		short result = actor_behavior_command_script_choose(0, 0, (t_slot_choice_argument)slot);

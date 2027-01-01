@@ -7,14 +7,14 @@ from runner.saves_folders import saves_at
 from runner.screens import describe, focus_on_screen, state_at, top_screen
 from runner.scripts import expected_row, expected_screen
 
-# the presses of a run that set its clock (own_times)
+# own_times needs at least so many presses that have a time on both clocks
 OWN_LEAST = 3
 # A change can appear in the screen readings just before the runner sees the button count.
 READ_LOOKBACK_SECONDS = 0.015
 CUTOFF_MARGIN_SECONDS = 0.01
 
 # what a press's row keeps of the picture beside it
-FRAME_KEYS = ("number", "second", "lit", "pixels", "colours", "crc")
+FRAME_KEYS = ("number", "second", "lit", "pixels", "colors", "crc")
 
 
 def own_times(report, rows, made):
@@ -25,8 +25,9 @@ def own_times(report, rows, made):
     from that second for each matching press. The runtime gets a step no earlier than the runner makes it.
     Some steps reach it at once, so the largest difference gives the offset to add to the runtime's clock.
 
-    The harness records a press when it reads the runtime's line. The delay varies by up to four tenths of a
-    second. A move can change the row in that time. The game's own reads cannot set the clock because the delay
+    The Linux harness records a press when it reads the runtime's line. The Windows harness estimates the
+    press time from nearby timestamps. A move can change the row before the line arrives.
+    The game's own reads cannot set the clock because the delay
     from a press to its read is what we want to measure."""
     apart = [made[r["line"]] - r["script second"] for r in rows
              if r["line"] in made and r.get("script second") is not None]
@@ -40,9 +41,10 @@ def own_times(report, rows, made):
 
 
 def presses_without_report(steps, watch, reads, made, moves):
-    """The presses of a run that left no report, as the guard's stop leaves none: at the seconds MADE at which the
-    runner made the steps, with its own MOVES among them, or else at the script's times (which count from the game's
-    input start-up, a tenth of a second or so after its start), as far as the run was read."""
+    """Reconstruct the presses in time order when a run leaves no report. This happens when the guard stops the run.
+    MADE maps script lines to the seconds when the runner made the steps. MOVES lists the runner's own taps, each
+    in the form [second, button, ...]. If MADE is empty, use the script's times up to the last reading of the run.
+    Those count from the game's input start-up, a tenth of a second or so after its start."""
     last = max([watch[-1][0] if watch else 0.0] + [read["second"] for read in reads])
     seconds = made or {s["line"]: s["time"] for s in steps if s["time"] is not None and s["time"] <= last}
     presses = [{"line": s["line"], "run second": seconds[s["line"]], "what": "%s%s %s (%s time)" % (
@@ -55,8 +57,8 @@ def presses_without_report(steps, watch, reads, made, moves):
 
 
 def released_read(press, releases, made):
-    """The read of a tap that the runner's look missed, since the count of one read lasts one frame: the runtime's
-    release says that the game read it, within a frame of the tap. None where there is no such release."""
+    """Recover a tap the runner missed between polls. Its count can disappear on the next gamepad read.
+    The runtime's release says that the game has read it by then. None where there is no such release."""
     at = press.get("run second")
     if at is None or not press["what"].endswith(" tap"):
         return None
@@ -72,14 +74,18 @@ def released_read(press, releases, made):
 
 
 def screen_verdict(expected, screen):
-    """Whether a press that names the screen EXPECTED came on it; SCREEN is the one it came on."""
+    """Return "yes" or "no" for whether a press came on the screen EXPECTED that its step names.
+    SCREEN is the one it came on. Return "-" if the step names no screen or allows any, and "no screen read"
+    if SCREEN is None."""
     if expected is None or expected == "any":
         return "-"
     return "no screen read" if screen is None else "yes" if screen == expected else "no"
 
 
 def row_verdict(expected, row):
-    """The same for the row in focus: [row, rows], None in EXPECTED for a number that the script cannot know."""
+    """Return "yes" or "no" according to whether the focused row matches EXPECTED.
+    Each pair gives the row number and the number of rows. Ignore a number that the script leaves as None.
+    Return "-" if EXPECTED is None and "no row read" if a row is expected but ROW is None."""
     if expected is None:
         return "-"
     return "no row read" if row is None else "yes" if all(e is None or e == r for e, r in zip(expected, row)) else "no"
@@ -89,7 +95,7 @@ def press_rows(report, watch, names, steps, reads=(), progress=(), saves=(), lin
                made=None, moves=None):
     """Return one row for each script press and check its screen and focused row against the script.
     Record the top screen when the press arrives. Use where_it_acted to find the screen and row to check.
-    For a read, record its second, frame, screen, highest count of frames held down and number of d-pad moves.
+    For a read, record its second, frame, screen, highest count of reads down and estimated number of d-pad moves.
     Record the screen before the next press or the end of the run. Keep the numbers from the newest frame
     before that boundary and, with SAVES, the save folder count.
 
@@ -169,7 +175,8 @@ def press_read_times(rows):
 def answers(rows, turns, pictures):
     """Record when the game read each press, when the screen or focus changed and when its picture appeared.
     TURNS lists screen and focus changes in time order. PICTURES holds (second, frame number) pairs.
-    A press with no change before the next read has no answer."""
+    Look for a change from just before the read until the next read. Skip the frame already underway
+    when the change appears. Leave the answer as None if the read, the change or a later frame is missing."""
     reads = press_read_times(rows)
     for i, r in enumerate(rows):
         r["answer"] = None

@@ -1,7 +1,13 @@
 /* port/graphics/own_test.cpp
    Test whether Vulkan prepares the pipelines for the game's own passes
    before their first draw (graphics_own.c, port_vk_own_begin in
-   vulkan/level_shapes.h).
+   vulkan/level_shapes.h). The game's own code draws these passes, and no
+   material of a level names them. A shape is the set of draw states that
+   determines the shader and pipeline.
+
+   Start at main. keep_pass saves a pass, pass_draw draws one and draw_all
+   draws them all. every_redrawn_pass_keeps_its_picture runs the rounds of
+   draws whose counts are listed below.
 
    Save each pass's states and draw a rectangle with them. shape_tests.py
    compares the pixels with the software path's and checks when Vulkan
@@ -9,17 +15,18 @@
 
      own RANK [few | turn]
 
-   Include passes up to RANK. Rank 0 covers passes seen on more than one
-   map. Rank 1 adds those seen on one map or known from the code alone.
+   Include passes up to RANK. Rank 0 covers the usual passes that most
+   levels or the menus draw. Rank 1 adds passes that few levels draw
+   or that are known from the code alone.
    The output gives these counts in order.
 
-     pass   Pass number, picture checksum, pipelines made at this draw.
+     pass   Pass number, picture checksum, attempts to make pipelines at this draw.
      own    Passes, shapes added to the list, made ahead, used by a draw,
-            pipelines made at draws.
+            attempts to make pipelines at draws.
      again  Passes used in levels, unused pipelines released before the
-            first draws, used pipelines released after them, pipelines
-            made at the second draws (after a level loads) and at the third.
-     still  Pipelines made at draws after another level loads while the
+            first draws, used pipelines released after them, attempts to
+            make pipelines at the second draws (after a level loads) and at the third.
+     still  Attempts to make pipelines at draws after another level loads while the
             previous level's pipelines are still available.
 
    Between rounds of draws, present enough frames for unused pipelines
@@ -34,8 +41,8 @@ enum { WIDTH = 640, HEIGHT = 480, MOST = 256, SIDE = 60 };
 
 typedef struct port_level_pass level_pass;
 
-/* the game's pointers to a level (graphics_level.c names them weakly):
-   here one without a material */
+/* The game's pointers to a loaded level, which graphics_level.c names weakly.
+   load_empty_level points them at a level without materials. */
 struct s_tag_instance;
 struct s_structure_bsp_tag;
 struct s_loaded_scenario;
@@ -56,7 +63,7 @@ static DWORD const states[] = {
 	D3DRS_STENCILWRITEMASK };
 static DWORD const kept_stage_states[] = {
 	D3DTSS_ADDRESSU, D3DTSS_ADDRESSV, D3DTSS_ADDRESSW, D3DTSS_MAGFILTER, D3DTSS_MINFILTER, D3DTSS_MIPFILTER, D3DTSS_MIPMAPLODBIAS,
-	D3DTSS_MAXMIPLEVEL, D3DTSS_COLORSIGN, D3DTSS_ALPHAKILL };
+	D3DTSS_MAXMIPLEVEL, D3DTSS_COLORSIGN, D3DTSS_ALPHAKILL, D3DTSS_BORDERCOLOR };
 enum { STATES = sizeof(states) / sizeof(states[0]), STAGE_STATES = sizeof(kept_stage_states) / sizeof(kept_stage_states[0]) };
 
 struct kept
@@ -93,7 +100,10 @@ static int __cdecl keep_pass(level_pass const *told, void *)
 
 /* ---- the pictures the stages read ---- */
 
-/* the first three are ones the game draws into; the bitmaps are swizzled */
+/* The kinds of picture. The first three stand for surfaces the game draws into. The WORDS
+   ones are linear textures from the game's memory, WORDS_FOUR with four bits a channel.
+   The bitmaps are swizzled. SURFACE and WORDS have sides of SIDE texels, which is not a
+   power of two. The sides of all the others are powers of two. */
 enum { SURFACE, SURFACE_SQUARE, SURFACE_SWIZZLED, WORDS, WORDS_SQUARE, WORDS_FOUR, BITMAP, BITMAP_565, BITMAP_4444, BITMAP_1555,
 	PICTURES };
 static D3DTexture linear[PICTURES], *swizzled_picture[PICTURES];
@@ -181,7 +191,7 @@ static void plain_states(void)
 		D3DDevice_SetTexture(s, NULL);
 }
 
-static void colours(float x, float y, float width, float height, DWORD turn)
+static void draw_gradient(float x, float y, float width, float height, DWORD turn)
 {
 	static float const none[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 	DWORD const colors[4] = { 0xff4060a0 ^ turn, 0x80e0c020 ^ turn, 0x20109060 ^ turn, 0xc0f0f0f0 ^ turn };
@@ -254,7 +264,7 @@ static void pictures(void)
 		D3DDevice_SetRenderTarget(i == SURFACE_SWIZZLED ? level : &targets[i], NULL);
 		set_viewport(0, 0, side, side);
 		D3DDevice_Clear(0, NULL, CLEAR_COLOR, 0xff102030, 1.0f, 0);
-		colours(0.0f, 0.0f, (float)side, (float)side, i * 0x00301020);
+		draw_gradient(0.0f, 0.0f, (float)side, (float)side, i * 0x00301020);
 	}
 	D3DDevice_SetRenderTarget(back, depth);
 	set_viewport(0, 0, WIDTH, HEIGHT);
@@ -296,13 +306,12 @@ static void pass_draw(kept const &k, float x, float y)
 		D3DDevice_SetTexture(s, picture(which));
 		for (int i = 0; i < STAGE_STATES; i++)
 			D3DDevice_SetTextureStageState(s, (D3DTEXTURESTAGESTATETYPE)kept_stage_states[i], k.stage[s][i]);
-		D3DDevice_SetTextureStageState(s, D3DTSS_BORDERCOLOR, 0);
 		/* Swizzled textures use coordinates from 0 to 1. Linear textures use texels. */
 		sides[s] = which == SURFACE_SWIZZLED || which >= BITMAP ? 1.0f :
 			which == SURFACE || which == WORDS ? (float)SIDE : 64.0f;
 	}
 
-	/* The pass leaves the combiner constants to the draw. Choose values that give visible colours. */
+	/* The pass leaves the combiner constants to the draw. Choose values that give visible colors. */
 	for (int i = 0; i < 8; i++)
 	{
 		program.PSConstant0[i] = 0x90a0b0c0u - i * 0x08102018u;
@@ -346,7 +355,7 @@ static unsigned long draw_all(DWORD sums[MOST], unsigned long made[MOST])
 	{
 		int const last = first + CELLS < pass_count ? first + CELLS : pass_count;
 		D3DDevice_Clear(0, NULL, CLEAR_ALL, 0xff203040, 1.0f, 0);
-		colours(0.0f, 0.0f, (float)WIDTH, (float)HEIGHT, 0);
+		draw_gradient(0.0f, 0.0f, (float)WIDTH, (float)HEIGHT, 0);
 		for (int i = first; i < last; i++)
 		{
 			unsigned long const before = made_at_draws();
@@ -415,7 +424,8 @@ static void quiet(int presents)
 }
 
 /* Open the device and prepare the pictures the passes will read.
-   The first clear with a depth buffer puts the passes on the backend's list. */
+   At the first clear with a depth buffer, Vulkan starts preparing the passes
+   through the rank its settings select, unless preparation is off. */
 static bool prepare_device(bool skip_extra_draws)
 {
 	D3DPRESENT_PARAMETERS parameters = present_parameters(WIDTH, HEIGHT);
@@ -531,17 +541,18 @@ static void load_next_level(void)
 	quiet(16);
 }
 
-/* Compare the first pictures with those drawn after each level loads. */
+/* Compare the original pictures with the first pictures drawn after each level loads.
+   The extra draw in the first level measures pipeline creation. Its pictures are not checked. */
 static void every_redrawn_pass_keeps_its_picture(int rank)
 {
 	static DWORD sums[MOST], sums_again[MOST];
-	unsigned long made[MOST], given[5];
+	unsigned long made[MOST], given[PIPELINE_COUNTS];
 
 	/* Let unused pipelines go before the first draws. */
 	quiet(64);
 	port_vulkan_pipeline_counts(given);
-	unsigned long const unused_released = given[1];
-	unsigned long const used_released = given[0];
+	unsigned long const unused_released = given[RELEASED_UNUSED];
+	unsigned long const used_released = given[RELEASED_USED];
 	draw_first_pictures(sums, made);
 
 	/* Let used pipelines go too, then draw twice in the first level. */
@@ -552,7 +563,7 @@ static void every_redrawn_pass_keeps_its_picture(int rank)
 	bool const changed = memcmp(sums, sums_again, sizeof(sums)) != 0;
 	D3DDevice_Swap(0);
 	unsigned long const third = draw_all(sums_again, made);
-	printf("again %d %lu %lu %lu %lu\n", levels, unused_released, given[0] - used_released, second, third);
+	printf("again %d %lu %lu %lu %lu\n", levels, unused_released, given[RELEASED_USED] - used_released, second, third);
 
 	load_next_level();
 	printf("still %lu\n", draw_all(sums_again, made));
@@ -567,6 +578,9 @@ int main(int count, char **words)
 	int const rank = count > 1 ? atoi(words[1]) : 1;
 	if (!prepare_device(count > 2))
 		return 1;
+	/* Exclude the automatic depth check so its pipelines do not count toward the game's passes.
+	   host/layers_test.c checks the automatic choice. */
+	port_pixel_layers_nearer_choose(0.0f);
 
 	int const told = collect_passes(rank, before);
 	every_pass_is_reported(told);

@@ -1,4 +1,5 @@
-/* Test how check-pc starts a part and collects its results, including a line cut short.
+/* Test how check-pc starts a part, collects its results, with a line cut short among them, and wraps the lines of its
+   report; and by which of a file's attributes it knows one that Windows may have to fetch from the network.
    Stand in for the pipe and clock on 64-bit Linux and discard the other Windows calls.
 
    clang -std=c99 -O1 -fms-extensions -fshort-wchar -Wno-ignored-attributes -Iport/platform \
@@ -24,8 +25,8 @@ FILE *port_windows_c_library_stdout(void) { return stdout; }
    Supply them one at a time so a full buffer still has to drain the pipe. */
 static const char *pending;
 static int polls, elapsed_ms, stuck;
-enum { OUTPUT_HANDLE = 1, ERROR_HANDLE = 2 };
-static int inherited[3];
+enum { OUTPUT_HANDLE = 1, ERROR_HANDLE = 2, INPUT_HANDLE = 3 };
+static int inherited[4];
 
 intptr_t _get_osfhandle(int file) { return file; }
 
@@ -83,12 +84,13 @@ static int test_part_output(void)
 	struct part_output out = {text, sizeof(text), 0};
 	build_part_command(line, program, sizeof(program) / sizeof(program[0]) - 1, "memory");
 	CHECK(!memcmp(line, expected, sizeof(expected)));
-	prepare_handles(&start, OUTPUT_HANDLE, ERROR_HANDLE);
-	CHECK(start.output == (void *)OUTPUT_HANDLE && start.errors == (void *)ERROR_HANDLE);
-	CHECK(inherited[OUTPUT_HANDLE] && inherited[ERROR_HANDLE]);
+	prepare_handles(&start, INPUT_HANDLE, OUTPUT_HANDLE, ERROR_HANDLE);
+	CHECK(start.input == (void *)INPUT_HANDLE && start.output == (void *)OUTPUT_HANDLE && start.errors == (void *)ERROR_HANDLE);
+	CHECK(inherited[INPUT_HANDLE] && inherited[OUTPUT_HANDLE] && inherited[ERROR_HANDLE]);
 	memset(inherited, 0, sizeof(inherited));
-	prepare_handles(&start, OUTPUT_HANDLE, -1);
-	CHECK(!start.errors && inherited[OUTPUT_HANDLE] && !inherited[ERROR_HANDLE]);
+	prepare_handles(&start, -1, OUTPUT_HANDLE, -1);
+	CHECK(!start.input && !start.errors && inherited[OUTPUT_HANDLE]);
+	CHECK(!inherited[INPUT_HANDLE] && !inherited[ERROR_HANDLE]);
 
 	CHECK(collect_output(NULL, 0, &out, &status, PART_LIMIT_SECONDS) == 0);
 	CHECK(status == 7 && polls == 2 && !*pending && out.used == sizeof(text) - 1);
@@ -120,6 +122,16 @@ static int test_wrapping(void)
 	return 0;
 }
 
+/* A file's attributes, written out here once more so that a wrong number in pc_check_base.c is found. */
+enum { NORMAL = 0x80, OFFLINE = 0x1000, RECALL_ON_OPEN = 0x40000, RECALL_ON_DATA_ACCESS = 0x400000 };
+
+/* Run the tests above, then test how note_again and tell_part read the lines of a part.
+   The letter after "pc-check:" identifies the result (pc_check.h). P means passed, F failed, N to know,
+   S not checked, B an item this PC does not need, A a start that found a place taken, W words for the
+   window alone. An unknown letter counts as to know. In tell_part an empty message counts only with W.
+   In note_again an A followed by a space counts as a start even if the message is empty.
+   The line in partial has no newline: its start counts, but the name may be cut short and is not kept.
+   Return 0, or the line of the first check that fails. */
 int main(void)
 {
 	const struct part example = {"memory", "", "", 30, NULL};
@@ -135,9 +147,8 @@ int main(void)
 	failure = test_wrapping();
 	if (failure)
 		return failure;
-	CHECK(!on_the_net(NOT_THERE) && !on_the_net(0x80));
-	CHECK(on_the_net(0x1000) && on_the_net(0x40000) && on_the_net(0x400000));
-	CHECK(strcspn("", " ") == 0 && strcspn("a b", "") == 3 && strcspn("a\rb\n", "\r\n") == 1);
+	CHECK(!on_the_net(NOT_THERE) && !on_the_net(NORMAL));
+	CHECK(on_the_net(OFFLINE) && on_the_net(RECALL_ON_OPEN) && on_the_net(RECALL_ON_DATA_ACCESS));
 	note_again(partial);
 	CHECK(taken_at_first.starts == 1 && taken_at_first.most == 1 && !*taken_at_first.who);
 	tell_part(&example, lines, 0, 1);

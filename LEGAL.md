@@ -27,6 +27,9 @@ Halo, Halo 2, Xbox, Bungie, Microsoft, 343 Industries and related names and
 marks are trademarks or registered trademarks of their respective owners.
 They are used here only to identify the software being studied.
 
+The game was built with a physics library of a third party, Havok, which is a
+trademark of its owner, and this project has no tie to it.
+
 ## What the repository does not contain
 
 The repository does not contain, and does not distribute:
@@ -60,10 +63,11 @@ Contributors are responsible for complying with the laws that apply to them.
 
 ## Source of the code in this repository
 
-The code in this repository is intended to be independently recreated source:
-written by contributors from their own analysis of the retail executable and
-the program's observable behaviour. It is not, and is not intended to
-contain, Bungie's original source code or code copied from leaked material.
+The code in this repository is the project's own recreated source: written by
+contributors from analysis of the retail executable and the program's
+observable behaviour, with the references described in
+[PROVENANCE.md](PROVENANCE.md). It is not, and is not intended to contain,
+Bungie's original source code or code copied from leaked material.
 
 Contributions derived from leaked, confidential, stolen or NDA-restricted
 material, or from any other unauthorised source, are not accepted. The
@@ -89,12 +93,16 @@ CC0 1.0, and copies of those versions stay under CC0.
 - Nothing in this repository grants any licence to Halo 2's game content,
   code, trademarks or other proprietary material. Those remain the property
   of their respective owners.
-- The licence includes one additional permission under section 7 of the GPL,
+- The licence includes an additional permission under section 7 of the GPL,
   for linking or combining with the libraries of the Microsoft Xbox
   Development Kit. Its text is in the README's
   [Additional permission for the Xbox Development Kit](README.md#additional-permission-for-the-xbox-development-kit).
-- Some data in the repository comes from third-party projects under their own
-  licences; the README's Licence section lists them.
+- A second one covers the libraries of other platforms' development kits, for
+  the work of the contributors who grant it. The README has its text and says
+  who they are:
+  [Additional permission for other development kits](README.md#additional-permission-for-other-development-kits).
+- The project [removed the data from halo-symbol-atlas](PROVENANCE.md#known-issues-under-review)
+  that it had used under CC BY 4.0.
 
 ## Contact
 

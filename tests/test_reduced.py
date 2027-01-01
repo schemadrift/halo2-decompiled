@@ -7,14 +7,18 @@ import pytest
 
 import build
 import reduced
+from image_samples import FakeImage, call
 from linkmap import LinkMap
 from permute_samples import GRAPH_ROWS, MARKERS, SOURCE, body, marker
 from standins import Marked
 
 
 def test_d3d_members_linked_as_objects_count_as_library_code():
-    """The map normally lists library members as 'library:object.obj'.
-    The build extracts some D3D members and links them by filename alone."""
+    """Check that extracted D3D objects still count as library code.
+
+    The map normally lists members as 'library:object.obj'. The build
+    extracts some D3D members and links them by filename alone.
+    """
     assert reduced.library_object('libcmt:memcpy.obj') and reduced.library_object('pusher.obj')
     assert not reduced.library_object('b.obj')
 
@@ -161,7 +165,11 @@ def test_reduced_units_follow_retail_callees_to_the_given_depth():
 
 
 def test_reduced_units_stop_at_stubs_and_leave_out_callers():
-    """In permute_samples, the stub calls e.cpp and f.cpp calls the target."""
+    """Check that the reduced build follows calls only forward and stops at stubs.
+
+    In permute_samples the stub calls a function in e.cpp, and a function
+    in f.cpp calls the target. Neither file belongs in this build.
+    """
     units = reduced.reduced_units(0x100, GRAPH_ROWS, MARKERS)
     assert 'src/e.cpp' not in units and 'src/f.cpp' not in units
 
@@ -209,27 +217,21 @@ FIXUPS: 1005 60 20
 '''
 
 
-class Image:
-    """A Pe stand-in with absolute fixup addresses and one 32-bit value per address."""
-
-    def __init__(self, fixups, dwords):
-        self.fixups, self.dwords = fixups, dwords
-
-    def read(self, va, size):
-        return self.dwords[va].to_bytes(4, 'little', signed=self.dwords[va] < 0)
-
-
 def test_pinning_units_take_address_takers_and_stub_callers():
     """Address references and stub calls constrain the calling convention.
     e.obj takes target's address and c.obj takes its callee's address.
     Both the stub and d.obj call target. Only the stub is built without
     link-time code generation, so only its call pins the convention."""
     linkmap = LinkMap(PINNING_MAP)
-    # FIXUPS gives the first relative field's offset and two hex deltas.
-    # Each call displacement is relative to the end of its four-byte field.
-    image = Image({0x402000, 0x401045}, {
-        0x401005: 0x401020 - 0x401009, 0x401065: 0x401000 - 0x401069, 0x401085: 0x401000 - 0x401089,
-        0x402000: 0x401000, 0x401045: 0x401020})
+    # FIXUPS points to the displacement one byte after each call opcode.
+    code = {
+        0x401004: call(0x401004, 0x401020),
+        0x401064: call(0x401064, 0x401000),
+        0x401084: call(0x401084, 0x401000),
+        0x402000: (0x401000).to_bytes(4, 'little'),
+        0x401045: (0x401020).to_bytes(4, 'little'),
+    }
+    image = FakeImage(code, fixups={0x402000, 0x401045})
     sources = {'a.obj': 'src/a.cpp', 'b.obj': 'src/b.cpp', 'c.obj': 'src/c.cpp', 'd.obj': 'src/d.cpp',
                'e.obj': 'src/e.cpp', 'stubs_s.obj': 'src/stubs/s.cpp'}
     target = linkmap.find('target')[0]

@@ -1,5 +1,10 @@
 """port/runtime/linux/check_pc_cases.py: the PCs check_pc_checks.py makes up,
-and the lines check-pc.sh must say on each of them."""
+and the lines check-pc.sh must say on each of them.
+
+Begin at ORDER, the PC on which everything passes. CASES has all the PCs: each
+says what it changes of ORDER and which lines that brings. INSTEAD says which
+lines of the PC in order go when such a line comes. What stands above ORDER,
+and between ORDER and CASES, are the texts and numbers the cases are made of."""
 
 FOLDER_32, FOLDER_64 = "/usr/lib/i386-linux-gnu", "/usr/lib/x86_64-linux-gnu"
 LIBRARIES = ("libm.so.6", "libSDL2-2.0.so.0", "libvulkan.so.1", "libpulse.so.0",
@@ -29,7 +34,9 @@ AUR = ("\n\nMissing too, and not in pacman's lists: these are in the AUR, the pa
        "helper such as yay or paru installs:\n    ")
 DEBIAN = "    sudo dpkg --add-architecture i386\n    sudo apt update\n    sudo apt install "
 
-# a pad that numbers its buttons in a way of its own (by the numbers make_pc gives every pad), and the beginning of a line for it
+# OWN_KEYS: the keys of a pad that numbers its buttons in a way of its own. PAD_LINE: the beginning of a line for it in a library's
+# list of gamepads. \x00 is a byte of its own. The digits after it are the pad's bus (3), maker (0x1234), model (0x5678) and
+# version (0x0111), each with its low byte first: the numbers make_gamepads gives a pad.
 OWN_KEYS = "fff00000000 0 0 0 0"
 PAD_LINE = b"\x0003000000341200007856000011010000,A Pad,a:b1,\0"
 # the keys an Xbox pad says it has, as a 64-bit kernel writes them
@@ -39,12 +46,31 @@ KEYBOARD_KEYS = "1000000000000 0 0 0 fffffffffffffffe"  # and the A button
 LEFT_HALF = ("f00000000 0 0 0 27e0000000000000 0 0 0 0", "3", 0x2006, 0x057e)
 RIGHT_HALF = ("5bdb000000000000 0 0 0 0", "18", 0x2007, 0x057e)
 
-# what a PC in order has; a case changes some of it
+# What a PC in order has, one on which everything passes. A case changes some of it. The keys with no word beside them:
+#   system     its name in SYSTEMS
+#   machine    what uname says of the processor
+#   library    what getconf says of the C library; None: it is another one
+#   loader     the status with which the 32-bit loader ends; None: there is no loader
+#   cards      the makers' numbers of the graphics cards
+#   nvidia     the version of NVIDIA's own driver, where the kernel has it
+#   drivers    the graphics drivers that have a list for the Vulkan loader
+#   node       the rights of the card's device
+#   pads       for each gamepad its event device and that device's rights, then "made" for one that a program shows,
+#              or its keys, axes, model and maker where they are not the usual ones
+#   line       the library whose list of gamepads has PAD_LINE
+#   room       MB free on the disk of the saves
+#   writes     whether the folder of the saves can be written to
+#   log        the last game's log
+#   runs       whether a game that runs now holds that log
+#   desktop    whether there is a display
+#   window     whether nobody reads the screen, so that a message window comes; "file": an older desktop collects the
+#              words in a file; "KDE": the desktop is KDE
+#   needs      the second number of the C library the program needs: 34 is 2.34
 ORDER = {
     "system": "ubuntu", "machine": "x86_64", "library": "glibc 2.39", "loader": 0,
     "lacks": (),              # libraries that are here in their 64-bit form alone
     "without": {},            # what a library needs in turn and lacks
-    "x32": False,             # whether those are here in a developer's third form
+    "x32": False,             # whether the libraries in lacks are here in the x32 form, which is of no use to the game
     "listed": True,           # whether ldconfig lists them
     "ostree": False,          # a system whose own part is one image
     "fixed": False,           # one that mounts its own part read-only
@@ -59,25 +85,30 @@ ORDER = {
     "pads": (("event5", 0o644),), "line": None, "room": 90000, "writes": True, "log": None, "runs": False,
     "desktop": True, "window": False,
     "started": "with words",  # or "a double click": the program and the copy found by the script itself
-    "program": "starts",      # the game's program: None: not given
-    "data": True, "needs": 34,  # data: whether play.sh has written down a copy of the game
-    "copy": ("Maps", "Default.xbe"),  # the player's own files, in letters of any case
+    "program": "starts",      # what the game's program does: a word of PROGRAMS in check_pc_checks.py; "nothing": its file is not there; None: not given
+    "data": True, "needs": 34,  # data: whether the game's program has written down the copy of last time
+    "copy": ("Maps", "Default.xbe"),  # the player's own files, in letters of any case; "an image": one file, the image of the disc
     "films": True,            # and the folder of the films among them
-    "xbe": False,             # whether a setting names the executable
+    "xbe": False,             # whether a setting names the executable; True: in the environment; "in the file": in the settings file
     "file": None,             # the player's settings file; COPY in it: the copy, with the mark a Windows editor puts first
     "home": "set",            # "listed": the list of users alone has it; "none": nothing does
 }
 
-# what the game's program says of a wrong copy (port/link/data_folder.c), a folder's name in it
+# What the game's program says of a wrong copy (port/link/data_folder.c), a folder's name in it. answer() in check_pc_checks.py
+# puts "port link: game data: " before each text. WRONG_COPY ends with the same words, the beginning of a second line:
+# NO_EXECUTABLE follows it there (PROGRAMS in check_pc_checks.py).
 WRONG_COPY = "there is no maps folder in /made/up folder. Start the game with play.sh\nport link: game data: "
 NO_EXECUTABLE = "the game's executable, default.xbe, is not beside the maps folder. The menus work"
 BAD_EXECUTABLE = "the game's executable, default.xbe, is not one this program can read"
 SHUT_EXECUTABLE = "the game's executable, default.xbe, cannot be opened"
-# what the program says of two map packs, one of them not whole (map_packs.c); the folder is for the screen alone
+# what the program says of two map packs, one of them not whole (map_packs.c); the folder is for the screen alone. The x fills the
+# line that answer() in check_pc_checks.py begins with "port link: game data: "
 PACK_FOLDER = "The folder: /made/up/content/a pack"
 PACKS = "x\nport runtime: map packs: 2 found with 4 maps, 3 of them good.\n" \
     "port runtime: map packs: fault: pack 2: the file of one of its maps is missing. Copy the pack again. " + PACK_FOLDER + "\n" \
     "port runtime: map packs: pack 1: patch.lvl has 185340 bytes; 1 map file. The folder: /made/up/content/one"
+# What check-pc.sh itself says: FIXED at the end of the report on a system that mounts its own part read-only, and the NO_ texts
+# as the beginning of a line.
 FIXED = "\nThis system keeps its own part read-only, so it may refuse that, and its next update may take\n" \
     "the packages away again. Its own guide says how it takes packages."
 NO_MUSIC = "The game's music will be silent: its decoder, libavcodec, is not here in its 32-bit form"
@@ -86,9 +117,11 @@ NO_FILMS = "Your copy has the game's films, and the 32-bit libavcodec here was b
 # what is in every libavcodec, the names of all codecs, and the words of the two decoders themselves
 CODEC_NAMES = b"\0wmav2\0binkvideo\0Bink video\0binkaudio_rdft\0"
 DECODER_WORDS = {"music": b"prev_block_len_bits %d out of range\n\0", "films": b"Too many block type values\n\0"}
+# the label and the beginning of its line where it cannot name a package
 NO_PACKAGE = ("to know", "This check does not know the decoder's package on this release")
 
-# the last game's log: a good one, with a folder's name in it, and one in which much went wrong
+# The last game's logs. GAME_LOG is the beginning of each one below. SHORT_LOG has one line on the pictures, GOOD_LOG is that of a
+# good game, and BAD_LOG that of one in which much went wrong, with a folder's name in it.
 GAME_LOG = "port build: 5\nport runtime: this game's settings: HALO2_PORT_GRAPHICS=vulkan\n"
 # the line that every game ends with, but for one that crashed or was ended from outside
 END_LINE = "port link: sse fix-up: 0 moves made unaligned in the run, at 0 places\n"
@@ -113,9 +146,12 @@ BAD_LOG = GAME_LOG + "graphics: Vulkan backend on (llvmpipe (LLVM 20.1.2, 256 bi
 SOUND_LOST = "sound: pulse output: no sound device now, silence until one opens. Plug in or switch on speakers or headphones: the sound comes by itself\n"
 SOUND_BACK = "sound: pulse output: a sound device opened, playing on it\n"
 
-# a case: its name, what differs from ORDER, the lines it must give
-# (a label and the words' beginning; in place of the line of the PC in
-# order at the same part, or added), and the packages it must name
+# A case: its name, what differs from ORDER, the lines it must give, and
+# what the report must say of the packages to install.
+# A line is its label and the beginning of its words. It comes in place of
+# lines of the PC in order (INSTEAD), or is one more.
+# The last part is a text that ends where a line of the report ends. None:
+# the report must not say that a package is missing.
 CASES = [
     ("a PC in order", {}, [], None),
     ("no libraries in the loader's list", {"listed": False}, [], None),
@@ -212,7 +248,10 @@ CASES = [
      [], None),
     ("a music decoder that is too old", {"music": "libavcodec.so.57"}, [("DID NOT PASS", NO_MUSIC)], DEBIAN + "libavcodec60:i386"),
 ] + [
-    ("no music decoder, " + system, dict({"system": system, "lacks": ("libavcodec.so.60",)}, **more), [("DID NOT PASS", NO_MUSIC)] + told, command)
+    # (what a row changes besides the system is in the case's name too)
+    (", ".join(["no music decoder", system] + [
+        {"packages": "newer packages", "ostree": "one image", "fixed": "read-only"}[key] for key in more]),
+     dict({"system": system, "lacks": ("libavcodec.so.60",)}, **more), [("DID NOT PASS", NO_MUSIC)] + told, command)
     for system, more, told, command in (
         ("ubuntu", {}, [], DEBIAN + "libavcodec60:i386"), ("ubuntu 22", {}, [], DEBIAN + "libavcodec58:i386"),
         ("ubuntu 26", {}, [], DEBIAN + "libavcodec62:i386"), ("mint", {}, [], DEBIAN + "libavcodec60:i386"),
@@ -363,14 +402,15 @@ CASES = [
         ("to know", "There is a settings.txt beside the game's program, and the game does not read it.")], None),
     ("one such line", {"program": "one setting"}, [("to know", "The settings file, settings.txt, has lines that the game cannot use (1 of them)")], None),
     ("no fixed memory", {"program": "memory"}, [("DID NOT PASS", "The game's program starts and cannot have the memory")], None),
-    ("a double click", {"window": True, "pads": ()}, [("to know", "No gamepad is plugged in.")], None),
+    ("a double click, in a message window", {"window": True, "pads": ()}, [("to know", "No gamepad is plugged in.")], None),
     ("a double click on an older desktop", {"window": "file", "pads": ()}, [("to know", "No gamepad is plugged in.")], None),
     ("a double click on KDE", {"window": "KDE", "pads": ()}, [("to know", "No gamepad is plugged in.")], None),
     ("the wrong folder of files, in a window on KDE", {"window": "KDE", "program": "data", "copy": ()}, [
         ("DID NOT PASS", "Something is wrong with the folder of your copy of the game's files.")], None),
 ]
-# the lines of the PC in order a case's line stands in place of: by the
-# case's line's beginning, the beginnings of those that go
+# Which lines of the PC in order must not be there when a case has a line of
+# its own. A row: how the case's line begins, and how each line begins that
+# goes.
 INSTEAD = [
     ("The C library is version", ["The C library is new enough", "The game's program starts here", "The folder of your copy"]),
     ("Your copy has ", ["Your copy has the game's films"]),
@@ -384,10 +424,9 @@ INSTEAD = [
     ("The graphics drivers' loader (Vulkan) is not", ["The graphics drivers' loader"]),
     ("No graphics card's driver", ["A graphics card's driver"]), ("Your account may not", ["Your account may use"]),
     ("The game's music will", ["The music's decoder"]),
-    # (with no library at all nothing is said of the films' decoder but there)
+    # (with no libavcodec that loads, nothing is said of the films. The exception is one beside the program: that case has its own line)
     ("The game's music will be silent: its decoder", ["Your copy has the game's films"]),
     ("The sound card's library", ["The sound library"]), ("No sound library", ["The sound library"]),
-    ("The library that plays the game's music (libavcodec)", ["The library that plays the game's music is here"]),
     ("This folder is on a disk", ["The game's program starts here", "The folder of your copy"]),
     ("No gamepad", ["Gamepads that"]), ("1 of 2 gamepads", ["Gamepads that"]), ("1 of 1 gamepads", ["Gamepads that"]), ("2 of 2 gamepads", ["Gamepads that"]), ("Gamepads that number", ["Gamepads that can"]),
     ("Gamepads that a program", ["Gamepads that can"]),

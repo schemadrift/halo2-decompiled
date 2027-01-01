@@ -12,7 +12,7 @@
 #include "test.h"
 #include "test_root.h"
 
-/* the game declares these itself (havok_processor_clock.cpp, havok_debug_writer.cpp) */
+/* the game declares these itself (physlib_processor_clock.cpp, physlib_debug_writer.cpp) */
 extern "C" int __stdcall QueryPerformanceCounter(__int64 *count);
 extern "C" int __stdcall QueryPerformanceFrequency(__int64 *frequency);
 extern "C" void __stdcall OutputDebugStringA(char const *text);
@@ -52,8 +52,8 @@ static unsigned long __stdcall worker(void *parameter)
 	{
 		long value;
 		WaitForSingleObject(g_work_semaphore, INFINITE);
-		/* The first post publishes the handle. Either thread may then
-		   set its priority, including at the same time. */
+		/* The first post publishes the handle. Both threads may then
+		   call SetThreadPriority on it at the same time. */
 		if (!g_queue_head)
 			SetThreadPriority(g_worker, 0);
 		WaitForSingleObject(g_list_mutex, INFINITE);
@@ -67,7 +67,7 @@ static unsigned long __stdcall worker(void *parameter)
 			break;
 	}
 	increment_shared_counter();
-	return 7;
+	return 0;
 }
 
 static unsigned long __stdcall error_thread(void *parameter)
@@ -99,8 +99,11 @@ static __int64 time_stamp(void)
 
 /* Return true if the time stamp read preserves the four registers tested,
    the carry flag, a value on the x87 stack and a vector.
-   The runtime replaces rdtsc with a call to port_time_stamp_in_place.
+   The port calls port_time_stamp_in_place immediately after rdtsc.
    That call must preserve everything except edx and eax.
+   The block sets the carry flag before the read and stores it in carry,
+   as all ones if it was kept. It stores the x87 value 1.0 in one, whose
+   bits are then 0x3f800000.
    The assembly uses static storage because the compiler may use a register
    that the block changes to address a local variable. */
 static unsigned long before[4] = { 0x11111111, 0x22222222, 0x33333333, 0x44444444 }, after[4], carry, one;
@@ -181,8 +184,8 @@ static void test_performance_counter()
 }
 
 /* the time stamp counter: 733,333,333 a second whatever the PC's own does, the rate the game has as a number. One
-   pair of readings of the performance counter lies inside the wait and one around it, so a busy machine cannot fail
-   it */
+   pair of performance counter readings lies between the time stamp readings and one surrounds them. Both pairs
+   surround the sleep, so a busy machine cannot fail the test */
 static void test_time_stamp()
 {
 	__int64 frequency, outer[2], inner[2], stamps[2];
@@ -274,10 +277,10 @@ static void wait_for_queue(long expected)
 
 /* Check the previous count reported for a release when the semaphore is full.
    Check that a thread gets an error if it releases a mutex it does not own. */
-static void test_refused_releases(HANDLE small)
+static void test_refused_releases(HANDLE full_semaphore)
 {
 	LONG previous_count = -1;
-	ReleaseSemaphore(small, 1, &previous_count);
+	ReleaseSemaphore(full_semaphore, 1, &previous_count);
 	TEST_CHECK("ReleaseSemaphore", "a release past the maximum is refused", previous_count == 1);
 
 	SetLastError(0);
@@ -311,18 +314,20 @@ static void test_queue()
 	TEST_CHECK("ReleaseMutex", "the mutex keeps two threads apart", g_shared_counter == 2 * counter_increments);
 	TEST_CHECK("CreateThread", "runs the routine with its parameter", g_done_count == task_count);
 	TEST_CHECK("GetCurrentThreadId", "differs between threads", g_worker_thread_id != 0 && g_worker_thread_id != main_id);
-	HANDLE small = CreateSemaphoreA(NULL, 1, 1, NULL);
-	test_refused_releases(small);
+	HANDLE full_semaphore = CreateSemaphoreA(NULL, 1, 1, NULL);
+	test_refused_releases(full_semaphore);
 	TEST_CHECK("CloseHandle", "closes a thread", CloseHandle(thread) != 0);
 	TEST_CHECK("CloseHandle", "closes mutexes and semaphores",
-		CloseHandle(g_list_mutex) && CloseHandle(g_count_mutex) && CloseHandle(g_work_semaphore) && CloseHandle(small));
+		CloseHandle(g_list_mutex) && CloseHandle(g_count_mutex) && CloseHandle(g_work_semaphore) && CloseHandle(full_semaphore));
 	SetLastError(0);
 	TEST_CHECK("CloseHandle", "fails on a closed handle", !CloseHandle(g_list_mutex));
 	TEST_CHECK("CloseHandle", "fails on NULL (render_device.cpp's unset handles)", !CloseHandle(NULL));
 	TEST_CHECK("GetLastError", "is set by a failed call", GetLastError() != 0);
 }
 
-/* the last error */
+/* Check that the last error is read as it was set and that each thread has
+   its own. 38 is the number of ERROR_HANDLE_EOF in the game's code
+   (port/platform/system_types.h). */
 static void test_last_error()
 {
 	SetLastError(ERROR_HANDLE_EOF);

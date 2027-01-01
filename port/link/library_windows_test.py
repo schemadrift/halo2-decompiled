@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """port/link/library_windows_test.py: port/library's own tests on a Windows build.
 
+Start at build_and_run. Tree builds what every program shares. Family builds one family's program and links
+it for each C library DLL. run_programs runs the programs under Wine. The probe, below, is port/probe.py,
+which has the commands for Windows. The compiler layer is port/compat.
+
 port/library/test.py builds the library's four families (the movie decoder's calls, the compression, the
 network page allocator and the physics start-up loader) and their fixtures for the Linux host and runs
 them. This script builds the same files as Windows programs and runs the same checks under Wine, so a
@@ -8,8 +12,9 @@ file of the library that has a Windows form of its own (port/library/startup.c) 
 to the same cases on both builds:
 
 - the library's C files with the probe's command for the port's C files on Windows (WINDOWS_PORT_CC),
-  first with the compiler's own headers and then over the runtime's stand-in headers, as the Windows
-  link builds them, with warnings on and treated as errors as port/library/test.py has them;
+  with the compiler's own headers. A file that does not compile with those is built over the runtime's
+  stand-in headers. The Windows link tries the two in the same order. Warnings are on and treated as
+  errors as port/library/test.py has them;
 - each fixture (port/library/<family>_test.cpp) and the game files it calls as game objects for the msvc
   target (the probe's command); the lists of files are port/library/test.py's own (its SOURCES and
   CALLERS tables; the support files and the loader's units are copied below from its two measure
@@ -17,7 +22,7 @@ to the same cases on both builds:
 - the compiler layer's runtime, the runtime's host layer (host_windows*.c) and the port's Windows start-up
   with the part for the C library DLL;
 - the library's, the runtime's and the compiler layer's C commands with the port's floating point, as
-  port/link.py's Windows step builds them (its with_host_fp: -msse2 -mfpmath=sse unless a
+  the Windows link builds them (with_host_fp of port/linker/commands.py: -msse2 -mfpmath=sse unless a
   command names its own; --host-fp folder keeps each owner's command as it is). The start-up is the
   probe's own build (windows_start_objects), whose files compile to the same instructions either way;
 - import libraries made from the export lists of a folder of 32-bit Windows DLLs, and lld-link with the
@@ -41,9 +46,11 @@ Three things differ from the Linux build, each for the object format's sake:
   others.
 
 The movie, compression and page allocator fixtures print one line for each check and DONE at the end:
-a family passes when its program ends with status 0, DONE is its last line and no line says FAIL. The
-loader's cases come from port/library/startup_test.py's measure(), which starts the program it is given
-with one argument and an environment of its own. It is given a small launcher (written beside the
+a family passes when its program ends with status 0, DONE is its last line, at least one line says PASS
+and none says FAIL.
+
+The loader's cases come from port/library/startup_test.py's measure(), which starts the program it is
+given with one argument and an environment of its own. It is given a small launcher (written beside the
 program) that starts the Windows program under Wine: the two folder and file variables the cases set
 become Windows paths (drive Z: is the host's root under Wine), the program's error text goes through a
 file (a Windows program's text ends its lines with a carriage return and a line feed; the launcher takes
@@ -61,7 +68,6 @@ folder or Wine are missing (--build-only needs no Wine: it builds and links, and
 """
 import argparse
 import concurrent.futures
-import importlib.util
 import os
 import re
 import runpy
@@ -70,35 +76,37 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.append(str(ROOT / "port"))
+sys.path += [str(ROOT / "port"), str(ROOT / "tools")]
+import source_tree  # noqa: E402  (tools/source_tree.py)
 import test_programs  # noqa: E402  (port/test_programs.py)
 import test_settings  # noqa: E402  (port/test_settings.py)
 from linker.commands import with_host_fp  # noqa: E402
-from linker.common import find_tool  # noqa: E402
+from linker.common import find_tool, load_file  # noqa: E402
 OUT = ROOT / "build" / "port" / "library-windows"
 LIBRARY = "port/library"
-# what a fixture's link needs besides the library's files and the game's callers: port/library/test.py's
-# measure() has the same lists (kind "game": a file under src/; "runtime": a file of port/runtime's
-# Windows list). The compiler layer's runtime and the host layer are in every Windows link here.
+# What a fixture's link needs besides the library's files and the game's callers, as (kind, file). "game" is a
+# file under src/, "runtime" a file of port/runtime's Windows list. Keep the lists in step with measure() and
+# measure_startup() in port/library/test.py. The movie's list there also has code_memory and places_linux, which
+# this one leaves out. The compiler layer's runtime and the host layer are in every Windows link here.
 DISC = (("runtime", "disc_files"), ("runtime", "disc_image"))      # the player's copy, a folder or the disc's image
 SUPPORT = {"movie": (("runtime", "memory"), ("runtime", "errors"), *DISC),
            "compression": (("game", "loop_allocator"), ("game", "loop_allocator_zlib"), ("runtime", "clock_threads"),
                            ("runtime", "game_waits")),
            "pages": (),
            "startup": DISC}
-# the page allocator's holder is made in its declaring file, through the factory, as on Linux
+# {family: (the game file left out of the link, the library's file built in its place)}. The factory includes
+# the game file, because the page allocator's holder is private to it. Linux does the same.
 FACTORY = {"pages": ("network_memory_initialize", "pages_test_factory")}
 # the loader's family: its one file and the game files its fixture needs (measure_startup's list)
 STARTUP_SOURCES = ("startup",)
-STARTUP_UNITS = ("havok_solver_operation_writers", "havok_solver_startup_values", "havok_solver_startup", "havok_iterative_constraint_solver", "havok_system_time")
-# a call a fixture watches: port/library/test.py links the page fixture with the linker's --wrap of the
-# game's scalar delete (its MICROSOFT_SCALAR_DELETE), so every call of it reaches the fixture's observer and
-# the observer's own call reaches the real one. lld-link has no wrap for a Microsoft name, so the link's
-# copies of the objects are renamed to the same effect (Family.wrap_calls): (the name, the observer, the
-# observer's name for the real one), as a Windows object names them
+STARTUP_UNITS = ("physlib_solver_operation_writers", "physlib_solver_startup_values", "physlib_solver_startup", "physlib_iterative_constraint_solver", "physlib_system_time")
+# {family: (the name of a call its fixture watches, the observer, the observer's name for the real one)}, as
+# a Windows object names them. None stands for MICROSOFT_SCALAR_DELETE of port/library/test.py, the game's
+# scalar delete. Family.wrap_calls uses these, and the head of this file has the reason.
 WRAPPED = {"pages": (None, "_observe_page_delete", "_real_page_delete")}
-# the object copiers Family.copier tries, in this order (link.py's find_tool: also by a versioned name)
+# the object copiers Family.copier tries, in this order (find_tool of port/linker/common.py also finds a versioned name)
 COPIERS = ("llvm-objcopy", "objcopy")
 # the library's files are held to the warnings port/library/test.py holds them to on Linux
 STRICT = ["-Wall", "-Wextra", "-Werror"]
@@ -143,14 +151,6 @@ exit $status
 """
 
 
-def load(name, path):
-    sys.dont_write_bytecode = True
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
 def windows_path(path):
     """A host path as Wine's drive Z: names it."""
     return "Z:" + str(path).replace("/", "\\")
@@ -160,18 +160,21 @@ class NotBuilt(Exception):
     """why a family's program is not built"""
 
 
-class NoCopier(NotBuilt):
-    """a tool is missing, not a check failed: exit status 2"""
+class NotInstalled(NotBuilt):
+    """a tool or a C library DLL is missing, not a check failed: exit status 2"""
 
 
 class Commands:
-    """The compilers' commands, each from the program that owns it, and the log of what was run."""
+    """The compilers' commands, each from the program that owns it, and the log of what was run.
+    game, library and runtime are the commands for the game's, the library's and the runtime's files, without a file.
+    library_over_stand_ins is library with the runtime's stand-in headers. layer(obj) gives the whole command that
+    builds the compiler layer's runtime as obj."""
 
     def __init__(self, probe, runtime_test, host_fp):
         self.log = []
         settings = argparse.Namespace(compiler="clang", cc="fastcall", std="gnu++11", target="msvc",
                                       compat="port/compat", platform="port/platform", host_dirs=[], game_build=True)
-        self.game = [c for c in probe.command(settings, "-", OUT)[:-1] if c != "-fsyntax-only"] + ["-O1", "-Isrc"] + SECTIONS
+        self.game = [c for c in probe.command(settings, "-", OUT)[:-1] if c != "-fsyntax-only"] + ["-O1"] + SECTIONS
         self.library = with_host_fp([c for c in probe.WINDOWS_PORT_CC if c != "-w"], host_fp) + STRICT + SECTIONS
         self.library_over_stand_ins = self.library + ["-I" + probe.WINDOWS_HOST_HEADERS]
         self.runtime = with_host_fp(list(runtime_test.WINDOWS_CC), host_fp) + SECTIONS
@@ -184,7 +187,8 @@ class Commands:
         return p
 
     def compiled(self, file, *commands):
-        """(the object of a file, the command that built it): the first of commands that does."""
+        """Compile a file with the first of commands that accepts it. Return (the object, the command that built it).
+        Raise NotBuilt if none does."""
         obj = OUT / (Path(file).stem + ".obj")
         for command in commands:
             p = self.run(command + ["-c", file, "-o", obj])
@@ -216,8 +220,9 @@ class Family:
                                          "over the runtime's stand-in headers"))
 
     def compile_callers(self):
-        """The game files that call the library. As port/library/test.py has it, every name the library's files define is one
-        these files name, and they ask for the family's count of them."""
+        """Compile the game files that call the library, and check the names between the two as port/library/test.py does.
+        Raise NotBuilt unless the game files name everything that the library's files define, and leave exactly
+        IMPORT_COUNTS of those names for the library to define. The startup family has no such check."""
         tree = self.tree
         self.callers = [tree.game_object(n) for n in (STARTUP_UNITS if self.name == "startup" else tree.library_test.CALLERS[self.name])]
         if self.name == "startup":
@@ -232,6 +237,8 @@ class Family:
         self.how.append("%d names the game files ask for" % count)
 
     def compile_fixture(self):
+        """Compile the fixture and the files of SUPPORT that its link needs.
+        For a family in FACTORY, also build the factory and take the game file it includes out of the callers."""
         commands = self.tree.commands
         self.fixture, _ = commands.compiled("%s/%s_test.cpp" % (LIBRARY, self.name), commands.game)
         self.more = [self.tree.game_object(n) if kind == "game" else commands.compiled("port/runtime/%s.c" % n, commands.runtime)[0]
@@ -242,13 +249,13 @@ class Family:
             self.more.append(commands.compiled("%s/%s.cpp" % (LIBRARY, factory), commands.game)[0])
 
     def wrap_calls(self):
-        """The objects with a watched call wrapped (WRAPPED), as the Linux link's --wrap does: in a copy of each object that calls
-        the name and does not define it, the fixture's own apart, the call goes to the fixture's observer; in a copy of the
-        fixture, the observer's call of the real one goes to the name. The fixture's own calls stay the real one's."""
+        """Send the calls that the fixture watches (WRAPPED) to its observer, as the Linux link's --wrap does.
+        Renamed copies take the place of the objects in self.objects and self.own. In each object that calls the name and
+        does not define it, the fixture apart, the call goes to the fixture's observer. In the fixture, the observer's call
+        of the real one goes to the name. The fixture's own calls stay the real one's.
+        Raise NotBuilt if no object calls the name or a copy cannot be made."""
         tree, (name, observer, real) = self.tree, WRAPPED[self.name]
-        name = name or getattr(tree.library_test, "MICROSOFT_SCALAR_DELETE", None)
-        if not name:
-            raise NotBuilt("port/library/test.py names no scalar delete for the fixture to watch")
+        name = name or tree.library_test.MICROSOFT_SCALAR_DELETE
         tool, wrapped, callers = self.copier(name, real), [], []
         for obj in self.objects:
             change = (real, name) if obj == self.fixture else (name, observer) if \
@@ -284,7 +291,7 @@ class Family:
             if name in asked and real not in asked:
                 return tool
             refused.append("%s: %s" % (tool, p.stderr.strip()[-300:] or "the copy still calls %s" % real))
-        raise NoCopier("no object copier here can rename a name in a Windows object (%s); llvm-objcopy can, from the package the "
+        raise NotInstalled("no object copier here can rename a name in a Windows object (%s); llvm-objcopy can, from the package the "
                        "Windows link's other tools come from (llvm on Debian and Ubuntu)" % "; ".join(refused))
 
     def link(self):
@@ -295,6 +302,9 @@ class Family:
         return dict((library, self.link_with(library, system)) for library in tree.libraries)
 
     def link_with(self, library, system):
+        """Link the program for one C library DLL and return its path.
+        If a name is defined twice, link again and keep the first definition. Only one of the library's files and
+        one other file may share a name. Raise NotBuilt for any other pair, or if the linker makes no program."""
         tree, image = self.tree, OUT / ("%s_test-%s.exe" % (self.name, library))
         import_library, exported = tree.c_libraries[library][:2]
         # the loader's fixture ends a failed run with C99's _Exit, which the older C library DLL does not export: there the name
@@ -331,13 +341,13 @@ class Tree:
 
     def __init__(self, probe, library_test, args, tools, dlls):
         self.probe, self.library_test, self.tools, self.dlls = probe, library_test, tools, dlls
-        runtime_test = load("port_runtime_test", ROOT / "port" / "runtime" / "test.py")
+        runtime_test = probe.load_runtime_test()
         self.commands = commands = Commands(probe, runtime_test, args.host_fp)
         self.libraries = args.windows_library or list(probe.WINDOWS_C_LIBRARIES)
         self.c_libraries = probe.windows_import_libraries(tools, dlls, OUT, commands.run)
         missing = [library for library in self.libraries if library not in self.c_libraries]
         if missing:
-            raise NoCopier("no %s.dll in %s" % (missing[0], dlls))
+            raise NotInstalled("no %s.dll in %s" % (missing[0], dlls))
         layer = OUT / "msvc_runtime.obj"
         p = commands.run(commands.layer(layer))
         if p.returncode:
@@ -349,7 +359,7 @@ class Tree:
             raise NotBuilt("the start-up's %s does not compile" % bad)
 
     def game_object(self, name):
-        return self.commands.compiled("src/%s.cpp" % name, self.commands.game)[0]
+        return self.commands.compiled(source_tree.path_of(name + ".cpp"), self.commands.game)[0]
 
     def names(self, obj, flag):
         p = self.commands.run([self.tools["nm"], "-g", flag, "-P", obj])
@@ -357,7 +367,8 @@ class Tree:
 
 
 def run_startup(wine, library, image):
-    """(how many checks passed, words) of port/library/startup_test.py's cases, the program begun through its launcher."""
+    """Run port/library/startup_test.py's cases, with the program begun through its launcher.
+    Return (how many checks passed, words). On a failure the count is None and the words give the reason."""
     folder = OUT / ("startup-" + library)
     folder.mkdir(exist_ok=True)
     launcher = test_programs.write_program(folder / "start.sh", LAUNCHER.replace("@WINE@", shlex.quote(wine)).replace(
@@ -369,7 +380,8 @@ def run_startup(wine, library, image):
 
 
 def run_fixture(wine, library, image, imports):
-    """The same of a fixture that says each of its checks: PASS or FAIL in front of one, and DONE at the end."""
+    """Run a fixture that prints a line for each check, with PASS or FAIL in front, and DONE at the end.
+    Return the same pair as run_startup."""
     env = dict(os.environ, WINEDEBUG="-all", HALO2_PORT_ROOT=windows_path(OUT / ("host-" + image.stem)))
     for name in ("DISPLAY", "WAYLAND_DISPLAY", KEPT_SETTING):
         env.pop(name, None)
@@ -413,7 +425,7 @@ def build_and_run(args, families, probe, library_test, report, log):
         tree = Tree(probe, library_test, args, tools, dlls)
     except NotBuilt as error:
         report.append("the library, Windows: %s" % error)
-        return 2 if isinstance(error, NoCopier) else 1
+        return 2 if isinstance(error, NotInstalled) else 1
     built, status = {}, 0
     log.append(tree.commands.log)
     for name in families:
@@ -422,7 +434,7 @@ def build_and_run(args, families, probe, library_test, report, log):
             built[name] = family.link()
         except NotBuilt as error:
             report.append("%s, Windows: NOT BUILT: %s" % (name, error))
-            status = 2 if isinstance(error, NoCopier) and status == 0 else 1
+            status = 2 if isinstance(error, NotInstalled) and status == 0 else 1
             continue
         report.append("%s, Windows: built with no warnings (%s); linked with %s" % (
             name, "; ".join(family.how), ", ".join("%s.dll" % library for library in tree.libraries)))
@@ -444,8 +456,8 @@ def build_and_run(args, families, probe, library_test, report, log):
 
 
 def main():
-    probe = load("port_probe", ROOT / "port" / "probe.py")
-    library_test = load("port_library_test", ROOT / "port" / "library" / "test.py")
+    probe = load_file(ROOT / "port" / "probe.py", "port_probe")
+    library_test = load_file(ROOT / "port" / "library" / "test.py", "port_library_test")
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--family", choices=library_test.FAMILIES, action="append",
                     help="a family of port/library/test.py to build and run (default: all of them)")

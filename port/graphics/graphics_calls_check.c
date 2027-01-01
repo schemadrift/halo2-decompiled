@@ -3,8 +3,8 @@
 
    The queue holds no vertex buffers or texels (graphics_calls.c): the game asks before it writes over them,
    and then every queued call has run. Here each piece of memory kept for the check is
-   summed up when the first call that needs it is queued, and once more when all have run: a piece that
-   changed was written while a draw might still have to read it.
+   summed up at the draw and again when the game takes back the device.
+   Even when the reader finishes early, that includes the following tick.
    The device itself can write pixels back to target memory. The check
    suppresses reports for any piece that overlaps a recorded target range.
    It keeps up to 256 target ranges across queue drains. Once that table
@@ -20,7 +20,7 @@
 
 /* a power of two; a heavy picture has some three thousand pieces */
 #define PORT_KEPT_PIECES 16384
-#define PORT_KEPT_LINES 20      /* a run's, at most */
+#define PORT_KEPT_LINES 20      /* the most changes a run reports, a line each */
 
 static struct port_kept_piece
 {
@@ -31,10 +31,11 @@ static struct port_kept_piece
 } port_kept_pieces[PORT_KEPT_PIECES];
 static unsigned port_kept_places[PORT_KEPT_PIECES], port_kept_count;
 static unsigned long port_kept_compared, port_kept_changed;
+static unsigned long port_kept_picture;
 
-/* Strip the cached or write-combined address bits before checking the game and video memory range. */
+/* PORT_PHYSICAL_MASK strips the cached or write-combined address bits before the game and video memory range is
+   checked. PORT_PHYSICAL_START is where that range begins, with the game's own memory (graphics_core.h). */
 #define PORT_PHYSICAL_MASK 0x0fffffffu
-#define PORT_PHYSICAL_START 0x61000u
 
 /* the memory of the targets set through the queue, by its physical address */
 static struct
@@ -49,6 +50,8 @@ void port_calls_check_counts(unsigned long counts[2])
 	counts[1] = port_kept_changed;
 }
 
+static int port_kept_overlaps_target(struct port_kept_piece const *piece);
+
 /* Records a memory range and its first checksum for comparison when the queued calls finish. */
 static void port_kept_add(void const *at, size_t bytes, char const *what)
 {
@@ -60,9 +63,13 @@ static void port_kept_add(void const *at, size_t bytes, char const *what)
 	for (; (piece = &port_kept_pieces[place])->at; place = (place + 1) % PORT_KEPT_PIECES)
 		if (piece->at == at && piece->bytes == bytes)
 			return;
+	if (!port_kept_count)
+		port_kept_picture = port_graphics.swaps + 1;
 	piece->at = at;
 	piece->bytes = bytes;
-	piece->sum = port_hash64(PORT_HASH64, at, bytes);
+	/* A previous draw may already be writing a target through another
+	   view. Even the first checksum would race with that write. */
+	piece->sum = port_kept_overlaps_target(piece) ? 0 : port_hash64(PORT_HASH64, at, bytes);
 	piece->what = what;
 	port_kept_places[port_kept_count++] = place;
 }
@@ -98,11 +105,15 @@ void port_calls_check_done(void)
 	{
 		struct port_kept_piece *piece = &port_kept_pieces[port_kept_places[i]];
 		port_kept_compared++;
-		if (port_hash64(PORT_HASH64, piece->at, piece->bytes) != piece->sum && !port_kept_overlaps_target(piece) &&
-			port_kept_changed++ < PORT_KEPT_LINES)
-			fprintf(stderr, "graphics: second thread check: %s at %08lx (%lu bytes) changed while queued draws needed it, "
-				"in picture %lu\n", piece->what, (unsigned long)port_video_physical(piece->at), (unsigned long)piece->bytes,
-				port_graphics.swaps);
+		if (!port_kept_overlaps_target(piece) && port_hash64(PORT_HASH64, piece->at, piece->bytes) != piece->sum)
+		{
+			/* A wrapped count of zero is still past the reporting limit. */
+			port_kept_changed++;
+			if (port_kept_changed && port_kept_changed <= PORT_KEPT_LINES)
+				fprintf(stderr, "graphics: second thread check: %s at %08lx (%lu bytes) changed while queued draws "
+					"needed it, in picture %lu\n", piece->what, (unsigned long)port_video_physical(piece->at),
+					(unsigned long)piece->bytes, port_kept_picture);
+		}
 		piece->at = NULL;
 	}
 	port_kept_count = 0;
@@ -149,8 +160,8 @@ void port_calls_check_draw(UINT start, UINT count, WORD const *indices)
 	for (i = 0; i < PORT_CALL_STREAMS; i++)
 	{
 		struct D3DResource const *buffer = port_game_piece_addresses[PORT_PIECE_STREAM + i];
-		DWORD const stride = port_looked_streams[i][PORT_CALL_STREAM_STRIDE];
-		DWORD const offset = port_looked_streams[i][PORT_CALL_STREAM_OFFSET];
+		DWORD const stride = port_looked_streams[i][PORT_STREAM_STRIDE];
+		DWORD const offset = port_looked_streams[i][PORT_STREAM_OFFSET];
 		if (buffer && (streams >> i & 1))
 			port_keep_physical((buffer->Data & PORT_PHYSICAL_MASK) + offset + (unsigned long long)first * stride,
 				(unsigned long long)(last - first + 1) * stride, "a vertex buffer");

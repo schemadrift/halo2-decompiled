@@ -14,7 +14,8 @@
    The library checks motor and startup reports against the pad's format.
    It checks the report number, length, required bytes and checksum or
    sequence number. It also checks that the report leaves the rest of
-   the pad alone. A bad report increments wrong but the write succeeds. */
+   the pad alone. A bad report increments wrong but the write succeeds.
+   The library skips these checks for refused or pending PlayStation writes. */
 
 /* ---- the gamepad library ---- */
 
@@ -47,8 +48,9 @@ fake_gamepad port_fake_gamepads[4];
 /* The tests that check the final motor stop set this hook. The library
    calls it after recording both motor speeds. */
 void (__cdecl *port_fake_motor_hook)(unsigned long number, unsigned short left, unsigned short right);
-/* The "taps" test can delay the first two of three calls. Pass 0 for a read of an empty
-   slot, 1 for a motor write and 2 for a read of a connected pad. */
+/* The "taps" test sets this hook to delay the library's calls. The library calls it before
+   it answers. CALL is 0 for a read of an empty slot, 1 for a motor write and 2 for a read
+   of a connected pad. */
 void (__cdecl *port_fake_slow_hook)(int call);
 
 /* XInputGetState: a gamepad's buttons and sticks */
@@ -98,8 +100,7 @@ unsigned long __stdcall port_fake_set_motors(unsigned long number, fake_motors *
    port_fake_keyboards counts the extra keyboards at the front of the list. */
 long port_fake_listed;
 long port_fake_keyboards;
-#define FAKE_REPORT_PADS 4
-#define FAKE_FIRST_REPORT_PAD 8 /* their places in the list */
+#define FAKE_FIRST_REPORT_PAD 8 /* The first row of each group in port_fake_devices below. Change these when a row is added before one. */
 #define FAKE_FIRST_SWITCH 12
 #define FAKE_FIRST_HALF 17
 fake_report_pad port_fake_report_pads[FAKE_REPORT_PADS];
@@ -110,7 +111,7 @@ void (__cdecl *port_fake_report_motor_hook)(int pad, int strong, int weak);
 /* and in its "switch-crash" way: after each report a Switch pad was sent */
 void (__cdecl *port_fake_switch_hook)(int pad);
 /* the test's wait of a moment (this library has no calls of its own) */
-void (__cdecl *port_fake_wait_hook)(void);
+void (__cdecl *port_fake_wait_hook)(int closing);
 /* what the test does while a pad is being opened */
 void (__cdecl *port_fake_open_hook)(void);
 
@@ -180,7 +181,7 @@ unsigned int __stdcall port_fake_joy_caps(unsigned long id, fake_joy_caps *caps,
 	{
 		port_fake_joypads[id].checking = 2;
 		while (port_fake_joypads[id].checking)
-			port_fake_wait_hook();
+			port_fake_wait_hook(0);
 	}
 	if (id >= 16 || !port_fake_joypads[id].plugged_in || size != sizeof(*caps) || size != JOYCAPSA_BYTES)
 		return 165;
@@ -218,8 +219,9 @@ unsigned int __stdcall port_fake_joy_anew(unsigned long flags)
 	return flags ? 165 : 0;
 }
 
-/* Add a device index to the first base for the system's device list.
-   The other ranges use pad indices for reading, writing and describing reports. */
+/* The library's handles are plain numbers: a base plus an index. The first base takes a
+   device's index in port_fake_devices. The others take a pad's index, for reading, writing
+   and describing its reports. The calls compare a handle with the bases, so keep their order. */
 #define FAKE_DEVICE_BASE ((unsigned long)0x100)
 #define FAKE_OPEN ((unsigned long)0x200)
 #define FAKE_OPEN_OUT ((unsigned long)0x280) /* for writing */
@@ -318,7 +320,8 @@ static bool fake_same_path(const unsigned short *path, const char *name)
 	return !name[k] && !path[k];
 }
 
-/* the calling thread's last error, as the system's own calls leave it */
+/* Sets the calling thread's last error, as a failed system call does. Returns 0 for the
+   caller to return. The error is at 0x34 in the thread information block. */
 static int fake_fails(unsigned long error)
 {
 	__asm__ volatile("movl %0, %%fs:0x34" : : "r"(error));
@@ -327,7 +330,9 @@ static int fake_fails(unsigned long error)
 
 /* ---- the Switch Pro Controllers, and the gamepads in two halves ---- */
 
-/* Report numbers, separate from the command byte inside an order. */
+/* Report numbers. An order is a command to the pad, such as to light its lamps, in report
+   0x01. The command byte follows the motor bytes (FAKE_DEVICE_INFO and the other commands
+   in gamepad_windows_test_pads.h). */
 enum
 {
 	FAKE_ORDER_REPORT = 0x01, FAKE_MOTOR_REPORT = 0x10, FAKE_REPLY_REPORT = 0x21,
@@ -388,8 +393,11 @@ static void fake_switch_answers(fake_switch_pad &pad, unsigned char order,
 	__atomic_store_n(&pad.answer, 1, __ATOMIC_SEQ_CST);
 }
 
-/* Decodes one motor's strength from its report bytes. Returns -1 if
-   the encoding is invalid or the two pitches disagree in strength. */
+/* Decodes one motor's strength as a step from 0 to 100. Returns -1 if
+   the encoding is invalid or the two pitches disagree in strength.
+   Byte 0 is zero. Byte 1 holds twice the step plus 1. For the other
+   pitch, bytes 2 and 3 start at 0x40 each. The high bit of byte 2
+   holds the low bit of the step. Byte 3 adds half the step, rounded down. */
 static long fake_switch_motor(const unsigned char *side)
 {
 	const long step = (side[1] - 1) / 2, low = (long)side[2] << 8 | side[3];
@@ -400,7 +408,9 @@ static long fake_switch_motor(const unsigned char *side)
    a speed change (3) after a greeting, or a request to stay on the
    cable (4) after at least two greetings. A wireless pad fails the check.
    Unless the pad is mute, it counts each command and queues a reply
-   for all but the request to stay on the cable. */
+   for all but the request to stay on the cable. With leaves set, that
+   request also makes the pad mute and quiet, like a half that is taken
+   out of the grip. */
 static bool fake_switch_cable_word(fake_switch_pad &pad, unsigned char word)
 {
 	const bool right = !pad.wireless && word >= 2 && word <= 4 && (word == 2 || pad.greeted) && (word != 4 || pad.greeted >= 2);
@@ -409,6 +419,8 @@ static bool fake_switch_cable_word(fake_switch_pad &pad, unsigned char word)
 	pad.greeted += word == 2;
 	pad.line += word == 3;
 	pad.stays += word == 4;
+	if (word == 4 && pad.leaves)
+		pad.mute = pad.quiet = 1;
 	if (word != 4)
 	{
 		pad.answers[0] = FAKE_CABLE_REPLY;
@@ -442,7 +454,8 @@ static bool fake_switch_valid_order(const fake_switch_pad &pad, unsigned char or
 	switch (order)
 	{
 	case FAKE_DEVICE_INFO:
-		return what == 0 && &pad >= port_fake_switch_pads + FAKE_GRIP_SIDE;
+		return what == 0 && ((!pad.wireless && &pad < port_fake_switch_pads + FAKE_HALF_LEFT) ||
+			&pad >= port_fake_switch_pads + FAKE_GRIP_SIDE);
 	case FAKE_ENABLE_MOTORS:
 		return what == 1;
 	case FAKE_SET_LAMPS:
@@ -455,7 +468,8 @@ static bool fake_switch_valid_order(const fake_switch_pad &pad, unsigned char or
 }
 
 /* Checks an order and its argument and simulates the pad's response.
-   Only the charging grip needs the request for device information.
+   The grip reports its half's type. A wired Pro pad gives its address
+   in the next six bytes after the type and the following byte.
    Returns whether the order is valid even if the pad ignores or rejects it. */
 static bool fake_switch_order(fake_switch_pad &pad, unsigned char order, unsigned char what)
 {
@@ -479,6 +493,10 @@ static bool fake_switch_order(fake_switch_pad &pad, unsigned char order, unsigne
 	return right;
 }
 
+/* Checks a report sent to Switch pad WHICH and has the pad act on it.
+   Returns 0 with the error 31 (ERROR_GEN_FAILURE) if the pad is not there,
+   and otherwise 1. A bad report counts in wrong. The local variable used is
+   the length of what the report holds. All remaining bytes must be zero. */
 static int fake_switch_write(int which, const unsigned char *data, unsigned long size)
 {
 	fake_switch_pad &pad = port_fake_switch_pads[which];
@@ -533,7 +551,8 @@ static int fake_switch_write(int which, const unsigned char *data, unsigned long
    Each stick axis uses 16 bits. Down is positive.
    The first eight entries in numbers map the bits of keys[0] to button
    masks in report[1]. The next eight map the bits of keys[2]. A zero
-   leaves that bit out. The low four bits of keys[2] index ways, which
+   leaves that bit out. report[2] takes keys[1] with the two stick presses
+   exchanged. The low four bits of keys[2] index ways, which
    gives the direction clockwise from up, or 8 for no direction.
    A single half acts like a small pad held sideways. It has four buttons
    and two more on its edge. Its stick values stay at center. */
@@ -564,12 +583,18 @@ static void fake_switch_short(const fake_switch_pad &pad, unsigned char *report)
 	}
 }
 
+/* Waits for the next report of Switch pad WHICH: a reply to an order first,
+   then a full report, or a short one when a control has changed. Returns 0
+   if the pad is gone or SIZE is not its input size, and otherwise 1. A quiet
+   pad sends nothing. A wired pad waits until asked unless it already
+   sends full reports. */
 static int fake_switch_read(int which, unsigned char *to, unsigned long size, unsigned long *got)
 {
 	fake_switch_pad &pad = port_fake_switch_pads[which];
+	__atomic_store_n(&pad.processed, pad.reads, __ATOMIC_RELEASE);
 	for (;;)
 	{
-		port_fake_wait_hook();
+		port_fake_wait_hook(0);
 		if (!pad.here || size != fake_switch_input_size(pad))
 			return 0;
 		if (pad.quiet)
@@ -641,7 +666,7 @@ void *__stdcall port_fake_open(const unsigned short *path, unsigned long access,
 		{
 			pad.opening = 2;
 			while (pad.opening)
-				port_fake_wait_hook();
+				port_fake_wait_hook(0);
 			return (void *)-1;
 		}
 		__atomic_add_fetch(out ? &pad.out_opened : &pad.opened, 1, __ATOMIC_SEQ_CST);
@@ -660,15 +685,17 @@ void *__stdcall port_fake_open(const unsigned short *path, unsigned long access,
 	return (void *)-1;
 }
 
-/* CloseHandle. (The system may take a while over it, in which the pad must be sent nothing) */
+/* CloseHandle counts the close of a read or write handle and returns 1.
+   The system may take a while to close a handle. The pad must receive
+   nothing during that time. */
 int __stdcall port_fake_close(void *file)
 {
+	fake_switch_pad *const pad = (unsigned long)file >= FAKE_SWITCH ? &port_fake_switch_pads[(unsigned long)file & 15] : 0;
 	for (int i = 0; i < 20; i++)
-		port_fake_wait_hook();
-	if ((unsigned long)file >= FAKE_SWITCH)
+		port_fake_wait_hook(1);
+	if (pad)
 	{
-		fake_switch_pad &pad = port_fake_switch_pads[(unsigned long)file & 15];
-		__atomic_add_fetch((unsigned long)file >= FAKE_SWITCH_OUT ? &pad.out_closed : &pad.closed, 1, __ATOMIC_SEQ_CST);
+		__atomic_add_fetch((unsigned long)file >= FAKE_SWITCH_OUT ? &pad->out_closed : &pad->closed, 1, __ATOMIC_SEQ_CST);
 		return 1;
 	}
 	if ((unsigned long)file >= FAKE_OPEN_OUT)
@@ -690,7 +717,7 @@ int __stdcall port_fake_read(void *file, void *data, unsigned long size, unsigne
 	unsigned char *to = (unsigned char *)data;
 	do
 	{
-		port_fake_wait_hook();
+		port_fake_wait_hook(0);
 		if (!pad.here || size != fake_length(which))
 			return 0;
 		if (!pad.busy && pad.on_its_way)
@@ -705,7 +732,8 @@ int __stdcall port_fake_read(void *file, void *data, unsigned long size, unsigne
 	{
 		/* Convert the wired report to the long wireless format. PlayStation 5
 		   keeps the field order and adds one byte after the report number.
-		   PlayStation 4 adds two and puts the buttons before the triggers. */
+		   PlayStation 4 adds two and puts the buttons before the triggers. The bit
+		   0x80 in its second byte says that it has controls and not sound alone. */
 		*got = 78;
 		to[0] = which >= 2 ? 0x11 : 0x31;
 		if (which >= 2)
@@ -735,7 +763,8 @@ int __stdcall port_fake_read(void *file, void *data, unsigned long size, unsigne
 }
 
 /* Computes a wireless report's checksum independently of the backend
-   by long division, taking the low bit of each byte first. */
+   by long division, taking the low bit of each byte first. The prefix
+   0xa2 enters it before the report and is not sent. */
 static unsigned long fake_sum(const unsigned char *report, int length)
 {
 	unsigned long rest = 0xffffffff, turned = 0;
@@ -753,8 +782,10 @@ static unsigned long fake_sum(const unsigned char *report, int length)
 	return ~turned;
 }
 
-/* CancelIoEx: a request to cancel a pending PlayStation write. With busy == 1 the write
-   is canceled (0xc0000120, STATUS_CANCELLED). With busy == 2 it stays pending. */
+/* CancelIoEx returns 1 if the request names a pending PlayStation write
+   and 0 otherwise. With busy == 1 it cancels the write and sets its status
+   to 0xc0000120 (STATUS_CANCELLED). With busy == 2 it returns 1 but leaves
+   the write pending. */
 int __stdcall port_fake_cancel(void *file, void *record)
 {
 	fake_report_pad &pad = port_fake_report_pads[(unsigned long)file & 3];
@@ -833,6 +864,9 @@ unsigned char __stdcall port_fake_describe(void *file, void **preparsed_data)
 	return 1;
 }
 
+/* HidD_GetSerialNumberString and HidD_GetFeature: these pads do not tell their number */
+unsigned char __stdcall port_fake_number(void *, void *, unsigned long) { return 0; }
+
 /* HidD_FreePreparsedData: the description given back */
 unsigned char __stdcall port_fake_forget(void *) { return 1; }
 
@@ -876,8 +910,12 @@ static long fake_check_report(int kind, unsigned short page, unsigned short grou
 	return report[0] == 1 ? 0 : FAKE_OTHER_REPORT;
 }
 
-/* HidP_GetUsageValue: one stick, trigger or direction out of a report. 0xc0110004 is
-   HIDP_STATUS_USAGE_NOT_FOUND */
+/* HidP_GetUsageValue reads one stick axis, trigger or direction from a report.
+   The usage numbers in uses select left X, left Y, right X, right Y,
+   left trigger, right trigger and direction, in that order. The first six
+   values occupy bytes 1 through 6. Direction uses the low four bits of
+   byte 8. If the query and report pass their checks, an unknown usage
+   returns 0xc0110004 (HIDP_STATUS_USAGE_NOT_FOUND). */
 long __stdcall port_fake_value(int kind, unsigned short page, unsigned short group, unsigned short use, unsigned long *value,
 	void *preparsed_data, const unsigned char *report, unsigned long length)
 {

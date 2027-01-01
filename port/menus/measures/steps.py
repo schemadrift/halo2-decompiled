@@ -1,5 +1,6 @@
-"""The step of a script that measures something in a game: finds what plays it, by the words in its comment ({game kills
-2}, {campaign saved}, ...). docs/measuring.md lists them all ("A player's settings", "How a game ends")."""
+"""Run the measurement that a script step's comment asks for, such as {game kills 2} or {campaign saved}.
+Start with step_measurement, which finds the function to run by the words in LOOKS, DEEDS and OTHERS.
+docs/measuring.md lists them all ("A player's settings", "How a game ends")."""
 import struct
 
 from measures.bombs import arm_bomb
@@ -9,30 +10,29 @@ from measures.endings import judge_end, judge_standings, same_end_as_others
 from measures.fights import (
     FightForHits, FightForLives, FightForPoints, FightWithoutHarm, end_own_lives, fire_rounds, strike_for_spite)
 from measures.flags import bring_home, send_home
-from measures.game import has_teams, player_at, read_game, values_of_game, weapon_choices
+from measures.game import has_teams, read_game, read_game_and_player, values_of_game, weapon_choices
 from measures.hill import stand_in_hill
 from measures.idle import wait_for_session, watch_idle_film
-from measures.layout import PLAYERS_MOST
+from measures.layout import PLAYERS_MOST, TICKS
 from measures.markers import watch_markers
 from measures.results import ROWS, ROW_COUNT, ROW_SIZE, ROW_STANDING
 from measures.rules import clock_within, is_grown, judge_level
 from measures.variant import variant_values
 from measures.variant_steps import compare_played_variant, previous_settings
 from measures.vehicles import board_vehicle, drive_vehicle
-from runner import ROOT
 from runner.memory import read_block, read_word
 
 
 def results_page_shown(probe, asked):
     """{page N}: the results screen shows its page N."""
-    most = probe.now + 4
-    yield lambda: str(probe.page()) == asked or probe.now > most
+    yield probe.until_seconds(lambda: str(probe.page()) == asked, 4)
     page = probe.page()
     probe.said([("results", "page %s" % asked, "page %s" % page, str(page) == asked)])
 
 
 def game_ends(probe, why):
-    """{game ends WHY}: why the game that is just over ended, and whether it kept its variant's rules."""
+    """{game ends WHY}: why the game that is just over ended, and whether it kept its variant's rules.
+    The results must open on page 1, the teams' page, or on page 2 in a game without teams."""
     yield lambda: True
     game, page = probe.seen.games[-1] if probe.seen.games else None, probe.page()
     first = 1 if game and has_teams(*values_of_game(game)) else 2
@@ -51,13 +51,13 @@ def game_places(probe, name):
 
 
 def game_round(probe, number):
-    """{game round N}: waits until round N or a later round goes on."""
+    """{game round N}: waits up to 180 real seconds for round N or a later round to start.
+    It checks whether such a round is running after 30 more game ticks or when the tick goes backward."""
     def goes_on():
         got = read_game(probe.mem, probe.at)
         return got is not None and got["going"] == 1 and got["round"] + 1 >= int(number)
-    most = probe.now + 180
-    yield lambda: goes_on() or probe.now > most
-    yield probe.ticks(30)
+    yield probe.until_seconds(goes_on, 180)
+    yield probe.ticks(TICKS)
     got = read_game(probe.mem, probe.at)
     probe.said([("the round", number, "round %d" % (got["round"] + 1) if got else "no game", goes_on())])
 
@@ -65,24 +65,21 @@ def game_round(probe, number):
 def game_holds(probe, name):
     """{game holds NAME}: the running game shows what its variant sets."""
     yield lambda: any(p["unit"] != -1 for p in (read_game(probe.mem, probe.at) or {"players": {}})["players"].values())
-    yield probe.ticks(30)
-    most = probe.now + 10
-    yield lambda: is_grown(probe) or probe.now > most
+    yield probe.ticks(TICKS)
+    yield probe.until_seconds(lambda: is_grown(probe), 10)
     got = read_game(probe.mem, probe.at)
     before = previous_settings({"what": "plays", "variant": name}, probe.results)
     verdicts = [] if before is None else compare_played_variant(variant_values(got["variant"]), before)
-    probe.said(verdicts + judge_level(probe, got, weapon_choices(ROOT)))
+    probe.said(verdicts + judge_level(probe, got, weapon_choices()))
 
 
 def game_over(probe):
     """Wait up to 90 seconds for {game near over}, then check again after one second.
     Treat the game as over when its finish flag is set or the game can no longer be read."""
-    most = probe.now + 90      # (a machine that is gone is missed after 22 s)
-
     def over():
         got = read_game(probe.mem, probe.at)
         return got is None or got["finish"]
-    yield lambda: over() or probe.now > most
+    yield probe.until_seconds(over, 90)    # A machine that is gone is missed after 22 seconds.
     # (its last pictures, with a dialog over them; no longer, for the dialog goes by itself when the results load)
     yield lambda at=probe.now: probe.now > at + 1
     probe.said([("the game", "over", "over" if over() else "it goes on", over())])
@@ -102,6 +99,7 @@ def game_near(probe, seconds):
 # what a step waits for or reads in a game, by the word after {game
 LOOKS = {"ends": game_ends, "places": game_places, "round": game_round, "holds": game_holds, "near": game_near}
 # what the step's player does in it, with a whole number of its own
+# For spites, the runner picks the first player who is not a juggernaut.
 DEEDS = {"dies": end_own_lives, "kills": lambda probe, lives: FightForLives(probe, lives).run(),
          "spares": lambda probe, seconds: FightWithoutHarm(probe, seconds).run(),
          "hits": lambda probe, hits_wanted: FightForHits(probe, hits_wanted).run(),
@@ -129,10 +127,10 @@ def step_measurement(probe, name):
         return
 
     def plays():
-        got, me = read_game(probe.mem, probe.at), player_at(probe)
+        got, me = read_game_and_player(probe)
         return got is not None and got["going"] == 1 and me in got["players"] and got["players"][me]["unit"] != -1
-    most = probe.now + 120      # (the step may come while the lobby still counts down to its game)
-    yield lambda: plays() or probe.now > most
+    # The step may come while the lobby still counts down to its game.
+    yield probe.until_seconds(plays, 120)
     if plays():
         yield from DEEDS[verb](probe, int(which))
     else:

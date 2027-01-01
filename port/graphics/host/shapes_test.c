@@ -1,4 +1,6 @@
 /* Tests how graphics_shapes.c saves shapes for the next run. test.py runs this host test.
+   A shape is the set of draw states that determines a draw's shaders and pipeline. The list saves
+   each one as a record of a fixed size and compares records only as bytes. The records here are made up.
    Start with run to see how one game reads and adds shapes. See main for the order of the tests.
 
    The newest run's shapes come first. Within each run they keep their order of use.
@@ -12,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "../graphics.h"
@@ -51,7 +54,7 @@ static void record_of(int number, unsigned char out[TEST_BYTES])
 	memcpy(out, &number, sizeof(number));
 }
 
-/* Reads up to room records, appends the count records in add and returns the number read.
+/* Reads up to room records, tries to append the count records in add and returns the number read.
    Supply each record only once in add, in order of first use.
    Provide space in got for room numbers. Each holds the record's number or -1
    if its bytes do not match that number. */
@@ -82,7 +85,7 @@ static int same(int const *got, int count, int const *want, int wanted)
 	return count == wanted && !memcmp(got, want, (size_t)count * sizeof(int));
 }
 
-/* the file's size; -1: there is none */
+/* The file's size, or -1 if fopen or ftell fails. */
 static long size_of(void)
 {
 	FILE *f = fopen(test_file, "rb");
@@ -96,7 +99,7 @@ static long size_of(void)
 	return size;
 }
 
-/* the model: each record's last run and its place in that run */
+/* the model: each record's last run and its place in that run. Run 0 means the record is not in the list */
 enum { TEST_RECORD_COUNT = 64 };
 static int model_run[TEST_RECORD_COUNT], model_place[TEST_RECORD_COUNT];
 
@@ -109,7 +112,7 @@ static int model_order(void const *a, void const *b)
 static int got[4096];
 static int const first[] = { 5, 3, 9 }, second[] = { 9, 7 };
 
-/* the records in the order the last run used them, and no more than there is room for */
+/* The newest run's records come first. Each run keeps its order of use. No more are read than fit. */
 static void order_and_room(void)
 {
 	int const after[] = { 9, 7, 5, 3 };
@@ -140,9 +143,8 @@ static void damaged_entries(void)
 	count = run(more, 1, got, 100);
 	test_check("an entry cut off is left out and the file mended",
 		good && same(got, count, cut, 3) && size_of() == TEST_HEAD + 4 * TEST_ENTRY);
-	/* The next run must read the record added during repair before the surviving records. */
 	count = run(NULL, 0, got, 100);
-	test_check("the run after a mended file adds to it", same(got, count, mended, 4));
+	test_check("the next run reads the record added during repair first", same(got, count, mended, 4));
 	f = fopen(test_file, "r+b");
 	good = 0;
 	for (i = 0; f && i < 4; i++)
@@ -165,6 +167,25 @@ static void damaged_entries(void)
 	count = run(NULL, 0, got, 100);
 	test_check("a changed entry is left out and the file mended",
 		good == 1 && same(got, count, left, 3) && size_of() == TEST_HEAD + 3 * TEST_ENTRY);
+}
+
+/* A power cut can leave the file at full length with the end of the
+   last record zeroed. Keep both preceding records through the repair. */
+static void zero_tail(void)
+{
+	unsigned char zeros[TEST_BYTES / 2] = { 0 };
+	int const added[] = { 8 }, after[] = { 8, 5, 3 };
+	remove(test_file);
+	run(first, 3, got, 100);
+	FILE *f = fopen(test_file, "r+b");
+	int good = f && !fseek(f, -(long)sizeof(zeros), SEEK_END) && fwrite(zeros, sizeof(zeros), 1, f) == 1;
+	if (f)
+		fclose(f);
+	int count = run(added, 1, got, 100);
+	test_check("a zero tail costs just the last entry", good && same(got, count, first, 2));
+	count = run(NULL, 0, got, 100);
+	test_check("the same run replaced the damaged entry", same(got, count, after, 3) &&
+		size_of() == TEST_HEAD + 3 * TEST_ENTRY);
 }
 
 /* a read that fails in the middle of the last entry */
@@ -206,33 +227,37 @@ static void repeated_headers(void)
 		good && same(got, count, first, 3) && size_of() == TEST_HEAD + 3 * TEST_ENTRY);
 }
 
+/* Replace the shapes file with unrelated text. */
+static void write_file(char const *text)
+{
+	FILE *f = fopen(test_file, "wb");
+	if (f)
+	{
+		fputs(text, f);
+		fclose(f);
+	}
+}
+
 /* Checks that a list with a different record size starts over.
    For unrelated files, checks that the reader returns no records and the file
    keeps its original length. The first list comes from repeated_headers. */
 static void other_files(void)
 {
-	int count, n;
-	FILE *f;
+	int count, n, write_only;
 	count = port_shapes_open(TEST_BYTES + 4, 100);
 	port_shapes_close();
 	test_check("a file of another record size is begun again", count == 0 && size_of() == TEST_HEAD);
-	f = fopen(test_file, "wb");
-	if (f)
-	{
-		fputs("a file of the user's own, longer than the list's head", f);
-		fclose(f);
-	}
+	write_file("a file of the user's own, longer than the list's head");
 	n = (int)size_of();
 	count = run(first, 3, got, 100);
 	test_check("a file that is something else is left as it was", count == 0 && n > TEST_HEAD && size_of() == n);
-	f = fopen(test_file, "wb");
-	if (f)
-	{
-		fputs("short", f);
-		fclose(f);
-	}
+	write_file("short");
 	count = run(first, 3, got, 100);
 	test_check("a short file that is something else is left as it was", count == 0 && size_of() == 5);
+	write_only = chmod(test_file, S_IWUSR) == 0;
+	count = run(first, 3, got, 100);
+	test_check("a write-only file keeps its original size",
+		chmod(test_file, S_IRUSR | S_IWUSR) == 0 && write_only && count == 0 && size_of() == 5);
 	remove(test_file);
 }
 
@@ -245,7 +270,8 @@ static void incomplete_or_zero_header(void)
 		int const lengths[] = { 10, 25, 4096 };
 		remove(test_file);
 		run(first, 3, got, 100);
-		/* Extending an empty file fills it with zeros. Keep the original bytes for partial headers. */
+		/* 10 bytes end within the head's name, 25 within the record size, its last field. Both keep the
+		   original bytes. The third file is emptied first, so extending it fills it with zeros. */
 		good = i < 2 || truncate(test_file, 0) == 0;
 		good = good && truncate(test_file, lengths[i]) == 0;
 		count = run(second, 2, got, 100);
@@ -326,6 +352,7 @@ int main(void)
 	}
 	order_and_room();
 	damaged_entries();
+	zero_tail();
 	failed_read();
 	repeated_headers();
 	other_files();

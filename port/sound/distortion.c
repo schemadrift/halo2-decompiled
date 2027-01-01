@@ -1,31 +1,40 @@
-/* The distortion of speech by radio (docs/mixing.md, "Speech by radio"). The game sends such a line to a bin of its
-   own, and one of the effects in its image takes the sound from there: an equalizer, a curve that bends the wave,
-   another equalizer and a level. The game sets the equalizers and the level. The curve is the port's own. */
+/* The game sends radio speech to a separate bin. The port bends the
+   wave between two equalizers, then applies the output level. The game
+   sets both equalizers and the level. The curve is the port's own.
+   See docs/mixing.md, "Speech by radio". */
 #include "state.h"
 #include <math.h>
 
-/* The game's seven numbers behind the kind of the effect (sound_effect_build_component_block): the level, and for each
-   equalizer the middle of its band in hertz, its gain in decibels and its quality. */
-struct numbers { float level, equalizer[2][3]; };
+/* The seven numbers that follow the effect's type in the game's description (sound_effect_build_component_block).
+   HZ is the middle of an equalizer's band. The lower the quality, the wider the band. */
+struct equalizer_settings { float hz, boost_db, quality; };
+struct distortion_settings { float level; struct equalizer_settings equalizer[2]; };
 
-/* Turns the distortion on with the game's level and its settings for the two equalizers. These keep the samples that
-   they remember, so a change in mid-speech makes no click. */
+/* Turns on the distortion and updates both equalizers. Keep their sample
+   history to avoid a click when settings change in mid-speech. */
 void sound_distortion_set(struct sound_distortion *d, const DSFX_HIGH_LEVEL_EFFECT_DESCRIPTION *desc)
 {
-    struct numbers n;
-    memcpy(&n, (const BYTE *)desc + sizeof(desc->effectType), sizeof(n));
+    struct distortion_settings settings;
+    memcpy(&settings, (const BYTE *)desc + sizeof(desc->effectType), sizeof(settings));
     d->on = 1;
-    d->level = n.level;
+    d->level = settings.level;
     for (unsigned i = 0; i < 2; ++i) {
-        const float *band = n.equalizer[i];
-        sound_peak_set(&d->equalizer[i], band[0], pow(10, band[1] / 20), band[2]);
+        const struct equalizer_settings *band = &settings.equalizer[i];
+        /* The radio uses sinh(1 / (2 Q)) where sound_peak_set uses 1 / (2 Q).
+           Give it the equivalent Q. The Windows
+           math calls include exp but lack sinh. A Q below .2 or above
+           100, zero, infinity and NaN would make a filter that rings on
+           for seconds or for ever. */
+        double e = exp(.5 / fmin(100, fmax(.2, band->quality)));
+        double quality = 1 / (e - 1 / e);
+        sound_peak_set(&d->equalizer[i], band->hz, pow(10, band->boost_db / 20), quality);
     }
 }
 
-/* Bends one sample, for a wave of 1 at full scale. Well above SMALL the result is about the square root of the sample's
-   size, with the sample's sign: this adds overtones, which the stream's low-pass has taken from the speech, and lifts
-   what is quiet. Well below SMALL it is about 16 times the sample and no more, or the least noise in a pause would be
-   heard. */
+/* Bends one sample, with 1 at full scale. For magnitudes well above
+   SMALL, take roughly the square root and keep the sign. This adds
+   overtones and lifts quiet speech. Near zero the gain levels off at
+   16 so the faintest noise in a pause stays quiet. */
 static double bent(double wave)
 {
     const double small = 1. / 256;

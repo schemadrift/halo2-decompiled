@@ -5,7 +5,7 @@ The game sometimes sets a register in one __asm block and reads it in the next.
 Clang can insert instructions between the blocks that overwrite the register.
 
 Find blocks in src/ and include/ that read a register before setting it. Compile the
-affected files for Linux and Windows at -O0 and with the player's optimisation flags.
+affected files for Linux and Windows at -O0 and with the player's optimization flags.
 In each assembly listing, trace the register back to its last write. Report a compiler
 write, a label that interrupts the search, or a missing write.
 
@@ -25,6 +25,9 @@ from pathlib import Path
 import game_tests
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.append(str(ROOT / "tools"))
+import source_tree  # noqa: E402
+
 FILES_AT_ONCE = 6
 ERROR_LETTERS = 1000        # how much of the end of a compiler's errors is printed
 
@@ -51,7 +54,7 @@ LOST_IN_A_CALL = {"eax", "ecx", "edx"} | {"xmm%d" % i for i in range(8)}
 # Treat the first register operand as write-only for these instructions.
 # movhlps, punpcklwd and punpckhwd keep some old bits that the game shifts out or ignores.
 WRITES = re.compile(r"(mov(?!s$|sb|sd$)\w*|movsd|lea|pop|cvt\w+|r?sqrt\w+|rcp\w+|bs[fr]|set\w+|pshuf\w+|punpck[lh]wd)$")
-# These write none of the registers that they name.
+# These read the registers that they name. What multiplication and division write besides is added at the end of effect().
 READS = re.compile(r"(cmp|test|u?comis\w|j\w+|bt|prefetch\w*|f\w+|nop|ret|mul|div|idiv)$")
 
 
@@ -76,7 +79,8 @@ def effect(line):
         reads |= found[0]
     elif found:
         writes |= found[0]
-        # With identical operands, these instructions produce a result independent of the old value.
+        # Treat these instructions as independent of the old value when both operands are the same.
+        # This assumes that a float subtracted from itself gives zero. A NaN or infinity breaks that assumption.
         same = len(operands) == 2 and operands[0] == operands[1] and re.match(r"(p?xor\w*|sub\w*|pcmpeq\w)$", word)
         if same:
             reads.clear()
@@ -103,7 +107,7 @@ def blocks(text):
     Group consecutive statements without braces as the compiler does.
     """
     text = re.sub(r"/\*.*?\*/|//[^\n]*", " ", text.replace("\\\n", "\n"), flags=re.S)
-    found, joins, end = [], False, 0    # joins: the last block had no braces, so a statement right behind it belongs to it
+    found, joins, end = [], False, 0    # joins is true if the previous block can take another unbraced statement.
     for statement in re.finditer(r"\b_?_asm\b\s*(\{([^}]*)\}|[^\n{]*)", text):
         in_braces = statement[2] is not None
         code = statement[2] if in_braces else statement[1]
@@ -119,15 +123,17 @@ def blocks(text):
 
 def candidates():
     """Return the source files with a block that reads a register it has not set, or that include a header with one."""
-    sources, headers = set(), set()
-    for path in [*ROOT.glob("src/*.cpp"), *ROOT.glob("include/*.h")]:
-        text = path.read_text(errors="replace")
-        if "_asm" in text and any(unset(block) for block in blocks(text)):
-            (sources if path.suffix == ".cpp" else headers).add(path)
-    if headers:
-        includes_one = re.compile(r'#include\s*"(%s)"' % "|".join(re.escape(header.name) for header in headers))
-        sources |= {path for path in ROOT.glob("src/*.cpp") if includes_one.search(path.read_text(errors="replace"))}
-    return sorted(str(path.relative_to(ROOT)) for path in sources)
+    sources, headers = ({path: (ROOT / path).read_text(errors="replace") for path in paths}
+                        for paths in (source_tree.sources(), source_tree.headers()))
+
+    def with_one(texts):
+        return [path for path, text in texts.items() if "_asm" in text and any(unset(block) for block in blocks(text))]
+
+    chosen, names = set(with_one(sources)), [re.escape(Path(path).name) for path in with_one(headers)]
+    if names:
+        includes_one = re.compile(r'#include\s*"(%s)"' % "|".join(names))
+        chosen |= {path for path, text in sources.items() if includes_one.search(text)}
+    return [path for path in sources if path in chosen]
 
 
 def functions(listing):
@@ -171,7 +177,8 @@ def last_writer(register, before):
 def judge(listing):
     """Check each register that an assembly block reads before setting it.
     Return (function, register, problem) for each check. A problem of None means the value survived.
-    Skip a block if it is the first row of the function. Skip esi if an earlier
+    Skip a block if it is the first row of the function: its registers can hold the arguments,
+    as in matrix4x3_concatenate. Skip esi if an earlier
     compiler instruction sets it to esp as a pointer to the local variables."""
     checks = []
     for function, rows in functions(listing).items():
@@ -194,7 +201,7 @@ def listing_of(compiler, folder, source, target, flags):
 
 
 def finds_the_planted_problem(compiler, folder):
-    """Whether the search reports the register that the compiler overwrites in PLANT. Print what is wrong otherwise."""
+    """Whether PLANT compiles and the search reports a problem in it. Print what is wrong otherwise."""
     plant = Path(folder) / "plant.cpp"
     plant.write_text(PLANT)
     done = listing_of(compiler, folder, str(plant), None, compiler.levels["-O2"])
@@ -243,4 +250,7 @@ def main():
 
 
 if __name__ == "__main__":
+    if "-h" in sys.argv[1:] or "--help" in sys.argv[1:]:
+        print(__doc__)
+        sys.exit(0)
     sys.exit(main())

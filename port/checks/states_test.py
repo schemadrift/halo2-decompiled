@@ -1,15 +1,28 @@
-"""port/checks/states_test.py: states.py. Its comparison of two runs' lines and of two whole states, on made-up ones; what it
-gives the two builds and each play; what it does to the objects of a Windows program; and the gamepads that play and the
-second random seed, both by the tick (states_play_test.cpp). test.py runs it."""
+"""port/checks/states_test.py: tests states.py: its comparison of two runs' lines and of two whole states, on made-up ones;
+what it gives the two builds and each play; what it does to the objects of a Windows program; and the gamepads that play and
+the second random seed, both by the tick (states_play_test.cpp).
+
+Each test_ function has a subject of its own, and test.py calls them. Start at test_compared for the comparison, at
+test_builds and test_play_told for the commands, at test_windows for the Windows program, and at test_ended_early for the exit
+status of a checked play."""
 
 import argparse
 import re
 import shutil
 import struct
+import sys
 from pathlib import Path
 
-from testing import CHECKS, HOST_CC, OUT, ROOT, check, game_command, load, must, run
+from testing import A_LOG, CHECKS, OUT, ROOT, check, game_command, lines_without_room, load, must, play_nothing, run
 
+# states.py with a stand-in for the play: the shell runs the words after the -- in its place
+STATES_ON_PLAY = """import sys
+sys.path.insert(0, %r)
+import states
+states.checked_command = lambda args, rest: (["sh", "-c"] + rest, None)
+states.checks.play = lambda cmd, env, ends_itself: (states.subprocess.run(cmd).returncode, "", None)
+sys.exit(states.main(sys.argv[1:]))
+"""
 
 WINDOWS_GAME = """
 extern "C" int printed(int);
@@ -41,12 +54,13 @@ def both_builds(states, **given):
 
 
 def following(command, option):
-    """The word behind an option of a command."""
+    """The word after an option of a command."""
     return command[command.index(option) + 1]
 
 
 def test_windows(states, windows, log):
-    """What --windows does to the Windows program's objects, on three small ones; and the run it asks for."""
+    """What --windows does to the Windows program's objects, on three small ones; the run it asks for; and the Windows name of
+    each function of the host's that states.cpp calls."""
     folder = OUT / "windows"
     shutil.rmtree(folder, ignore_errors=True)
     folder.mkdir()
@@ -59,8 +73,9 @@ def test_windows(states, windows, log):
     objects = [str(folder / "game.obj"), str(folder / "caller.obj")]
     swap = windows.in_front(objects, str(folder / "before.obj"), folder / "changed", (name,))
 
+    # (nm's letters: T for a function that the object has, U for one that it takes from another object)
     def names(obj):
-        return {l.split()[-1]: l.split()[-2] for l in windows.said([windows.llvm("llvm-nm"), obj]).splitlines() if l.strip()}
+        return {l.split()[-1]: l.split()[-2] for l in windows.run_tool([windows.llvm("llvm-nm"), obj]).splitlines() if l.strip()}
     game, before, caller = (names(o) for o in (swap[objects[0]], folder / "before.obj", objects[1]))
     check(list(swap) == objects[:1] and game.get("__real_" + name) == "T" and name not in game and before.get(name) == "T" and
           before.get("__real_" + name) == "U" and caller.get(name) == "U",
@@ -84,15 +99,17 @@ def test_windows(states, windows, log):
           "states: the Windows program plays with the settings of the Linux one, and ends itself", "%s %s" % tuple(settings))
     source = (CHECKS / "host" / "states.cpp").read_text()
     pairs = re.findall(r'STATES_HOST\("(\w+)", "([\w@]+)"\)', source)
+    # (10: the STATES_HOST declarations that states.cpp has)
     check(len(pairs) == 10 and all(w.startswith("_") for _, w in pairs) and
           len(re.findall(r'__asm__\("(?!__real_|__wrap_)', source)) == 0,
           "states: every function of the host's that states.cpp calls has its Windows name too", str(pairs))
 
 
 def test_play(log):
-    """The gamepads that play by the tick in states.py's runs."""
+    """Builds and runs states_play_test.cpp, and checks its answers: on the gamepads that play by the tick in states.py's
+    runs, and on the second random seed."""
     program = OUT / "states_play_test"
-    must(HOST_CC[:1] + ["-O1", "-Wall", "-Werror", "-o", program, CHECKS / "states_play_test.cpp"], log)
+    must(["clang", "-O1", "-Wall", "-Werror", "-o", program, CHECKS / "states_play_test.cpp"], log)
     p = run([program], log, timeout=60)
     seed = [l for l in p.stdout.splitlines() if "second seed" in l]
     lines = [l for l in p.stdout.splitlines() if l not in seed]
@@ -104,7 +121,8 @@ def test_play(log):
 
 
 def test_writer(probe, log):
-    """The state writer reads the game's records by the names of their fields, which the source may change."""
+    """Has the compiler check host/states.cpp, the state writer, without making an object. It reads the game's records by the
+    names of their fields, which the source may change."""
     p = run(game_command(probe) + ["-fsyntax-only", CHECKS / "host" / "states.cpp"], log, timeout=120)
     check(p.returncode == 0, "states: the state writer knows the game's records by the names the source has", p.stderr[-600:])
 
@@ -188,12 +206,16 @@ def test_fields(compare):
 
 
 def test_wrapped(states):
-    """The functions of states.cpp in front of the game's, in the program compared and in the checked one."""
+    """The functions of states.cpp in front of the game's, in the program compared, in the checked one and in the one with the
+    race detector. Also the C and C++ files of port/checks itself, which port/link.py puts into every program: states.cpp is
+    none of them, since it lies one folder deeper."""
     _, env = states.run_command(states_options(), "first", False, [])
     source = (CHECKS / "host" / "states.cpp").read_text()
-    check(len(states.NAMES) > 15 and all(n.startswith("?") or n == "_GetTickCount@0" for n in states.NAMES) and
+    # (one STATES_OWN_SEED( less: the macro's own definition. One name more: _GetTickCount@0, which has no "?")
+    link_name = states.checks.link_name
+    check(link_name("?a@b@@Z") == "?a~b~~Z" and len(states.NAMES) > 15 and all(n.startswith("?") or n == "_GetTickCount@0" for n in states.NAMES) and
           source.count("STATES_OWN_SEED(") - 1 + source.count('"__wrap_?') + 1 == len(states.NAMES) and
-          all("--wrap=" + n.replace("@", "~") in env["CCC_OVERRIDE_OPTIONS"] for n in states.NAMES),
+          all("--wrap=" + link_name(n) in env["CCC_OVERRIDE_OPTIONS"] for n in states.NAMES),
           "states: the command has the linker put states.cpp's functions before the game's", " ".join(states.NAMES))
     linked = sorted(f.name for f in CHECKS.iterdir() if f.suffix in (".c", ".cpp") and "_test" not in f.name)
     check(linked == sorted([path.name for path in states.checks.MARKS] + ["promises.c", "races.c", "undefined.c"]) and
@@ -212,14 +234,69 @@ def test_wrapped(states):
     threads = states_options(play=2, levels=900, checked=True, threads=True)
     cmd, detector = states.checked_command(threads, [])
     check("-fsanitize=thread" in detector["CCC_OVERRIDE_OPTIONS"] and "-fsanitize=address" not in detector["CCC_OVERRIDE_OPTIONS"] and
-          all("--wrap=" + n.replace("@", "~") in detector["CCC_OVERRIDE_OPTIONS"] for n in states.NAMES) and
+          all("--wrap=" + link_name(n) in detector["CCC_OVERRIDE_OPTIONS"] for n in states.NAMES) and
           "RACES_LOG=%s/log" % states.checked_folder(threads) in cmd and
           states.checked_folder(threads) != states.checked_folder(several),
           "states: --threads puts the race detector in their place, and its reports into a folder of their own")
 
 
+def test_nobody_checked(states, log):
+    """The exit status of a play whose program did not have the race detector in it. That program writes no log, and a play in
+    which nothing was looked at is no clean one. The other checkers write none either when they find nothing."""
+    tag, status, said = "test/states-played", {}, {}
+    a_log = states.checked_folder(states_options(tag=tag, threads=True)) / "log.1"
+    for name, option, play in (("no log", "--threads", "true"), ("no log, and it failed", "--threads", "exit 7"),
+                               ("a log", "--threads", "echo races of a-program > %s" % a_log), ("no findings", "--checked", "true")):
+        p = run([sys.executable, "-c", STATES_ON_PLAY % str(CHECKS), option, "--tag", tag, "--", play], log, timeout=60)
+        status[name], said[name] = p.returncode, "nothing was looked at" in p.stdout
+    check(status == {"no log": 1, "no log, and it failed": 7, "a log": 0, "no findings": 0} and
+          [name for name in said if said[name]] == ["no log", "no log, and it failed"],
+          "states: a play with --threads whose program has no race detector in it does not pass for a clean one",
+          "%s %s" % (status, said))
+
+
+# states.py --windows with a stand-in for the program under Wine, which writes the words after the first argument into its log
+STATES_ON_WINE = """import sys
+sys.path.insert(0, %r)
+import states
+def play(args, name, rest, image, log):
+    (states.checked_folder(args) / "log.1").write_text(sys.argv[2])
+    return int(sys.argv[1])
+states.checked_windows_image = lambda args: states.Path("a-program.exe")
+states.windows_play = play
+sys.exit(states.main(sys.argv[3:]))
+"""
+
+
+def test_ended_early(states, log):
+    """A checked play is no clean one when its game ended before its seconds were over, or when the race detector had no room for
+    something, on either system. After the last of --levels the game ends itself, and that is the play's end."""
+    room, tag = A_LOG + lines_without_room(states.checks)[0], ["--tag", "states"]
+    levels, got, told = ["--play", "2", "--levels", "900"], {}, {}
+    for name, words, ends, says in (
+            ("the detector ends it", ["--threads", *levels], "15.2 3", room),
+            ("it crashes", ["--checked", *levels], "15.2 -11", ""),
+            ("it is quit", ["--threads"], "15.2 0", A_LOG), ("after the last level", ["--threads", *levels], "15.2 0", A_LOG),
+            ("at its limit", ["--threads"], "300 limit", A_LOG)):
+        p = play_nothing("states", words + tag, 300, ends, says, log)
+        got[name] = p.returncode
+        told[name] = "no clean run: the game was played for 15.2 of the 300 seconds it was asked for" in p.stdout
+    check(got == {"the detector ends it": 1, "it crashes": 1, "it is quit": 1, "after the last level": 0, "at its limit": 0} and
+          all(told[name] == bool(got[name]) for name in got),
+          "states: a checked play that ended before its time does not pass for a clean one", "%s %s" % (got, told))
+    got, tag = [], ["--tag", "test/states-wine"]
+    for status, says, words in (("3", room, levels), ("0", room, levels), ("0", A_LOG, []), ("0", A_LOG, levels),
+                                ("5", A_LOG, levels)):
+        p = run([sys.executable, "-c", STATES_ON_WINE % str(CHECKS), status, says, "--threads", "--windows", *words, *tag, "--",
+                 "--seconds", "300"], log, timeout=60)
+        got.append((p.returncode, p.stdout.count(" of the 300 seconds it was asked for")))
+    check(got == [(3, 1), (1, 1), (1, 1), (0, 0), (5, 0)], "states: nor does one of the Windows program, whose own status says "
+          "that the detector ended it", str(got))
+
+
 def test_menus(states):
-    """Which presses take the gamepads from the title screen into the play."""
+    """Which presses take the gamepads from the title screen into the play. The screens' numbers are those of
+    host/menus.txt: 0x26 a new profile, 0xc the difficulties, 0xce the maps, 0xcf the types of game."""
     usual, alone, two = (both_builds(states, play=pads)[0] for pads in range(3))
     lines = [line.partition("#")[0] for line in Path(following(two, "--script")).read_text().splitlines()]
     steps = [line.split() for line in lines if line.strip()]

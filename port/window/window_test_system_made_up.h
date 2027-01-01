@@ -2,7 +2,10 @@
    common, that of window_test_system.c and that of window_test_walk.c: the
    system's numbers, the message queue of the window's thread, and the calls
    whose answer is always the same. Each of the two has its own window, displays,
-   pointer and keyboard. A test includes this after the backend's own files. */
+   pointer and keyboard. A function my_... stands for a call of Windows or Wine.
+   The table in made_up_call, in each test, has the Windows names. Each test
+   looks up wine_get_version separately.
+   A test includes this after the backend's own files. */
 
 /* ---- the system's numbers ---- */
 
@@ -11,13 +14,13 @@
 enum
 {
 	/* the kind of a size message */
-	SIZE_RESTORED = 0, SIZE_MINIMISED = 1, SIZE_MAXIMISED = 2,
+	SIZE_RESTORED = 0, SIZE_MINIMIZED = 1, SIZE_MAXIMIZED = 2,
 	/* how a window is shown, in its placement */
-	SHOWN_NORMAL = 1, SHOWN_MINIMISED = 2, SHOWN_MAXIMISED = 3,
+	SHOWN_NORMAL = 1, SHOWN_MINIMIZED = 2, SHOWN_MAXIMIZED = 3,
 	/* flags for SetWindowPos */
 	KEEP_SIZE = 0x1, KEEP_PLACE = 0x2, FRAME_CHANGED = 0x20,
 	/* for SystemParametersInfo: the main display less its task bar; then the
-	   three helps for the keyboard, each asked for and set */
+	   	   keyboard's three accessibility features (here: the helps), each asked for and set */
 	WORK_AREA = 0x30, GET_FILTER_KEYS = 0x32, SET_FILTER_KEYS = 0x33, GET_TOGGLE_KEYS = 0x34, SET_TOGGLE_KEYS = 0x35,
 	GET_STICKY_KEYS = 0x3a, SET_STICKY_KEYS = 0x3b,
 	/* the flags of a help: the player uses it; its shortcut works */
@@ -26,8 +29,8 @@ enum
 	SHIFT = 0x10, CONTROL = 0x11, ESCAPE = 0x1b,
 	ESCAPE_SCAN = 0x01, LEFT_CONTROL_SCAN = 0x1d, LEFT_SHIFT_SCAN = 0x2a, RIGHT_SHIFT_SCAN = 0x36
 };
-/* the styles of a window: it is maximised; it has a title bar */
-#define MAXIMISED 0x01000000u
+/* the styles of a window: it is maximized; it has a title bar */
+#define MAXIMIZED 0x01000000u
 #define TITLED 0x00c00000u
 
 /* ---- the one window ---- */
@@ -45,7 +48,7 @@ struct sent
 	uint32_t message;
 	uintptr_t wparam;
 	intptr_t lparam, answer;
-	int done;
+	int done, abandoned;
 	struct sent *next;
 };
 
@@ -56,13 +59,62 @@ static struct
 	pthread_cond_t told; /* something below has changed */
 	struct port_system_message posted[QUEUE_ROOM];
 	int count, waiting; /* the messages posted; the window's thread stands in its wait for one */
-	struct sent *sent, **sent_end;
+	struct sent *sent, **sent_end; /* the messages sent, oldest first; where the next is linked in, NULL while there are none */
 	/* the thread that opened the window; the messages sent that were not answered in
 	   time, and those posted for which there was no room */
 	unsigned long owner, late, full;
 } queue = {.lock = PTHREAD_MUTEX_INITIALIZER, .told = PTHREAD_COND_INITIALIZER};
 
-/* Handle the messages whose senders are waiting for answers, in order.
+static struct sent *new_message(uint32_t message, uintptr_t wparam, intptr_t lparam)
+{
+	struct sent *one = calloc(1, sizeof(*one));
+	one->message = message;
+	one->wparam = wparam;
+	one->lparam = lparam;
+	return one;
+}
+
+/* Queue the message and wait for its answer. Enter with the queue locked.
+   On timeout, leave the message for the receiver to free if it finishes
+   handling it. Only a completed send has an answer to copy. */
+static int send_and_wait(struct sent *one, const struct timespec *until, uintptr_t *result)
+{
+	if (queue.sent)
+		*queue.sent_end = one;
+	else
+		queue.sent = one;
+	queue.sent_end = &one->next;
+	pthread_cond_broadcast(&queue.told);
+	while (!one->done)
+		if (pthread_cond_timedwait(&queue.told, &queue.lock, until) != 0)
+			break;
+	if (!one->done)
+	{
+		queue.late++;
+		one->abandoned = 1;
+		pthread_mutex_unlock(&queue.lock);
+		return 0;
+	}
+	*result = (uintptr_t)one->answer;
+	pthread_mutex_unlock(&queue.lock);
+	free(one);
+	return 1;
+}
+
+/* Publish the answer under the queue lock, unless the sender has left. */
+static void answer_sent(struct sent *one, intptr_t answer)
+{
+	if (one->abandoned)
+	{
+		free(one);
+		return;
+	}
+	one->answer = answer;
+	one->done = 1;
+	pthread_cond_broadcast(&queue.told);
+}
+
+/* Handle the sent messages in order, even if a sender has stopped waiting.
    Both my_wait and my_peek do this before looking for a posted message.
    Each test supplies its own run_sent. The caller holds the queue lock.
    run_sent releases it while handling each message and holds it again
@@ -141,6 +193,8 @@ static int PORT_SYSTEM_CALL my_post(void *window, uint32_t message, uintptr_t wp
 
 /* ---- the calls whose answer is always the same ---- */
 
+/* The handles 1, 2 and 3 mean nothing. They are only not NULL and not THE_WINDOW. */
+
 static void *made_up_open(const char *name, int flags)
 {
 	return (void *)(uintptr_t)1;
@@ -155,6 +209,12 @@ static void *PORT_SYSTEM_CALL my_module(const char *name)
 }
 static void *PORT_SYSTEM_CALL my_cursor(void *instance, const char *name)
 {
+	return NULL;
+}
+static void *PORT_SYSTEM_CALL my_icon(void *instance, const char *name)
+{
+	(void)instance;
+	(void)name;
 	return NULL;
 }
 static void *PORT_SYSTEM_CALL my_desktop(void)
@@ -185,10 +245,6 @@ static int PORT_SYSTEM_CALL my_raw(const struct port_system_raw_device *devices,
 {
 	return 1;
 }
-static uint32_t PORT_SYSTEM_CALL my_raw_data(void *input, uint32_t command, void *data, uint32_t *size, uint32_t header)
-{
-	return (uint32_t)-1; /* none to be had */
-}
 static int PORT_SYSTEM_CALL my_plain_aware(void)
 {
 	return 1;
@@ -203,7 +259,7 @@ static uint32_t PORT_SYSTEM_CALL my_queue_status(uint32_t kinds)
 {
 	return 0xffffffffu;
 }
-/* the program has no text window here (window_test_windows.c has one) */
+/* the program has no text window here (mode_text_window in window_test_windows_pc.h makes one up) */
 static void *PORT_SYSTEM_CALL my_text_window(void)
 {
 	return NULL;

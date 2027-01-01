@@ -60,7 +60,7 @@ Two statements name calls of the console in words where the record has their nam
 
 ## [Contact impacts](impacts.md)
 
-- `havok_contact_impact.md`, first written by coldspear.
+- `physlib_contact_impact.md`, first written by coldspear.
 
 ## [Contrail ribbons](contrails.md)
 
@@ -148,7 +148,7 @@ Two statements name calls of the console in words where the record has their nam
 
 ## [From bodies to animation nodes](poses_from_bodies.md)
 
-- `havok_component_node_matrices.md`, first written by coldspear.
+- `physlib_component_node_matrices.md`, first written by coldspear.
 
   > The function was disassembled with capstone 5.0.7 through `tools/xbe.py`. The XBE used has a header edited after
   > signing; its 33 section digests verify.
@@ -297,7 +297,7 @@ Two statements name calls of the console in words where the record has their nam
 - `unit_request_ticks.md`, first written by BirchWoodGod.
 
   > The retail instructions were read from the executable identified by the project's published SHA-256. The table
-  > layout is consistent with the existing `s_unit_request_definition` in `src/unit_request_dispatch.cpp`.
+  > layout is consistent with the existing `s_unit_request_definition` in `src/characters/unit_request_dispatch.cpp`.
 
 ## [Points in air and water](bouncing_points.md)
 
@@ -321,12 +321,12 @@ Two statements name calls of the console in words where the record has their nam
   > the repository's documented SDK library-signature workflow. Existing project calls corroborate the address and
   > key calls. No SDK header contents or library implementation code were copied, and no historical game symbols
   > were used. Public API declarations were also corroborated in [Ultimate ASI Loader's compatibility
-  > header](https://github.com/ThirteenAG/Ultimate-ASI-Loader/blob/master/source/xlive/xliveless.h); no
+  > header](https://github.com/ThirteenAG/Ultimate-ASI-Loader/blob/master/source/compat/xlive/xliveless.h); no
   > implementation from that project was copied.
 
 ## [Rigid bodies and joints](joints.md)
 
-- `havok_component_constraints.md`, first written by coldspear.
+- `physlib_component_constraints.md`, first written by coldspear.
   Review of main body selection and joint overrides by @mrv777.
 
   > @mrv777 mapped the function independently from their own retail copy, and their map agrees wherever the two

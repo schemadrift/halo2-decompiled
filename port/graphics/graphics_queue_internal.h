@@ -1,6 +1,5 @@
 /* port/graphics/graphics_queue_internal.h: what the files share that put draws
-   into the queue and wait for them, all on the device's thread. The threads that
-   draw from it need none of this:
+   into the queue and wait for them on the device's thread. The queue files are:
 
      graphics_queue.c              the draws, the waits and the notes
      graphics_queue_triangles.c    a draw's triangles in memory of their own
@@ -11,17 +10,7 @@
 #ifndef PORT_GRAPHICS_QUEUE_INTERNAL_H
 #define PORT_GRAPHICS_QUEUE_INTERNAL_H
 
-#include <stdlib.h>
-#include <string.h>
-
 #include "graphics_queue.h"
-
-/* Read a queue setting that defaults to on and also accepts a check mode. */
-static inline __attribute__((always_inline)) int port_raster_check_mode(char const *name)
-{
-	char const *asked = getenv(name);
-	return asked && !strcmp(asked, "0") ? 0 : asked && !strcmp(asked, "check") ? 2 : 1;
-}
 
 /* ---- places and waits (graphics_queue.c) ---- */
 
@@ -49,7 +38,12 @@ static inline __attribute__((always_inline)) void port_raster_prepare_slot(struc
 	q->answered = 0;
 }
 
-/* one more draw, clear or copy that writes the memory */
+/* Advances the queue's expected memory epoch by one for a draw, a clear
+   or a copy back to a swizzled target.
+   If the actual epoch differs before this step, something else may have
+   changed memory. The queue records the difference and requires a check
+   against memory before another draw reuses a cached texture level.
+   A draw that already uses the level keeps it for the rest of the draw. */
 void port_raster_epoch_own(void);
 
 /* what the device's thread waits for */
@@ -61,7 +55,9 @@ enum port_wait_kind
 	PORT_WAIT_PLACE,       /* a free place in the queue */
 	PORT_WAIT_KINDS
 };
-/* until the draws before FIRST are drawn, or every queued one */
+/* port_raster_drain_until waits until the draws before FIRST are drawn. With
+   PORT_WAIT_ALL it ignores FIRST and waits for every queued draw.
+   port_raster_drain is that wait for every draw, counted for the notes. */
 void port_raster_drain_until(unsigned long first, enum port_wait_kind kind);
 void port_raster_drain(void);
 
@@ -81,7 +77,17 @@ extern struct port_raster_rows_queued
 	unsigned long clears, copies, swizzled;   /* the last: swizzled targets put into rows */
 } port_raster_rows_queued;
 
-/* ---- a visibility test's count (graphics_queue_visibility.c) ---- */
+/* ---- a visibility test's count (graphics_queue_visibility.c) ----
+
+   port_raster_visibility_takes returns 1 if the count of a test's draw made
+   now may come later.
+   port_raster_visibility_ask notes that the count of the draw in Q is to
+   come. Call it before port_raster_place_filled.
+   port_raster_visibility_checks returns 1 if the last draw's count is to come
+   and the check is on.
+   port_raster_visibility_compare compares that count with NOW, the count of
+   the same draw made at once. Every queued draw must be drawn first.
+   port_raster_visibility_note prints the tests' line of the queue's notes. */
 
 int port_raster_visibility_takes(void);
 void port_raster_visibility_ask(struct port_raster_queued *q);

@@ -36,12 +36,12 @@ def walking_controls(probe, pad=None):
 
 
 def random_turn(chance):
-    """Draw a signed turn in degrees and its side, used to avoid a drop straight ahead."""
+    """Draw a signed turn in degrees and its side for a detour or a stalled walk."""
     side = chance.choice((-1, 1))
     return side * chance.uniform(40, 140), side
 
 
-LEAP = 40            # ticks from a tap of the jump button until the player surely stands again
+LEAP = 40            # ticks to skip ground samples after a tap of the jump button
 
 
 def apart(a, b):
@@ -52,7 +52,8 @@ def apart(a, b):
 class Ground:
     """A shared map of the ground the run's players have walked and the routes they have found or inferred.
     PLACES stores a position in each cell of width CELL. WAYS links cells a player may be able to walk between.
-    A steep drop gives a one-way link."""
+    A steep drop gives a one-way link. self.last has each walker's last noted position.
+    self.leapt tracks walkers whose latest sample was skipped after a jump command."""
 
     CELL, MIN_SAMPLE_DISTANCE, MAX_LINK_DISTANCE = 0.8, 0.4, 1.6
     GOAL_DISTANCE, MAX_REMAINING_FRACTION = 2.0, 0.6
@@ -61,6 +62,7 @@ class Ground:
         self.places, self.ways, self.last, self.leapt = {}, {}, {}, set()
 
     def cell(self, place):
+        """Return the cell that PLACE is in. If the cell is new, store the place and link it to the level cells beside it."""
         cell = tuple(math.floor(x / self.CELL) for x in place)
         if cell not in self.places:
             self.places[cell] = tuple(place)
@@ -73,8 +75,9 @@ class Ground:
         return cell
 
     def turned_round(self, home, there, reach=30.0):
-        """Takes what is known of the base at HOME for the one at THERE, turned by half a circle, as the bases of most
-        maps are. It is a guess: a stretch that is not there is given up as a closed one is."""
+        """Guess the ways at the base THERE by turning the known ones at the base HOME by half a circle, as the bases of
+        most maps are. Copy links whose starting cells are within REACH of HOME horizontally, including links
+        that end beyond REACH. A stretch that is not there is given up as a closed one is (Walker.via)."""
         def over_there(cell):
             place = self.places[cell]
             return self.cell((home[0] + there[0] - place[0], home[1] + there[1] - place[1],
@@ -86,7 +89,7 @@ class Ground:
 
     def note(self, who, place, leaps=False):
         """Record WHO's position and link it to the previous one if close enough.
-        Skip airborne samples (LEAPS) and allow a longer link from takeoff to landing."""
+        Skip samples marked by LEAPS and allow a longer link across the skipped samples."""
         if leaps:
             self.leapt.add(who)
             return
@@ -105,7 +108,7 @@ class Ground:
 
     def route(self, mine, there):
         """The known way from MINE that ends nearest to THERE: a list of cells, or None where none leads much nearer."""
-        # Start the search from every nearby cell below the overhead cutoff. Neighbouring cells may be disconnected.
+        # Start the search from every nearby cell below the overhead cutoff. Neighboring cells may be disconnected.
         begins = dict((c, 2 * apart(self.places[c], mine)) for c in self.ways
                       if apart(self.places[c], mine) < 3 and self.places[c][2] - mine[2] < 0.5)
         if not begins:
@@ -166,7 +169,16 @@ RESTART_TURN_DEGREES = 137.5
 
 class Walker:
     """Brings one gamepad's player to a place: straight on, and where that does not bring it nearer for two seconds,
-    some steps another way first; or over ground that is known (via)."""
+    some steps another way first; or over ground that is known (via).
+
+    Progress: best is the distance used to judge progress and since the tick it was recorded or reset.
+    Both update when the distance drops by more than 0.5 units or the player is within NEAR.
+    was is the position at the last step, here the last position and aim, stood the (tick, position) it has stayed at since.
+    A detour: turned is its angle off the straight way in degrees, 0 for none, and until the tick it ends. heading is its
+    fixed heading in radians. With round it keeps the angle to the straight way instead, for a goal closer than 10 units.
+    strays counts the detours since the player last came 3 units nearer to the goal than nearest_yet.
+    A known way: goal is where via was asked to lead and planned the tick it last looked for a way. route has the cells,
+    at the index of the one the player is at and passed the tick it last came on. aim is the place chosen to walk to."""
 
     def __init__(self, probe, pad):
         self.probe, self.pad, self.chance = probe, pad, random.Random(pad)
@@ -174,7 +186,7 @@ class Walker:
         self.best, self.since, self.turned, self.until, self.was = math.inf, probe.tick, 0.0, 0, None
         self.ground, self.aim, self.route, self.at, self.passed = ground_of(probe), None, None, 0, 0
         self.goal, self.planned, self.heading, self.strays, self.nearest_yet = None, -math.inf, None, 0, math.inf
-        # A patient walker still detours without progress towards its aim, but ignores time spent in one place.
+        # A patient walker still detours without progress toward its aim, but ignores time spent in one place.
         self.round, self.here, self.leapt, self.stood, self.patient = False, None, -math.inf, None, False
 
     def via(self, mine, there):
@@ -213,7 +225,7 @@ class Walker:
         self.probe.pad_line(text, self.pad)
 
     def step(self, mine, there, near):
-        """Steer from MINE towards THERE, stopping forward movement within NEAR on a direct approach.
+        """Steer from MINE toward THERE, stopping forward movement within NEAR on a direct approach.
         Return the signed yaw error in degrees, or None during a detour or without control of a unit."""
         tick, far = self.probe.tick, math.dist(mine, there)
         self.here = mine, there

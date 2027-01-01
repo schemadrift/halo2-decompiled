@@ -1,6 +1,5 @@
-"""The player in a game: a split screen game or a campaign level, begun, played and left."""
-
-import os
+"""The player in a game: how it walks, how it begins, plays and leaves a split screen game, and how it quits a campaign level.
+The way into a level is in player.py (to_level, in_level and played)."""
 
 from pads import FULL_STICK
 from person import screens
@@ -63,7 +62,7 @@ class Games:
         yield from self.shared_begins()
         self.note("GAME with players %s on map %s" % (pads, self.game.map))
         yield from self.wait(12)
-        self.stop(place + " start")
+        self.measure_at(place + " start")
 
     def shared_game(self, pads, seconds, place):
         """The lobby's start, SECONDS of walking, the game's end by the first player and the way back to the lobby."""
@@ -72,7 +71,7 @@ class Games:
         yield from self.record_shared_start(pads, place)
         yield from self.walk(seconds, pads)
         self.check_settings("in the split screen game")
-        self.stop(place + " end")
+        self.measure_at(place + " end")
         for pad in pads[1:]:
             yield from self.own_pause(pad, place if pad == pads[-1] else None)
         yield from self.end_shared()
@@ -84,14 +83,15 @@ class Games:
         if (yield from self.answered(lambda: self.game.screens.get(window) == screens.SHARED_PAUSE, 8)):
             yield from self.wait(1.5)
             if measured:
-                self.stop("%s pause of player %d" % (measured, pad))
+                self.measure_at("%s pause of player %d" % (measured, pad))
             self.tap("b-button", pad)
             yield from self.until(lambda: window not in self.game.screens, 8)
         elif self.game.state == SHARED:
             self.fault("player %d's start opened no pause screen" % pad)
 
     def leave_by_pause(self, pause, seconds):
-        """The pause screen's last row and yes to its question; then SECONDS at the most until the game is left."""
+        """Try to choose the row in PAUSE_LEAVE_ROW.
+        If the question appears within eight seconds, try to answer yes and wait up to SECONDS for the game to end."""
         state = self.game.state
         yield from self.onto(screens.PAUSE_LEAVE_ROW[pause])
         self.tap("a-button")
@@ -114,10 +114,10 @@ class Games:
             raise GaveUp("no statistics after the game")
 
     def end_shared(self):
-        """The game ended, its statistics, and the lobby again."""
+        """End the game and return to the lobby. The statistics screen may be skipped."""
         yield from self.to_statistics()
         yield from self.wait(6)
-        self.stop("statistics")
+        self.measure_at("statistics")
         for _ in range(4):
             if self.shows(screens.LOBBY):
                 break
@@ -127,61 +127,9 @@ class Games:
             raise GaveUp("no lobby after the statistics")
         yield from self.wait(5)
 
-    def campaign(self, new, seconds):
-        """The campaign begun or gone on with, played for SECONDS, saved and left."""
-        yield from self.main_row(0, screens.CAMPAIGN_OPTIONS)
-        self.stop("campaign menu")
-        if new:
-            yield from self.to_difficulty(1 if self.left_at else 0)
-        else:
-            yield from self.row(0)
-        self.tap("a-button")
-        yield from self.campaign_begins()
-        if not new:
-            self.note("CONTINUED on map %s at tick %s, left on %s" % (self.game.map, self.game.tick, self.left_at))
-            if self.left_at and self.game.map != self.left_at[0]:
-                self.fault("the campaign did not go on where it was left")
-        # (a new campaign's level stands at its first ticks for a while before its scene begins)
-        yield from self.until(lambda: self.game.scene or (self.game.tick or 0) >= 60 or not new, 90)
-        yield from self.skip_scene()
-        yield from self.wait(8)
-        self.check_settings("in the campaign")
-        self.stop("campaign start" if new else "campaign continued")
-        yield from self.walk(seconds, [1])
-        self.stop("campaign end")
-        self.left_at = self.game.map, self.game.tick
-        self.keep()
-        yield from self.quit_campaign()
-
-    def campaign_begins(self, seconds=300):
-        """Until a level of the campaign is there; a press that went unread on the way is made again."""
-        begin = self.now
-        while self.game.state != CAMPAIGN:
-            if self.now > begin + seconds:
-                raise GaveUp("the campaign did not start")
-            if self.now > begin + 20 and self.shows(screens.CAMPAIGN_LOADING, screens.DIFFICULTY):
-                self.tap("a-button")
-                yield from self.wait(6)
-            yield
-        yield from self.until(lambda: self.game.tick, 20)       # (0 until a saved level is read back)
-
-    def skip_scene(self, seconds=600):
-        """Keep pressing A while the scene plays. The game accepts a skip once the next level is cached.
-        Raise GaveUp if the scene outlasts the time limit."""
-        end = self.now + seconds
-        while self.game.state == CAMPAIGN and self.game.scene:
-            if self.now >= end:
-                raise GaveUp("the scene did not end in %d s" % seconds)
-            self.say("+0 press a-button 1")
-            yield from self.wait(8)
-
-    def keep(self):
-        """What a later session on the same drives must find: plan "again" reads it."""
-        with open(os.path.join(self.folder, "kept.tsv"), "w") as f:
-            f.write("%s\t%s\t%s\n" % (self.words_of(self.game.slots[0]), self.game.map_key, self.game.tick))
-
-    def quit_campaign(self):
-        """Save and quit from the pause screen, behind which the level must stand still."""
+    def quit_campaign(self, way_out=screens.MAIN):
+        """Quit from the pause screen, behind which the level must stand still. A level of one player is saved and leads to the
+        main menu, one of several to the title."""
         for _ in range(5):
             if self.game.state != CAMPAIGN:
                 break
@@ -190,12 +138,12 @@ class Games:
                 if not (yield from self.until(lambda: self.shows(screens.PAUSE), 8)):
                     continue
             yield from self.wait(2)
-            self.stop("campaign pause")
+            self.measure_at("campaign pause")
             held = self.game.tick
             yield from self.wait(3)
             if self.game.tick != held:
                 self.fault("the game goes on behind the pause screen")
             yield from self.leave_by_pause(screens.PAUSE, 40)
-        if not (yield from self.until(lambda: self.shows(screens.MAIN), 60)):
-            raise GaveUp("no main menu after the campaign")
+        if not (yield from self.until(lambda: self.shows(way_out), 60)):
+            raise GaveUp("screen 0x%x did not come after the campaign" % way_out)
         yield from self.wait(4)

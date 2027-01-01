@@ -8,9 +8,11 @@ from measure import builds, folders
 from tests.common import check, compiled, have, read, scratch
 from tests.sampled import FIXED_32
 
-# What the Vulkan path asks a card before it opens it, in the backend's words
-# (port_vk_ordered_ask in port/graphics/vulkan/device.h), and one texture, one
-# depth and one stencil given to it. The log has the bytes at the end.
+# A C program that loads the library named by its last argument. It asks the
+# card what the Vulkan path asks one before it opens it (port_vk_ordered_ask in
+# port/graphics/vulkan/device.h) and prints "ordered" with the two answers.
+# Then it gives the card one texture, one depth and one stencil of 64 by 32
+# texels. The card's log has their bytes at the end.
 CARD_PROGRAM = r"""
 #include <dlfcn.h>
 #include <stdio.h>
@@ -109,9 +111,10 @@ def quiet_card():
 
 def quiet_card_windows():
     """The same card for the Windows program, made with LLVM's tools alone; nothing runs it here."""
-    tools = ("lld-link", "llvm-dlltool", "llvm-readobj")
-    if not have(*(builds.llvm_tool(name) for name in tools)):
-        print("speed test: no lld-link or llvm-dlltool here: the quiet card for Windows is not built")
+    tools = ("lld-link", "llvm-dlltool", "llvm-nm", "llvm-readobj")
+    missing = [name for name in tools if not have(builds.llvm_tool(name))]
+    if missing:
+        print("speed test: skipping the quiet card for Windows, missing %s" % ", ".join(missing))
         return
     folder = scratch("quiet-card-windows")
     try:

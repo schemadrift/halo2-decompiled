@@ -1,7 +1,9 @@
-"""Test how the Windows harness runs the stand-ins, reports each stop and compares two runs.
+"""Test how the Windows harness makes a run, reports each stop and compares two runs. The stand-ins of stage.py take the
+place of port/link.py and of Wine.
 
 Start with whole_run_to_the_limit for a complete run. The first checks also verify the names other programs
-import and the messages and exit statuses in the Windows startup source."""
+import and the messages and exit statuses in the Windows startup source. The checks from dry_run_ways to dry_run
+verify the options, and what a dry run says."""
 
 import argparse
 import ast
@@ -55,9 +57,10 @@ def names_for_others():
 
 @check
 def program_threads():
-    """--new-threads: the run is given the setting, the start-up's thread lines are counted apart from the layers' other
-    lines (the main thread, the stacks' sizes, the threads still running), and a run without it has neither; the lines'
-    pattern reads what port/runtime/windows/start_watch.h writes."""
+    """Check that --new-threads sets the environment variable and gives thread messages their own report section.
+    Check the thread counts, the main thread, stack sizes and which threads still run at the end.
+    Without the option, the run has no such variable or section. Check the message fragments against
+    the Windows startup source, which includes port/runtime/windows/start_watch.h."""
     with Stage() as stage:
         status, o, err = capture(stage.argv("--no-data", "--new-threads", "--name", "threads"), stage.env())
         assert status == 0, err + o
@@ -120,13 +123,13 @@ def start_up_lines():
 
 
 def dry_run_fields(out):
-    """Read the labelled lines of a single dry run, keeping any further colons in each value."""
+    """Read the labeled lines of a single dry run, keeping any further colons in each value."""
     return dict(line.split(": ", 1) for line in out.splitlines() if ": " in line)
 
 
 @check
 def dry_run_ways():
-    """Report the names prepared by the run, including absent and multiple way files."""
+    """Check the gamepad line with and without way files, and with a second script or no added steps."""
     args = options.parser("").parse_args(["--answer-view", "--answer-volume", "--answer-level"])
     for way in (None, "one.txt, two.txt"):
         run = argparse.Namespace(args=args, settings={"answer_level": {"way": way}})
@@ -134,11 +137,19 @@ def dry_run_ways():
         assert ("way file " in text) == bool(way)
         if way:
             assert "way file %s first" % way in text
+    args.answer_view = False
+    for then, added in ((None, "nothing"), ({"rounds": 2}, "the second script a round at a time")):
+        text = gamepad_text(argparse.Namespace(args=args, then=then))
+        assert "the harness adds %s to it" % added in text
 
 
 @check
 def frame_requests():
-    """The answer defaults and both report sections recognise all frame requests and ignore empty selections."""
+    """Check how a request for frames affects the capture interval, the frame file and the progress report.
+    A nonempty --frames or --at list or a nonzero --every interval requests frames.
+    Only when there is no request does --answer-view supply the default interval.
+    A run with a request gets a frame file and reports the frame number.
+    With a script and data but no title timing, the report also says the frame notes show no pause."""
     def parsed(*words, **more):
         args = options.parser("").parse_args(words)
         vars(args).update(more)
@@ -275,14 +286,19 @@ def whole_run_to_the_limit():
         assert any("a word of the program's own start" in s["text"] for s in summary["said"])
         drives = dict((d["drive"], d) for d in summary["drives"])
         assert drives["z"]["files"] == 1 and drives["z"]["bytes"] == 4096 and drives["n"]["bytes"] == 100, drives
-        assert not [sub for sub in ("root", "live", "work") if os.path.exists(os.path.join(run, sub))], os.listdir(run)
+        temporary = [os.path.join(run, sub) for sub in ("root", "live", "work")]
+        assert not any(map(os.path.exists, temporary)), os.listdir(run)
         assert summary["data"] == {"files": 1, "unchanged": True} and "the data folder: 1 files, not changed by the run" in text
         whole = text + json.dumps(written)
         assert "example_level" not in whole and "[map A]" in whole and "cache000.map" in whole, "a map file's name"
         assert ROOT not in text, "a local path is in the report"
 
+        # An interrupted run can leave all three temporary folders beside the saved frames.
+        for folder in temporary:
+            os.mkdir(folder)
         status, out, err = capture(["--out", stage.out, "--clean"], stage.env())
         assert status == 0 and not os.path.exists(os.path.join(run, "frames")), out + err
+        assert not any(map(os.path.exists, temporary)), os.listdir(run)
         assert os.path.exists(os.path.join(run, "report.txt")) and os.path.isdir(os.path.join(stage.prefix, "drive_c"))
         assert os.path.isfile(os.path.join(stage.prefix, wine.PREFIX_MARK)), "the new prefix has no mark"
     return "%d frames kept" % len(written["frames"])
@@ -306,7 +322,7 @@ def check_wine_environment(stage, script):
 
 def check_kept_frames(frames):
     """The frame asked for by its number is there with its picture, and each frame is held against the one before: the
-    stand-in's pictures are 8 x 4 of one colour each."""
+    stand-in's pictures are 8 x 4 of one color each."""
     numbers = [f["number"] for f in frames]
     assert 5 in numbers and numbers == sorted(numbers) and len(numbers) >= 2, numbers
     assert frames[0]["changed"] is None and frames[0]["far"] is None, frames[0]
@@ -314,13 +330,13 @@ def check_kept_frames(frames):
         differ = 0 if f["crc"] == before["crc"] else 32
         assert f["changed"] == differ and f["far"] == differ, (before, f)
     five = frames[numbers.index(5)]
-    assert five["size"] == "8 x 4" and five["lit"] == 32 and five["colours"] == 1 and "frame 5 asked" in five["why"], five
+    assert five["size"] == "8 x 4" and five["lit"] == 32 and five["colors"] == 1 and "frame 5 asked" in five["why"], five
     assert os.path.exists(os.path.join(ROOT, five["file"])) and os.path.exists(os.path.join(ROOT, five["file"][:-4] + ".png"))
 
 
 @check
 def pictures_compared():
-    """Two pictures' counts: the pixels that differ at all, and the colour values that are far apart, 16 levels or more always,
+    """Two pictures' counts: the pixels that differ at all, and the color values that are far apart, 16 levels or more always,
     8 or fewer never. The fourth byte of a pixel never counts, and pictures of two sizes have none."""
     changed, far = frame_compare.pixels_changed, frame_compare.values_far
     row, other = bytes([1, 2, 3, 255] * 4), bytes([1, 2, 3, 0, 9, 2, 3, 255, 1, 2, 3, 255, 1, 2, 4, 255])
@@ -349,15 +365,15 @@ def image_used_again():
 
 @check
 def stop_at_a_crash():
-    """A crash report read by the image's map: the faulting function, its offset and source file, the access, and of the
-    stack's words only those that follow a call instruction."""
+    """A crash report read by the image's map: the faulting function, its offset and source file, the access, and the
+    stack words that the image's code does not rule out as return addresses."""
     with Stage() as stage:
         status, out, err = capture(stage.argv("--no-data", "--name", "crash"), stage.env("crash"))
         assert status == 0, err + out
         stop = stage.report("crash")["summary"]["stop"]
         assert stop["kind"] == "crash" and stop["status"] == faults.CRASH_STATUS and stop["exception"] == "0xc0000005", stop
         assert stop["at"]["offset"] == "0x63" and "function_example" in stop["at"]["function"], stop["at"]
-        assert stop["at"]["source"] == "src/%s.cpp" % stage.source, stop["at"]
+        assert stop["at"]["source"] == stage.source_path, stop["at"]
         assert stop["access"] == "writing 0x00000010"
         # four words point into the image: one into its data, three into its code, and one of those follows a call
         assert stop["stack words"] == 4 and stop["not after a call"] == 3 and len(stop["stack"]) == 1, stop
@@ -385,7 +401,9 @@ def stop_at_a_crash():
 
 @check
 def report_only_menu_and_map():
-    """A supplied image uses its own map in both reports. An absent line count and zero have different meanings."""
+    """A supplied image uses its own map in both reports. Without a count of the script's lines every press before the
+    second script counts as a menu press. With neither a count nor a second script every press counts.
+    With a count of 0 none does."""
     with Stage() as stage:
         program = os.path.join(stage.dir, "test.build.exe")
         with open(program, "wb") as f:
@@ -459,6 +477,27 @@ def outlives_its_limit():
     return "stopped 2 s after its limit"
 
 
+STOPPED_TWICE = """
+import os, signal, sys
+sys.path.insert(0, sys.argv[1])
+from winplay import image
+signal.signal(signal.SIGTERM, image.stop_signal)
+try:
+    os.kill(os.getpid(), signal.SIGTERM)
+except image.Stopped:
+    os.kill(os.getpid(), signal.SIGTERM)
+    print("ended its program")
+"""
+
+
+@check
+def stopped_twice():
+    """A second SIGTERM, as the timeout command sends one, does not cut the end of a run short: what ends the program
+    still runs."""
+    done = subprocess.run([sys.executable, "-c", STOPPED_TWICE, os.path.join(ROOT, "port")], capture_output=True, text=True)
+    assert done.stdout == "ended its program\n" and done.returncode == 0, (done.returncode, done.stdout, done.stderr)
+
+
 @check
 def stopped_from_outside():
     """The harness stopped (SIGTERM) while a run goes: the program is gone, and the scratch folders with it."""
@@ -487,7 +526,7 @@ def comparison():
     """Two runs' frames side by side, a port/play run's report among them: the same number and the same picture, and a
     picture both saw under different numbers; a run's stop line at the time limit, its own end and a signal's."""
     def frame(number, crc, lit=10):
-        return {"number": number, "second": 1.0, "size": "8 x 4", "lit": lit, "pixels": 32, "colours": 2,
+        return {"number": number, "second": 1.0, "size": "8 x 4", "lit": lit, "pixels": 32, "colors": 2,
                 "crc": crc, "why": "test"}
     windows = {"settings": {"name": "w"}, "frames": [frame(1, "aa"), frame(5, "bb"), frame(9, "cc")],
                "summary": {"reached": {"frames": 9, "frames_last_changed": 2.0},
@@ -502,7 +541,7 @@ def comparison():
     assert "pictures both runs kept, under any number: 2" in text and "frame 9 of w is frame 12 of l" in text
     assert "screens by their count of pixels not black: 1 counts in w, 2 in l, 1 in both; of those, 1 with a " \
         "picture of the same checksum in both" in text, text
-    assert "     10 pixels: frames 1,5,9 | 1,12: the same picture (colours 2,2,2 | 2,2)" in text, text
+    assert "     10 pixels: frames 1,5,9 | 1,12: the same picture (colors 2,2,2 | 2,2)" in text, text
     assert "l: frame 12 (last change at 3.0 s); stopped: signal 11 at function_example+0x63" in text
     assert "w: frame 9 (last change at 2.0 s); stopped: still going at the time limit of 2 s" in text
     # After the runtime reports the time limit, the program either exits on its own or ends on a signal.

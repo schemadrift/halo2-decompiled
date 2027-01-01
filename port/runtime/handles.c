@@ -1,6 +1,6 @@
 /* port/runtime/handles.c: the runtime's handles and CloseHandle. One table
    holds the objects of every kind, since the game closes files and searches
-   alike, and each entry has the routine that closes its object. A handle is a
+   alike, and each entry stores its object's close routine, if any. A handle is a
    place in that table, never NULL and never INVALID_HANDLE_VALUE (-1), the two
    values the game takes for a failure.
 
@@ -9,7 +9,8 @@
    handle from then on, but the object and its place in the table stay until
    the last call on it has ended. So no call finds its file, semaphore or
    thread freed under it, nor its host file's number given to a file that was
-   opened since. */
+   opened since. port_handle_object gives an object without a hold. It is only
+   for an object that no close frees (input.c's gamepads). */
 
 #ifdef _WIN32
 #include "host_windows.h" /* the same calls on Windows */

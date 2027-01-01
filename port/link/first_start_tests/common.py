@@ -1,5 +1,5 @@
-"""What the parts of port/link/first_start_test.py share: made-up files of the game and images of its disc, the small program
-that looks for them, and a place for each case. player_folder_test.py uses it too. The folder they work in is OUT."""
+"""What the parts of port/link/first_start_test.py share: the small program that looks for the player's copy, the images
+that it has to take, and a place for each case. player_folder_test.py uses it too. The folder they work in is OUT."""
 
 import shutil
 import subprocess
@@ -9,32 +9,44 @@ from pathlib import Path
 
 import test_programs
 import test_settings
-from test_discs import FAR, WHOLE_DISC
-from test_discs import SECTOR, game_files, make_folder, make_image, taken  # noqa: F401 (folder_tests take them from here)
+from test_discs import FAR, WHOLE_DISC, taken
 
 ROOT, HERE = Path(__file__).resolve().parents[3], Path(__file__).resolve().parent
 OUT = ROOT / "build" / "port" / "first-start-test"
 
+# the program's status when it ends for want of a copy (PORT_NO_COPY_STATUS in first_start.c)
 NO_COPY = 6
 
-# the titles of the two windows (first_start.c)
+# The player's answers to the desktop's windows, as zenity.sh takes them: the status with which the window's program ends.
+YES, NO, CANNOT_OPEN = "0", "1", "255"
+
+# the titles of the two windows (TITLE and FILE_CHOOSER_TITLE in ask_player.c)
 QUESTION, CHOOSER = "Halo 2 (native port)", "Your copy of the game: its disc image, or default.xbe in its folder"
 
+# the start of each line on the copying of an image's files (COPY_SPEAKER in first_start.c)
 SAID = "port link: disc image: "
 
 IN_PLACE = "port link: the game plays straight from the image of your disc, which has to stay in its place: %s"
 
 NO_IMAGE = "is no image of an Xbox disc"
+START_WITH_COPY = "Put the name of your disc image or game folder after the start file's name."
 
 # the port's files behind the first start
-SOURCES = ("link/first_start.c", "link/ask_player.c", "link/disc_copy.c", "link/map_file.c", "link/data_folder.c",
-           "runtime/disc_image.c", "runtime/disc_files.c")
+SOURCES = ("link/first_start.c", "link/ask_player.c", "link/disc_copy.c", "link/map_file.c", "link/data_folder.c", "link/data_looks.c",
+           "link/data_maps.c", "link/data_fonts.c", "link/data_given_up.c", "runtime/disc_image.c", "runtime/disc_files.c")
 
+COPIED_FROM = "copied-from.txt"     # beside an image's files, once they are all there: which image they are from
 COPIED = {"HALO2_PORT_COPY_IMAGE": "1"}     # a start that copies an image's files and does not play from the image
 
 
+def chosen(path):
+    """The answer to the window that asks for a file: the player picks PATH."""
+    return "%s %s" % (YES, path)
+
+
 def image_cases(files):
-    """The images that hold the whole game: [(name, the files in it, make_image's base, its far)]"""
+    """The disc images that a start has to take, to copy them or to play from them: [(name, the files in it, the byte at which
+    the game's partition begins, the sectors left empty before its files)]"""
     capitals = {name.upper() if name.count("/") < 2 else name: data for name, data in files.items()}
     without_films = {name: data for name, data in files.items() if not name.startswith("bink/")}
     return [("the game's part", files, 0, 0), ("a whole disc", files, WHOLE_DISC, 0), ("capitals", capitals, 0, 0),
@@ -47,12 +59,18 @@ def listing(folder):
         if folder.exists() else {}
 
 
+def image_files(folder):
+    """{name: bytes} of the files copied from an image to a folder, without the program's own note there (COPIED_FROM)"""
+    return {name: data for name, data in listing(folder).items() if name != COPIED_FROM}
+
+
 def build(port, checked=False):
     """the Linux program; checked: with the compiler's address and arithmetic checks"""
     image = OUT / ("checked.elf" if checked else "first.elf")
     flags = ["-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-g"] if checked else ["-O1"]
     q = subprocess.run(["clang", "--target=i686-linux-gnu", "-std=c99", "-Wall", "-Werror", "-mstackrealign"] + flags +
-                       ["-I" + str(ROOT), "-Wl,--wrap=write,--wrap=statvfs64", "-o", str(image), str(HERE / "stand_in_game.c")] +
+                       ["-I" + str(ROOT), "-Wl,--wrap=write,--wrap=statvfs64,--wrap=rename,--wrap=fsync,--wrap=clock_gettime",
+                        "-o", str(image), str(HERE / "stand_in_game.c")] +
                        [str(port / name) for name in SOURCES],
                        capture_output=True, text=True)
     if q.returncode:
@@ -64,6 +82,8 @@ def build(port, checked=False):
 class Place:
     """Run one test case in its own folder. image is the test executable.
     start sets HALO2_PORT_DRIVE_D to setting unless it is None and returns (status, stdout, stderr).
+    Its other arguments are more settings. stand_in_game.c explains those that begin with PORT_TEST_. It also marks lines in
+    stderr: SAY| for one that the player must see, END| for one said as the program ends.
     copy reads the extracted files. memory reads what is remembered for the next start: a folder's path, or an image's
     and a line that tells the image from another one.
     """
@@ -85,6 +105,7 @@ class Place:
         return {"DISPLAY": ":port-test", "PATH": "%s:/usr/bin:/bin" % self.bin}
 
     def asked(self):
+        # zenity.sh writes down each start: its words with | between them, then the byte 0x1f and a line end.
         path = self.bin / "asked"
         return [x.strip("\n") for x in path.read_text().split("\x1f\n")][:-1] if path.exists() else []
 
@@ -106,10 +127,12 @@ class Place:
         return self.start("ask:%s" % (self.base / "x.iso"), **dict(COPIED, **settings))
 
     def copy(self):
-        return listing(self.root / "d")
+        return image_files(self.root / "d")
 
     def killed_at(self, files):
-        """the bytes at which half of what is copied is written"""
+        """Return half the total size of the files to copy, in bytes.
+        The test program counts writes of at least 1024 bytes. It stops before
+        the first such write that takes the count past this limit."""
         return sum(map(len, taken(files).values())) // 2
 
     def memory(self):

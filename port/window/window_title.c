@@ -1,8 +1,8 @@
 /* port/window/window_title.c: what the window's title says beside the game's name. It says
-   that the game loads while the picture shows nothing of it, and after the player's close
-   what the game still does before it ends. With HALO2_PORT_WINDOW_TITLE_RATE=1 it also has
-   the frame rate, new once a second. (docs/picture.md, "While the game loads" and "The frame
-   rate in the title"; docs/closing.md)
+   that the game loads while the picture shows nothing of it, that it waits for a disk that is
+   away, and after the player's close what the game still does before it ends. With
+   HALO2_PORT_WINDOW_TITLE_RATE=1 it also has the frame rate, new once a second.
+   (docs/picture.md, "While the game loads" and "The frame rate in the title"; docs/closing.md)
 
    The presenting thread updates the title after a frame's events and
    after an answer within a long frame. Any thread can read the status.
@@ -22,15 +22,22 @@
 #define PORT_WINDOW_SLOW 10.0
 /* and no longer once a picture follows the frame before it within this time (seconds) */
 #define PORT_WINDOW_FLOWS 0.5
-/* a level this many updates old is played, and does not load */
+/* a running level this many updates old is played, and does not load */
 #define PORT_WINDOW_YOUNG 150
+
+/* what the title says beside the name */
+enum { PORT_TITLE_PLAYS, PORT_TITLE_LOADS, PORT_TITLE_DISK_AWAY };
+static const char *const port_window_title_states[] = {
+	[PORT_TITLE_PLAYS] = PORT_WINDOW_TITLE,
+	[PORT_TITLE_LOADS] = PORT_WINDOW_TITLE ": loading, please wait",
+	[PORT_TITLE_DISK_AWAY] = PORT_WINDOW_TITLE ": waiting for the disk with your saves"};
 
 static pthread_mutex_t port_window_title_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static struct
 {
-	int rate; /* the frame rate is asked for, and the title can be set */
-	/* where the next rate counts from: the last rate, the end of a load or the window's
+	int rate; /* the frame rate is asked for and no rate update has failed */
+	/* where the next rate counts from: the last rate, a change of waiting state or the window's
 	   opening. When that was, and the frames handed to the window by then */
 	double rate_at;
 	unsigned long handed_at;
@@ -39,7 +46,7 @@ static struct
 	/* the last rate's frames and seconds */
 	unsigned long frames;
 	double seconds;
-	int loads;       /* the title says that the game loads */
+	int state;       /* PORT_TITLE_...: what the title says */
 	int fails;       /* it could not be set to say so, and is not asked again */
 	double frame_at; /* when the last frame came */
 	/* the black frames in a row, and when the first of them came */
@@ -88,7 +95,7 @@ static unsigned long port_window_title_handed(int source)
 /* Return 1 while a close is pending so no other title replaces the
    closing message. Try once to show what the game still has to do,
    even if the backend rejects the title. An answer during a long
-   frame can make this attempt too, when the picture gives no news.
+   frame can make this attempt too, as no new frame comes then.
    Return 0 when no close is pending. */
 static int port_window_title_closing(void)
 {
@@ -103,46 +110,50 @@ static int port_window_title_closing(void)
 	return words != NULL;
 }
 
-/* Show or clear the loading message in the title. Show it after
-   PORT_WINDOW_LOADS seconds without a frame or with a run of black
-   frames below PORT_WINDOW_SLOW frames per second.
-   Black frames at the game's own pace are part of the game's picture.
-   They do not start the message or clear one already shown.
-   Clear it when a nonblack frame follows the previous frame within
-   PORT_WINDOW_FLOWS seconds.
+/* Whether the game loads, as the title tells it. SOURCE says when this is
+   asked: at a frame or between two, when the window answers the system.
+   - An answer begins a load once no frame has come for PORT_WINDOW_LOADS
+     seconds.
+   - A black frame begins one if black frames have come for that long at
+     fewer than PORT_WINDOW_SLOW a second. At the game's own pace they are a
+     part of its picture and begin no load. They never end one.
+   - A frame with a picture ends the load if it comes within
+     PORT_WINDOW_FLOWS seconds of the frame before.
 
-   Also clear the message while a level is in play, however slowly the
-   PC draws. A level's clock starts while a slow PC may still be preparing
-   its first frames. Count the level as in play from PORT_WINDOW_YOUNG
-   updates on. */
-static void port_window_title_loading(int source)
+   A level in play does not load, however slowly the PC draws. A level's
+   clock starts while a slow PC may still be preparing its first frames.
+   Count the level as in play from PORT_WINDOW_YOUNG updates on. */
+static int port_window_title_loads(int source, double now)
 {
-	const double now = port_window_clock(), since = now - port_window_title.frame_at;
-	const char *words;
+	const double since = now - port_window_title.frame_at, dark = now - port_window_title.dark_at;
+	const int loads = port_window_title.state == PORT_TITLE_LOADS;
 	unsigned updates;
-	int loads = port_window_title.loads;
 	if (port_window_level_ticks(&updates) && updates >= PORT_WINDOW_YOUNG)
-		loads = 0;
-	else if (source != PORT_WINDOW_AT_FRAME)
-		loads |= since >= PORT_WINDOW_LOADS;
-	else if (port_window_title.dark_frames)
-	{
-		const double dark = now - port_window_title.dark_at;
-		loads |= dark >= PORT_WINDOW_LOADS && port_window_title.dark_frames < dark * PORT_WINDOW_SLOW;
-	}
-	else if (since <= PORT_WINDOW_FLOWS)
-		loads = 0;
+		return 0;
+	if (source != PORT_WINDOW_AT_FRAME)
+		return loads || since >= PORT_WINDOW_LOADS;
+	if (port_window_title.dark_frames)
+		return loads || (dark >= PORT_WINDOW_LOADS && port_window_title.dark_frames < dark * PORT_WINDOW_SLOW);
+	return loads && since > PORT_WINDOW_FLOWS;
+}
+
+/* Has the title say what the game waits for: a disk that is away, else a load, else nothing. After a change the count for
+   the frame rate begins anew. */
+static void port_window_title_wait(int source)
+{
+	const double now = port_window_clock();
+	const int loads = port_window_title_loads(source, now);
+	const int state = port_host_disk_away() ? PORT_TITLE_DISK_AWAY : loads ? PORT_TITLE_LOADS : PORT_TITLE_PLAYS;
 	if (source == PORT_WINDOW_AT_FRAME)
 		port_window_title.frame_at = now;
-	if (loads == port_window_title.loads || port_window_title.fails)
+	if (state == port_window_title.state || port_window_title.fails)
 		return;
-	words = loads ? PORT_WINDOW_TITLE ": loading, please wait" : PORT_WINDOW_TITLE;
-	if (!port_window_title_set(words))
+	if (!port_window_title_set(port_window_title_states[state]))
 	{
 		port_window_title.fails = 1;
 		return;
 	}
-	port_window_title.loads = loads;
+	port_window_title.state = state;
 	/* the next rate is of the frames after this one */
 	port_window_title.rate_at = now;
 	port_window_title.handed_at = port_window_title_handed(source);
@@ -161,11 +172,14 @@ static void port_window_title_give_rate(int source)
 	const double now = port_window_clock(), since = now - port_window_title.rate_at;
 	char text[sizeof(port_window_title.text)];
 	int given, same;
-	if (!port_window_title.rate || port_window_title.loads || since < 1.0)
+	if (!port_window_title.rate || port_window_title.state != PORT_TITLE_PLAYS || since < 1.0)
 		return;
 	snprintf(text, sizeof(text), "%s, %.1f frames a second", PORT_WINDOW_TITLE,
 		(handed - port_window_title.handed_at) / since);
 	same = strcmp(text, port_window_title.text) == 0;
+	/* Call the backend outside the lock. Publish the text and its counts
+	   together so port_window_title_status cannot pair a new rate with
+	   the previous frame count. port_window_title_set publishes text alone. */
 	given = same || port_window_backend_used()->title(text);
 	pthread_mutex_lock(&port_window_title_lock);
 	if (given)
@@ -193,7 +207,7 @@ static int port_window_frame_lit(const struct port_window_frame *frame)
 	{
 		const unsigned char *pixel = frame->pixels + (size_t)y * frame->pitch;
 		for (x = 0; x < frame->width; x++, pixel += 4)
-			if (pixel[0] | pixel[1] | pixel[2])
+			if (port_window_rgb(frame, pixel))
 				return 1;
 	}
 	return 0;
@@ -203,7 +217,7 @@ static void port_window_title_step(int source)
 {
 	if (port_window_title_closing())
 		return;
-	port_window_title_loading(source);
+	port_window_title_wait(source);
 	port_window_title_give_rate(source);
 }
 
@@ -228,7 +242,7 @@ void port_window_title_status(struct port_window_status *status)
 	status->title_updates = port_window_title.updates;
 	status->title_same = port_window_title.same;
 	status->title_frames = port_window_title.frames;
-	status->title_microseconds = port_window_whole(port_window_title.seconds, 1e6);
+	status->title_microseconds = port_window_seconds_to_units(port_window_title.seconds, 1e6);
 	snprintf(status->title, sizeof(status->title), "%.*s", (int)sizeof(status->title) - 1, port_window_title.text);
 	pthread_mutex_unlock(&port_window_title_lock);
 }

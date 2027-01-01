@@ -7,39 +7,42 @@ the same floor or, at extra cost, one floor up or down. This lets the search try
 import heapq
 import math
 
-from winplay.geometry import BoxParts, cross, flat, volume_centre, volume_local
+from winplay.geometry import BoxParts, cross, flat, volume_center, volume_local
 from winplay.player.common import LEVEL_CELL
 
 SEARCH_REACH = 48               # the grid reaches so many cells each way from the first
-SEARCH_DOUBT = 2.0              # extra cost per distinct failed approach on the wide grid
+SEARCH_DOUBT = 2.0              # extra cost per failed approach on the wide grid, or of a diagonal one on the fine grid
 SEARCH_SIDES = 3                # failed approaches needed to mark an unvisited place solid on the wide grid
-SEARCH_MARGIN = 0.5             # inset for goal cell centres, capped at a quarter of each box dimension
+SEARCH_MARGIN = 0.5             # inset for goal cell centers, capped at a quarter of each box dimension
 GOAL_HEIGHT_MARGIN = 0.1        # vertical inset from the bottom and top of the box
 FLOOR_HIGH = 1.0                # default distance between floors
 SEARCH_FLOORS = 12              # floors to check above and below the origin for the goal
 DIAGONAL_COST = 1.4142          # distance across a cell in units of a straight step
 SEARCH_CLIMB = 1.0              # extra cost for a possible change of floor on an unexplored step
+UNREACHED_COST = 1e18           # initial cost of a place before the search finds a path to it
 FINE_SETTLE = 0.5               # discount for a straight approach to a disputed place on the fine grid
 STEPS = ((1, 0), (0, 1), (-1, 0), (0, -1), (1, 1), (-1, 1), (-1, -1), (1, -1))
 
 
 class WaySearch:
     """The grid the player uses to find a way into a trigger volume by trying steps from place to place.
-    ORIGIN centers the starting cell. AVOID excludes circles. NEAR extends the search radius beyond the box's
-    horizontal half-diagonal. EVERY_SIDE requires failed approaches from all visited neighbors at nearby heights."""
+    ORIGIN centers the starting cell. AVOID excludes circles. NEAR limits the grid to cells no farther than this from
+    the circle around the box. None sets no such limit. EVERY_SIDE takes a place for solid only after failed approaches
+    from all visited neighbors at nearby heights. searching.py makes two grids: the wide one with neither NEAR nor
+    EVERY_SIDE, and the fine one with both."""
 
     def __init__(self, origin, position, forward, up, extents, cell=LEVEL_CELL, reach=SEARCH_REACH, floor=FLOOR_HIGH,
                  near=None, climb=SEARCH_CLIMB, every_side=False, avoid=()):
         self.origin, self.height = (origin[0], origin[1]), origin[2] if len(origin) > 2 else 0.0
         self.cell, self.reach, self.floor, self.climb = float(cell), int(reach), float(floor), float(climb)
         self.box = BoxParts(list(position), list(forward), list(up), list(extents))
-        self.middle = volume_centre(position, forward, up, extents)
+        self.middle = volume_center(position, forward, up, extents)
         self.near, self.every_side = near, bool(every_side)
-        self.round = None if near is None else near + 0.5 * math.hypot(extents[0], extents[1])
+        self.radius = None if near is None else near + 0.5 * math.hypot(extents[0], extents[1])
         self.avoid = [tuple(c) for c in avoid]
         self.cells = {}             # each cell asked about: whether it is one of the grid's
         self.visited = set()        # the places the unit has stood in
-        self.cols = {}              # a cell: the floors it has stood on there
+        self.visited_floors = {}    # a cell: the floors it has stood on there
         self.shut = set()           # failed steps and their reverses: (from place, to cell)
         self.fails = {}             # a place: where steps into it failed before the unit stood there or nearby in height
         self.known = {}             # a step that worked: the place it led to
@@ -49,6 +52,7 @@ class WaySearch:
         self.low = self.high = 0.0  # the unit's height below and above the first floor's, at most
         self.goals = self.goal_cells()
         self.floors = self.goal_floors()
+        # the lowest and the highest floor that an unexplored step may lead to
         self.span = (min([0] + self.floors) - 1, max([0] + self.floors) + 1)
 
     # ---- the grid
@@ -69,12 +73,12 @@ class WaySearch:
             middle = self.middle_of(cell)
             self.cells[cell] = abs(cell[0]) <= self.reach and abs(cell[1]) <= self.reach and \
                 not any(flat(middle, place) <= radius for *place, radius in self.avoid) and \
-                (self.round is None or flat(middle, self.middle) <= self.round)
+                (self.radius is None or flat(middle, self.middle) <= self.radius)
         return self.cells[cell]
 
     def goal_cells(self):
-        """Find cells whose centres lie inside the footprint by the required margin.
-        If none qualify, use the cell containing the box's centre if it belongs to the grid."""
+        """Find cells whose centers lie inside the footprint by the required margin.
+        If none qualify, use the cell containing the box's center if it belongs to the grid."""
         position, forward, up, extents = self.box
         left = cross(up, forward)
         corners = [[position[k] + a * extents[0] * forward[k] + b * extents[1] * left[k] for k in (0, 1)]
@@ -91,7 +95,7 @@ class WaySearch:
         return got or ({own} if self.within(own) else got)
 
     def goal_floors(self):
-        """Find floors whose height intervals overlap the interior of the box at its centre.
+        """Find floors whose height intervals overlap the interior of the box at its center.
         Use floor 0 alone when the box's up axis is nearly horizontal."""
         position, forward, up, extents = self.box
         if abs(up[2]) < 0.5:
@@ -113,13 +117,13 @@ class WaySearch:
 
     def stood_in(self, cell, floor):
         """Return the floors visited in CELL that are at most one floor above or below FLOOR, including FLOOR itself."""
-        return [k for k in self.cols.get(cell, ()) if abs(k - floor) <= 1]
+        return [k for k in self.visited_floors.get(cell, ()) if abs(k - floor) <= 1]
 
     def stand(self, point):
         """The unit stands at POINT: its place, now visited."""
         place = self.place_of(point)
         self.visited.add(place)
-        self.cols.setdefault(place[:2], set()).add(place[2])
+        self.visited_floors.setdefault(place[:2], set()).add(place[2])
         if len(point) > 2:
             self.low, self.high = min(self.low, point[2] - self.height), max(self.high, point[2] - self.height)
         return place
@@ -156,7 +160,7 @@ class WaySearch:
 
     def doubt(self, place, straight=False):
         """Return the cost adjustment for failed approaches to PLACE.
-        On the fine grid, favour a straight approach to check whether the place is passable. Penalise a diagonal one."""
+        On the fine grid, favor a straight approach to check whether the place is passable. Penalize a diagonal one."""
         n = len(self.fails.get(place, ()))
         if self.every_side and n:
             return -FINE_SETTLE if straight else SEARCH_DOUBT
@@ -173,8 +177,9 @@ class WaySearch:
             if not self.within(c) or (n, c) in self.shut or \
                     across and fails and self.solid((c[0], n[1], floor)) and self.solid((n[0], c[1], floor)):
                 continue                # (no way between the corners of two solid cells)
-            # Prefer the recorded landing, then the nearest visited floor. Otherwise try all plausible floors.
-            stood = self.stood_in(c, floor) if c in self.cols else None
+            # Prefer the recorded landing, then the nearest visited floor within one floor of departure.
+            # Otherwise try all plausible floors.
+            stood = self.stood_in(c, floor) if c in self.visited_floors else None
             if (n, c) in self.known:
                 ends = [(self.known[(n, c)], 0.0)]
             elif stood:
@@ -223,7 +228,7 @@ class WaySearch:
                     way.append(came[way[-1]])
                 return way[::-1]
             for place, more in self.steps_from(n):
-                if place not in done and cost + more < best.get(place, 1e18):
+                if place not in done and cost + more < best.get(place, UNREACHED_COST):
                     best[place], came[place] = cost + more, n
                     heapq.heappush(heap, (cost + more + ahead(place), cost + more, place))
         return None

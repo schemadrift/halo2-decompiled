@@ -5,7 +5,7 @@ instructions, so its findings need review.
 
 The game waits for another thread by reading a flag without telling the
 compiler that the flag can change. It also ends three functions with an
-endless loop on purpose. An optimising compiler may read a flag just once,
+endless loop on purpose. An optimizing compiler may read a flag just once,
 or drop an endless loop and let execution run into the next function.
 
 This file looks for two kinds of repeating path in the compiled code.
@@ -28,7 +28,7 @@ A path can repeat forever if it reaches the same instruction with the same
 registers, memory and flags. A counter or a pointer advancing through a
 list keeps changing, so the walk stops at a depth or step limit.
 
-The walk skips loops longer than MAX_LOOP instructions, ignoring no-ops.
+The walk skips loops longer than MAX_LOOP instructions, ignoring mnemonics that start with nop.
 It stops at calls and indirect jumps.
 
 Start at scan for a set of objects. object_loops reads objdump's listing
@@ -42,7 +42,8 @@ with --compare. To run this file alone:
 
 --kept FILE caches the rows by the object's contents. An unchanged object
 is still read to compute its hash, but need not be disassembled again.
-A change to this script or the disassembler invalidates the cache.
+A change to this script invalidates the cache. For the disassembler, the
+check uses its resolved path and, when available, its size and modification time.
 port/link.py --reuse uses this option.
 """
 import argparse
@@ -58,7 +59,7 @@ from pathlib import Path
 
 MAX_DEPTH = 6           # an unknown built from more steps than this is taken to grow
 MAX_STEPS = 1500        # instructions followed for one entry of one loop
-MAX_LOOP = 40           # a longer loop does work of its own and is left out (no-ops not counted)
+MAX_LOOP = 40           # a longer loop is left out (mnemonics starting with nop do not count)
 MAX_LISTING_INSTRUCTIONS = 16
 INSN_RE = re.compile(r"^\s*([0-9a-f]+):\t(\S+)\s*(.*)$")
 FUNC_RE = re.compile(r"^[0-9a-f]+ <(.*)>:$")
@@ -87,6 +88,10 @@ class GiveUp(Exception):
 
 
 # The walk represents values as tuples so it can compare states.
+# A write to part of a register gives ("op", depth, "part", part, value, before).
+# For "low" and "word", two known numbers give a number instead.
+# part is "low", "high" or "word". before is the whole register that the write changes.
+# A write to the same part as the most recent write replaces that write.
 NUMBER = "n"      # ("n", number) is a known number.
 INPUT = "in"      # ("in", name) is an unknown input, such as a register at entry.
 OPERATION = "op"  # ("op", depth, operation, ...) is a result built from other values.
@@ -111,6 +116,11 @@ def make(operation, *inputs):
     return (OPERATION, expression_depth(inputs), operation) + inputs
 
 
+def writes_part(value, part):
+    """Return whether the value is an expression for a write to exactly the requested part."""
+    return value[0] == OPERATION and value[2] == "part" and value[3] == part
+
+
 def split_operands(text):
     out, depth, cur = [], 0, ""
     for c in text:
@@ -127,7 +137,10 @@ def split_operands(text):
 
 class State:
     """The registers, the memory words written so far, the flags, and
-    which way each unknown test went."""
+    which way each unknown test went.
+    flags is ("cmp" or "test", first operand, second operand, operand mask)
+    where outcome may decide a test. Any other first item leaves it unknown.
+    went maps (flags, test) to the truth value chosen on this path."""
     __slots__ = ("regs", "mem", "flags", "went")
 
     def __init__(self, other=None):
@@ -144,7 +157,7 @@ class State:
         v = self.regs.get(full, (INPUT, full))
         if part == "full":
             return v
-        if v[0] == OPERATION and v[2] == "part" and v[3] == part:
+        if writes_part(v, part):
             return v[4]
         if v[0] == NUMBER:
             return (NUMBER, (v[1] >> 8 if part == "high" else v[1]) & PART_MASK[part])
@@ -157,7 +170,7 @@ class State:
             if old[0] == NUMBER and value[0] == NUMBER and part != "high":
                 value = (NUMBER, (old[1] & ~PART_MASK[part] & 0xffffffff) | (value[1] & PART_MASK[part]))
             else:
-                if old[0] == OPERATION and old[2] == "part" and old[3] == part:
+                if writes_part(old, part):
                     old = old[5]
                 value = make("part", part, value, old)
         if value == (INPUT, full):
@@ -187,7 +200,8 @@ def address(state, text):
 
 
 def operation_at(operation, place):
-    """Use the address calculation's depth for a load or lea at that address."""
+    """Build the value that a load or lea gives for this address.
+    It keeps the address's depth, so both together count as one step."""
     return (OPERATION, place[1], operation, place[2:])
 
 
@@ -241,6 +255,9 @@ def outcome(flags, test):
 
 
 def operand_mask(mnemonic, operands):
+    """Return the mask for the size of an instruction's operands.
+    The first operand that is a register gives the size. Without one, a b or w at the
+    end of a cmp, test or mov does. Anything else counts as 4 bytes."""
     for o in operands:
         if o.startswith("%") and o[1:] in REG32:
             return PART_MASK[REG32[o[1:]][1]]
@@ -546,22 +563,33 @@ def components(succ):
     return out
 
 
-def function_loops(name, code):
-    """[(kind, function, address, instructions, listing)] for one function,
-    and the number of loops it gave up on."""
-    index = dict((a, i) for i, (a, m, o) in enumerate(code))
+def find_successors(code):
+    """List the next instruction indices for each instruction, jump target before fall-through."""
+    index = {address: i for i, (address, _, _) in enumerate(code)}
     succ = []
-    for i, (a, m, ops) in enumerate(code):
+    for i, (_, m, ops) in enumerate(code):
         after = [i + 1] if i + 1 < len(code) else []
         if m.startswith("j"):
-            t = re.match(r"^([0-9a-f]+)\b", ops[0]) if ops else None
-            target = [index[int(t.group(1), 16)]] if t and int(t.group(1), 16) in index else []
+            match = re.match(r"^([0-9a-f]+)\b", ops[0]) if ops else None
+            target = index.get(int(match.group(1), 16)) if match else None
             # A conditional jump needs both edges. An instruction without successors cannot belong to a loop.
-            succ.append(target if m == "jmp" else (target + after if target and after else []))
+            if target is None or (m != "jmp" and not after):
+                succ.append([])
+            else:
+                succ.append([target] if m == "jmp" else [target] + after)
         elif m.startswith(("call", "ret", "int3", "hlt", "ud2", "iret")):
             succ.append([])
         else:
             succ.append(after)
+    return succ
+
+
+def function_loops(name, code):
+    """Return [(kind, function, address, instructions, listing)] for one function,
+    and the number of loops it gave up on.
+    code has (address, mnemonic, operands) for each instruction, in the
+    listing's order. Loops, entries and places are indices into code."""
+    succ = find_successors(code)
     rows, gave_up = [], 0
     parts = components(succ)
     if not parts:
@@ -625,7 +653,7 @@ def object_loops(path, objdump="objdump"):
     return rows, gave_up
 
 
-def reader(objdump="objdump"):
+def reader_hash(objdump="objdump"):
     """Return the hash that identifies the reader in the cache.
     Hash this script's bytes and the disassembler's resolved path.
     Include the disassembler's file size and modification time when
@@ -644,11 +672,11 @@ def scan(paths, jobs=8, objdump="objdump", kept=None):
     Return a list of (object path, rows, number of loops the walk gave up on)
     and the number of objects served from the cache. Read and update kept if supplied."""
     paths = [str(p) for p in paths]
-    by, before = reader(objdump), {}
+    reader_id, before = reader_hash(objdump), {}
     if kept:
         try:
             data = json.loads(Path(kept).read_text())
-            before = data["objects"] if data["reader"] == by else {}
+            before = data["objects"] if data["reader"] == reader_id else {}
         except (OSError, ValueError, KeyError, TypeError):
             before = {}                          # none yet, or not whole: every object is read
     marks = [hashlib.sha256(Path(p).read_bytes()).hexdigest() if kept else "" for p in paths]
@@ -661,7 +689,7 @@ def scan(paths, jobs=8, objdump="objdump", kept=None):
                 results[i] = r
     if kept and (todo or len(before) != len(set(marks))):
         whole = Path(str(kept) + ".new")
-        whole.write_text(json.dumps({"reader": by, "objects": dict(zip(marks, results))}))
+        whole.write_text(json.dumps({"reader": reader_id, "objects": dict(zip(marks, results))}))
         os.replace(whole, kept)
     return [(p, rows, g) for p, (rows, g) in zip(paths, results)], len(paths) - len(todo)
 

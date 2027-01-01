@@ -1,20 +1,35 @@
-/* port/checks/pools_test.cpp: the cases of pools_test.py, built
-   as a game file is, with the port's compiler and the checkers on: they use
-   the game's own pool code (src/record_pool.cpp), a block of the host's
-   allocator and their own variables the way a fault would, and the test
-   reads what the checkers say. No game data is needed. */
+/* port/checks/pools_test.cpp: the cases of pools_test.py. Each uses memory the way a fault would, or the way correct code
+   does, and the test reads what the checkers say. The file is built as a game file is, with the port's compiler and the
+   checkers on. No game data is needed.
+
+   Begin at the end: port_checks_test_case gets a case's name and asks the function that has it.
+
+   A finding is a report of one of the checkers. Every use of closed memory is a finding, and a use of open memory is
+   none.
+   marks.h explains these two words, and "marked" and "followed" too. XPhysicalProtect is the console's call by which a
+   piece of its memory gets a new owner: checks.c opens the piece there and forgets what was marked in it.
+
+     record_case, followed_pool_case,
+     whole_state_case                   the records of a pool (src/base/record_pool.cpp)
+     cache_case, small_cache_case       the page caches (src/memory/physical_memory.cpp)
+     heap_case, object_case             the heaps of blocks (src/memory/loop_allocator.cpp)
+     level_case                         a level's own data (stand-ins in pools_test_state.cpp)
+     host_case                          what the checkers find without this folder's marks */
 
 #include "base_definitions.h"
 #include "data_array.h"
 #include "globals.h"
 #include "loop_allocator.h"
+#include "map_tags_and_load_progress.h"
+#include "object_regions.h"
 #include "physical_memory.h"
+#include "pools_test_level.h"
 #include <stdlib.h>
 #include <string.h>
 #include <xtl.h>
 
 /* the game's functions round a load and a save of the whole game state
-   (src/game_state_modules.cpp; the stand-ins for the state's memory and its write are in
+   (src/saves/game_state_modules.cpp; the stand-ins for the state's memory and its write are in
    pools_test_state.cpp) */
 void game_state_modules_call_before_load(dword flags);
 void game_state_modules_call_after_load(dword flags);
@@ -34,12 +49,12 @@ extern "C" void __cdecl port_checks_test_restore(void);
 extern "C" void *__cdecl port_checks_test_block(long size);
 extern "C" void __cdecl port_checks_test_block_free(void *block);
 extern "C" char *__cdecl port_checks_test_console(long *size);
-/* the game's page manager (src/physical_memory.cpp), the global its owner keeps
-   the cache's address in (pools_test_state.cpp), and the game's own way of
-   giving a pool up (src/record_pool_dispose.cpp) */
+/* the globals that hold the address of the animation cache's memory and of the
+   font's pixels (pools_test_state.cpp); the cases set them, as the caches'
+   owners do in the game */
 extern dword g_animation_cache_memory;
 extern byte *g_font_cache_pixel_buffer;
-/* the game's heap of blocks (src/loop_allocator.cpp), and what the game does
+/* the game's heap of blocks (src/memory/loop_allocator.cpp), and what the game does
    round one, a level and the decals' vertices (pools_test_state.cpp) */
 bool loop_allocate(s_loop_allocator *loop, void **pointer, long size, char const *file, long line);
 bool loop_reallocate(s_loop_allocator *loop, void **pointer, long size, char const *file, long line);
@@ -52,19 +67,9 @@ extern s_loop_allocator *port_checks_test_heap;
 void *decal_vertex_cache_get_vertices(long index);
 extern s_page_cache_allocator *port_checks_test_decals;
 extern byte *port_checks_test_decal_piece;
-struct s_structure_bsp_reference
-{
-	dword offset;
-	long size;
-	byte *address;
-};
-bool cache_files_load_map(char const *map_name);
-void cache_files_dispose_map(void);
-bool cache_files_load_structure_bsp(s_structure_bsp_reference *bsp);
-void cache_files_unload_structure_bsp(s_structure_bsp_reference *bsp);
-/* port/checks/checks.c: a pass over the whole state begins and ends */
-extern "C" void __cdecl port_checks_pools_open(void);
-extern "C" void __cdecl port_checks_pools_by_content(void);
+/* port/checks/pools.c: a pass over the whole state begins and ends */
+extern "C" void __cdecl port_checks_pass_begin(void);
+extern "C" void __cdecl port_checks_pass_end(void);
 
 /* the modules the game calls round a load: none here */
 static void __stdcall no_module(dword flags)
@@ -98,13 +103,12 @@ public:
 	virtual void deallocate(void *block) { port_checks_test_block_free(block); }
 };
 
-/* the game's own page allocator for its pools (src/virtual_memory.cpp does
-   the same two calls), and the allocator that gives nothing, for a pool
-   built in memory that is there */
+/* the game's own page allocator for its pools: src/memory/virtual_memory.cpp does
+   the same two calls */
 class c_pages_allocator : public c_data_allocator
 {
 public:
-	virtual void *allocate(long size) { return VirtualAlloc(NULL, size, 0x101000, PAGE_READWRITE); }
+	virtual void *allocate(long size) { return VirtualAlloc(NULL, size, MEM_COMMIT | MEM_TOP_DOWN, PAGE_READWRITE); }
 	virtual void deallocate(void *block) { VirtualFree(block, 0, MEM_RELEASE); }
 };
 
@@ -117,7 +121,7 @@ public:
 static c_state_allocator state_allocator;
 static c_host_allocator host_allocator;
 static c_pages_allocator pages_allocator;
-static c_data_allocator no_allocator;
+static c_data_allocator no_allocator; /* gives nothing: for a pool built in memory that is there */
 c_data_allocator *g_memory_noop_allocator = &no_allocator;
 c_data_allocator *g_memory_virtual_allocator = &no_allocator;
 
@@ -148,7 +152,8 @@ static byte *record_at(long datum_index)
 	return pool->data + pool->size * (datum_index & 0xffff);
 }
 
-/* the read and the write the cases are named after in the reports */
+/* The read and the write that most cases end with. Each is a function of its own and never inlined, so that a report names
+   it: pools_test.py looks for that name. */
 __declspec(noinline) long port_checks_test_read(const byte *place)
 {
 	return *place;
@@ -227,19 +232,31 @@ __declspec(noinline) long port_checks_test_member(s_test_object *object)
 	return object->get();
 }
 
-/* a name that is none of a function's cases */
-enum { NO_SUCH_CASE = -2 };
+/* What a case function gives back: 0 or more when the case was played, below 0 when it could not be, and then main ends
+   with status 3. In "salt", "again", "pages-disposed", "pages-freed" and "level" a 100 or 200 says that the game's code
+   gave another answer than it should. main prints the number, and pools_test.py does not look at it. */
+enum
+{
+	NO_POOL = -1,            /* the pool or a record was not made */
+	NO_SUCH_CASE = -2,       /* the name is none of this function's cases (small_cache_case gives 0 for such a name) */
+	NO_STATE = -3,           /* the state's memory was not given */
+	CALL_FAILED = -4,        /* a call of the game's failed or gave another place than it should */
+	NO_CONSOLE_MEMORY = -5   /* the console's memory was not to be had */
+};
 
-/* the two page managers over memory that is no cache of the console's: the
-   font's pixels in a block of the page allocator, the decals' vertices in the
-   game state (the second half of the test's) */
+/* The cases of the two small caches, "font" and "decal": an entry of 100 bytes
+   is filled, read past its end, or read after it was thrown out. The font's
+   pixels have pages of 16 bytes (a shift of 4) in a block of the page
+   allocator. The decals' vertices have pages of 64 bytes (a shift of 6) in the
+   second half of the test's game state; 0x700 is in a page that no entry has */
 static long small_cache_case(const char *name, char *state)
 {
 	bool font = strncmp(name, "font", 4) == 0;
 	long shift = font ? 4 : 6, handle;
 	s_page_cache_allocator *cache = physical_memory_new(font ? "font pixel data" : "decal vertex cache", 0x20, shift, 0x20,
 		block_gone, block_busy, 0, &pages_allocator);
-	byte *piece = font ? (byte *)VirtualAlloc(NULL, 0x200, 0x101000, PAGE_READWRITE) : (byte *)state + 0x1000, *entry;
+	byte *piece = font ? (byte *)VirtualAlloc(NULL, 0x200, MEM_COMMIT | MEM_TOP_DOWN, PAGE_READWRITE) :
+		(byte *)state + 0x1000, *entry;
 
 	g_font_cache_pixel_buffer = piece;
 	port_checks_test_decals = cache;
@@ -253,7 +270,7 @@ static long small_cache_case(const char *name, char *state)
 	}
 	entry = piece + (((s_physical_block *)cache->blocks->data)[handle & 0xffff].offset << shift);
 	if (!font && decal_vertex_cache_get_vertices(handle) != entry)
-		return -4;
+		return CALL_FAILED;
 	port_checks_test_fill(entry, ENTRY_BYTES);
 	if (strcmp(name, "font-past") == 0 || strcmp(name, "decal-past") == 0)
 		return port_checks_test_read(entry + ENTRY_BYTES + 4);
@@ -271,8 +288,9 @@ static long small_cache_case(const char *name, char *state)
 	return 0;
 }
 
-/* what heap_case and object_case begin with: a heap of the game's own kind with three blocks, each filled, the middle one
-   of MIDDLE bytes. The menus' heap fills its gaps again and never moves a block, the objects' heap does the opposite */
+/* Makes a heap of the game's own kind with three filled blocks, the middle one of "middle" bytes. True when the heap gave
+   all three. heap_case and object_case begin with it. The menus' heap fills its gaps again and never moves its blocks
+   together, the objects' heap does the opposite. A block that is made longer can move in both */
 static bool heap_with_blocks(s_loop_allocator *heap, bool objects, long middle, void *block[3])
 {
 	loop_allocator_initialize(heap, 0x800, objects ? "objects" : "ui memory pool", NULL);
@@ -289,7 +307,8 @@ static bool heap_with_blocks(s_loop_allocator *heap, bool objects, long middle, 
 	return true;
 }
 
-/* the menus' heap, over a piece of the console's memory */
+/* The menus' heap, over a piece of the console's memory. Its middle block has 112 bytes, which with its header of 16 fill
+   its last step of 16. In the "heap-message" cases it has 0x220, the size by which heaps.c knows a message's block */
 static long heap_case(const char *name)
 {
 	long size, middle = strncmp(name, "heap-message", 12) == 0 ? 0x220 : 112;
@@ -298,15 +317,15 @@ static long heap_case(const char *name)
 	void *block[3], *longer;
 
 	if (!piece)
-		return -5;
+		return NO_CONSOLE_MEMORY;
 	XPhysicalProtect(piece, size, PAGE_READWRITE);
 	if (!heap_with_blocks(heap, false, middle, block))
-		return -4;
+		return CALL_FAILED;
 	if (strcmp(name, "heap-past") == 0)
 		return port_checks_test_read((byte *)block[0] + ENTRY_BYTES + 4);
 	if (strcmp(name, "heap-next") == 0 || strcmp(name, "heap-off") == 0)
 		/* a block that fills its last step: what comes next is its neighbour's header */
-		return port_checks_test_read((byte *)block[1] + middle + 4) & 0;
+		return port_checks_test_read((byte *)block[1] + middle + 4);
 	if (strcmp(name, "heap-freed") == 0)
 	{
 		loop_free(heap, &block[1]);
@@ -317,10 +336,10 @@ static long heap_case(const char *name)
 		/* given back, and its place taken and filled by another; then the last made longer, in its place: no finding */
 		loop_free(heap, &block[1]);
 		if (!loop_allocate(heap, &longer, 90, NULL, 0) || longer != block[1])
-			return -4;
+			return CALL_FAILED;
 		port_checks_test_fill((byte *)longer, 90);
 		if (!loop_reallocate(heap, &block[2], 200, NULL, 0))
-			return -4;
+			return CALL_FAILED;
 		port_checks_test_fill((byte *)block[2], 200);
 		return 0;
 	}
@@ -329,7 +348,7 @@ static long heap_case(const char *name)
 		/* made longer than its place allows, so that it moves with what it holds; the old place is read */
 		longer = block[0];
 		if (!loop_reallocate(heap, &block[0], 300, NULL, 0) || block[0] == longer)
-			return -4;
+			return CALL_FAILED;
 		port_checks_test_fill((byte *)block[0], 300);
 		return port_checks_test_read((byte *)longer + 4);
 	}
@@ -349,19 +368,20 @@ static long heap_case(const char *name)
 	return NO_SUCH_CASE;
 }
 
-/* the objects' heap, in the game state: its middle block is an object's */
+/* The objects' heap, in the game state: its middle block is an object's. The object's record in the table of objects has
+   the address of that block (include/objects/object_regions.h). */
 static long object_case(const char *name, char *state)
 {
 	s_loop_allocator *heap = (s_loop_allocator *)(state + 0x1000);
 	void *block[3];
 	long object;
 
-	g_object_headers = data_new("object", 8, 12, 0, &state_allocator);
+	g_object_headers = data_new("object", 8, sizeof(s_object_header), 0, &state_allocator);
 	if (!heap_with_blocks(heap, true, 112, block))
-		return -4;
+		return CALL_FAILED;
 	record_pool_activate(g_object_headers);
 	object = record_pool_allocate(g_object_headers);
-	((void **)(g_object_headers->data + (object & 0xffff) * 12))[2] = block[1];
+	((s_object_header *)g_object_headers->data)[object & 0xffff].object = (s_object *)block[1];
 	if (strcmp(name, "object") == 0)
 	{
 		/* an object given back, the rest moved together, and the state saved: no finding */
@@ -384,57 +404,63 @@ static long object_case(const char *name, char *state)
 	return NO_SUCH_CASE;
 }
 
-/* a level of three parts: its table, the room of its structures, its tags
-   (sizes in pools_test_state.cpp) */
+/* Plays "level" and the cases that begin with "level-": a level of three parts in the console's memory (pools_test_level.h),
+   with a large structure or a little one in its room. pools_test_state.cpp fills each part with a byte of its own, and the
+   case "level" adds up what it reads. */
 static long level_case(const char *name)
 {
+	enum { LARGE_SIZE = 0x1200, LITTLE_SIZE = 0x500 };
 	long size;
 	byte *base = (byte *)port_checks_test_console(&size);
-	s_structure_bsp_reference large = { 0, 0x1200, base + 0x400 }, little = { 0, 0x500, base + 0x400 };
+	s_structure_bsp_header *room = (s_structure_bsp_header *)(base + LEVEL_ROOM);
+	s_structure_bsp_reference large = { 0, LARGE_SIZE, room }, little = { 0, LITTLE_SIZE, room };
 
 	if (!base)
-		return -5;
-	XPhysicalProtect(base, 0x3000, PAGE_READWRITE);
+		return NO_CONSOLE_MEMORY;
+	XPhysicalProtect(base, LEVEL_PAGES_SIZE, PAGE_READWRITE);
 	if (!cache_files_load_map(name) || !cache_files_load_structure_bsp(&large))
-		return -4;
+		return CALL_FAILED;
 	if (strcmp(name, "level") == 0)
 	{
 		/* the three parts read, a structure changed for a smaller one, and the memory's next owner: no finding */
-		long sum = port_checks_test_read(base + 0x2ff) + port_checks_test_read(base + 0x400 + 0x11ff) +
-			port_checks_test_read(base + 0x1c00) + port_checks_test_read(base + 0x1c00 + 0x8ff);
+		long sum = port_checks_test_read(base + LEVEL_TABLE_SIZE - 1) +
+			port_checks_test_read(base + LEVEL_ROOM + LARGE_SIZE - 1) +
+			port_checks_test_read(base + LEVEL_TAGS) + port_checks_test_read(base + LEVEL_SIZE - 1);
 		cache_files_unload_structure_bsp(&large);
 		cache_files_load_structure_bsp(&little);
-		sum += port_checks_test_read(base + 0x400 + 0x4ff);
+		sum += port_checks_test_read(base + LEVEL_ROOM + LITTLE_SIZE - 1);
 		cache_files_dispose_map();
-		XPhysicalProtect(base, 0x3000, PAGE_READWRITE);
-		port_checks_test_fill(base, 0x3000);
-		return sum == 1 + 3 + 2 + 2 + 3 ? 0 : 100;
+		XPhysicalProtect(base, LEVEL_PAGES_SIZE, PAGE_READWRITE);
+		port_checks_test_fill(base, LEVEL_PAGES_SIZE);
+		return sum == TABLE_BYTE + STRUCTURE_BYTE + TAGS_BYTE + TAGS_BYTE + STRUCTURE_BYTE ? 0 : 100;
 	}
 	if (strcmp(name, "level-behind") == 0)
-		return port_checks_test_read(base + 0x400 + 0x1200);
+		return port_checks_test_read(base + LEVEL_ROOM + LARGE_SIZE);
 	if (strcmp(name, "level-end") == 0)
-		return port_checks_test_read(base + 0x1c00 + 0x900);
+		return port_checks_test_read(base + LEVEL_SIZE);
 	if (strcmp(name, "level-left") == 0 || strcmp(name, "level-off") == 0)
 	{
-		/* what a smaller structure leaves of the larger one before it */
+		/* what a smaller structure leaves of the larger one before it, past the smaller one's last sector */
 		cache_files_unload_structure_bsp(&large);
 		cache_files_load_structure_bsp(&little);
-		return port_checks_test_read(base + 0x400 + 0x800);
+		return port_checks_test_read(base + LEVEL_ROOM + LITTLE_SIZE + 0x300);
 	}
 	if (strcmp(name, "level-structure") == 0)
 	{
 		cache_files_unload_structure_bsp(&large);
-		return port_checks_test_read(base + 0x400);
+		return port_checks_test_read(base + LEVEL_ROOM);
 	}
 	if (strcmp(name, "level-gone") == 0)
 	{
 		cache_files_dispose_map();
-		return port_checks_test_read(base + 0x1c00);
+		return port_checks_test_read(base + LEVEL_TAGS);
 	}
 	return NO_SUCH_CASE;
 }
 
-/* the game's page manager over a piece of the console's memory, as a cache's owner sets it up, and one entry of 100 bytes */
+/* Plays "cache" and the cases that begin with "cache-". One entry of 100 bytes in a page cache is filled, read past its
+   end, read after it was thrown out, or left behind when the cache's memory gets a new owner. The game's page manager works
+   over a piece of the console's memory, as a cache's owner sets it up. */
 static long cache_case(const char *name)
 {
 	long size, handle;
@@ -442,7 +468,7 @@ static long cache_case(const char *name)
 	s_page_cache_allocator *cache;
 	s_physical_block *block;
 	if (!piece)
-		return -5;
+		return NO_CONSOLE_MEMORY;
 	cache = physical_memory_new("xbox animation cache", 0, CACHE_SHIFT, 0x20, block_gone, block_busy, 0,
 		&pages_allocator);
 	XPhysicalProtect(piece, size, PAGE_READWRITE);
@@ -450,7 +476,7 @@ static long cache_case(const char *name)
 	cache->set_page_count(size >> CACHE_SHIFT);
 	handle = physical_memory_allocator_reserve(cache, ENTRY_BYTES, 1);
 	if (handle == NONE)
-		return -4;
+		return CALL_FAILED;
 	block = &((s_physical_block *)cache->blocks->data)[handle & 0xffff];
 	entry = piece + (block->offset << CACHE_SHIFT);
 	if (strcmp(name, "cache") == 0 || strcmp(name, "cache-sector") == 0)
@@ -461,7 +487,7 @@ static long cache_case(const char *name)
 		return 0;
 	}
 	if (strcmp(name, "cache-past") == 0 || strcmp(name, "cache-pages") == 0)
-		/* the byte behind the entry's last sector, in its last page: a
+		/* the byte after the entry's last sector, in its last page: a
 		   finding, unless a block's pages are opened whole */
 		return port_checks_test_read(entry + ENTRY_SECTOR);
 	if (strcmp(name, "cache-free") == 0 || strcmp(name, "cache-off") == 0)
@@ -483,7 +509,7 @@ static long cache_case(const char *name)
 		cache->block_delete(handle);
 		handle = physical_memory_allocator_reserve(cache, 3000, 1);
 		if (handle == NONE)
-			return -4;
+			return CALL_FAILED;
 		block = &((s_physical_block *)cache->blocks->data)[handle & 0xffff];
 		port_checks_test_fill(piece + (block->offset << CACHE_SHIFT), 3000);
 		return 0;
@@ -506,7 +532,9 @@ static long cache_case(const char *name)
 	return NO_SUCH_CASE;
 }
 
-/* a pool of the game state's, but for "off", "other" and "unnamed": its records given back, handed out, read and written */
+/* The cases with single records of a pool: given back, handed out again, read and written. The pool lies in the game state,
+   but for "other". In "off" a setting leaves the pools unmarked, and in "unnamed" the game has not taken the state's
+   memory */
 static long record_case(const char *name)
 {
 	if (strcmp(name, "none") == 0)
@@ -538,7 +566,7 @@ static long record_case(const char *name)
 	}
 	if (strcmp(name, "past") == 0)
 	{
-		/* the last record of all, and the first of the free ones behind
+		/* the last record in use, and the first of the free ones after
 		   the three in use: a write past a record's end into a free one */
 		port_checks_test_fill(record_at(third), RECORD_SIZE + 16);
 		return 0;
@@ -551,7 +579,9 @@ static long record_case(const char *name)
 	return NO_SUCH_CASE;
 }
 
-/* a pool in a block of the page allocator, and one made anew over the console's memory */
+/* The cases with a pool whose records lie outside the game state, in memory that checks.c follows from owner to
+   owner: a
+   pool in a block of the page allocator, and one made anew over the console's memory */
 static long followed_pool_case(const char *name)
 {
 	if (strcmp(name, "pages") == 0 || strcmp(name, "pages-state") == 0)
@@ -571,7 +601,7 @@ static long followed_pool_case(const char *name)
 			data_dispose(pool);
 		else
 			VirtualFree(block, 0, MEM_RELEASE);
-		again = (byte *)VirtualAlloc(NULL, 0x1000, 0x101000, PAGE_READWRITE);
+		again = (byte *)VirtualAlloc(NULL, 0x1000, MEM_COMMIT | MEM_TOP_DOWN, PAGE_READWRITE);
 		port_checks_test_fill(again, 0x1000);
 		return again == block ? 0 : 100;
 	}
@@ -583,7 +613,7 @@ static long followed_pool_case(const char *name)
 		long size;
 		byte *piece = (byte *)port_checks_test_console(&size);
 		if (!piece)
-			return -5;
+			return NO_CONSOLE_MEMORY;
 		XPhysicalProtect(piece, size, PAGE_READWRITE);
 		/* the three records in use, and the rest empty (the free ones of
 		   the pool they come from are closed, so they are not copied) */
@@ -630,12 +660,12 @@ static long whole_state_case(const char *name, char *state, long whole)
 		   game's is: the free records stay open until the outer one ends */
 		record_pool_release(pool, second);
 		game_state_cache_write(0);
-		port_checks_pools_open();
+		port_checks_pass_begin();
 		game_state_modules_call_before_load(0);
 		port_checks_test_restore();
 		game_state_modules_call_after_load(0);
 		port_checks_test_keep();
-		port_checks_pools_by_content();
+		port_checks_pass_end();
 		return port_checks_test_read(record_at(second) + 12);
 	}
 	if (strcmp(name, "keep") == 0)
@@ -671,7 +701,9 @@ static long whole_state_case(const char *name, char *state, long whole)
 	return NO_SUCH_CASE;
 }
 
-/* what the checkers know by themselves: the host's blocks, the stack, and one place for each kind of the other checker */
+/* What the checkers find without this folder's marks: a fault in a block of the host's allocator and on the stack, and one
+   place for each kind of the undefined-behavior checker. "& 0" drops what such a place gives, since main takes a result
+   below 0 for a case that could not be played */
 static long host_case(const char *name)
 {
 	if (strcmp(name, "heap") == 0)
@@ -711,12 +743,14 @@ static long host_case(const char *name)
 	return NO_SUCH_CASE;
 }
 
+/* Plays the case of this name for main (pools_test_host.c). The result is below 0 when the case could not be played. The
+   state's memory is taken first, as the game does it, but for "unnamed" */
 extern "C" long __cdecl port_checks_test_case(const char *name)
 {
 	long whole;
 	char *state = port_checks_test_state(&whole);
 	if (strcmp(name, "unnamed") != 0 && game_state_cache_allocate(whole - 0x100, 0x100) != state)
-		return -3;
+		return NO_STATE;
 	if (strncmp(name, "font", 4) == 0 || strncmp(name, "decal", 5) == 0)
 		return small_cache_case(name, state);
 	if (strncmp(name, "heap-", 5) == 0)
@@ -730,7 +764,7 @@ extern "C" long __cdecl port_checks_test_case(const char *name)
 	pool_begin(strcmp(name, "other") == 0 ? (c_data_allocator *)&host_allocator :
 		strncmp(name, "pages", 5) == 0 ? (c_data_allocator *)&pages_allocator : (c_data_allocator *)&state_allocator);
 	if (!pool || first == NONE || second == NONE || third == NONE)
-		return -1;
+		return NO_POOL;
 	long result = record_case(name);
 	if (result == NO_SUCH_CASE)
 		result = followed_pool_case(name);

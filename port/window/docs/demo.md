@@ -1,14 +1,10 @@
 # One command: the game in a window
 
-`port/window/demo.py` builds the game from this source and plays it in a window. This page has its options, what it
-says before and after a game, and how it makes the Windows program. [Building it](../../docs/building.md) has the
-packages it needs.
+[`port/window/demo.py`](../../README.md#on-linux) builds the game and opens a window.
+Here are its options, reports and [Windows builds](#on-a-windows-pc).
 
-    python3 port/window/demo.py --data "/path/to/Halo 2.iso"
-
-Run this from the repository's root in a desktop terminal. Give `--data` or `HALO2_PORT_DRIVE_D` the image of your
-disc, or the folder that has `maps` in it. The game plays from either and only reads it. In a folder it looks for
-`default.xbe` beside `maps`. Use `--xbe FILE` or `HALO2_PORT_XBE` if it is elsewhere.
+Give `--data` or `HALO2_PORT_DRIVE_D` [your disc image or game folder](../../docs/playing.md#your-copy-of-the-game).
+In a folder it looks for `default.xbe` beside `maps`. Use `--xbe FILE` or `HALO2_PORT_XBE` if it is elsewhere.
 
 It says first whether a window can open and what will draw. Then it builds the whole game, some minutes the first time
 and later only what changed, and runs it until you end it, in the largest window whose size is a whole multiple of the
@@ -29,16 +25,18 @@ the game (a map file missing or cut short) is said at once and again after the r
 | `--windows-folder DIR`, `--film-decoder DIR` | the game for a Windows PC in a folder ([On a Windows PC](#on-a-windows-pc)); with the films' decoder beside the program, from the folder `port/library/film_decoder_build.sh` made |
 | `--build-name TEXT` | with `--windows-folder`: this build's name, such as "test build 5". The window's title, the first line of `log.txt` and the program's details say it, and `play.cmd` does not start a program that is another build's |
 | `--driver dummy` | a check that shows nothing anywhere |
-| `--unoptimised`, `--tag TAG`, and more for `port/link.py` after `--` | for work on the port |
+| `--unoptimized`, `--tag TAG`, and more for `port/link.py` after `--` | for work on the port |
 
 - It opens a real window on the display it finds and refuses to start where there is none.
 - Ctrl+C ends the game at once. Closing the window [saves the checkpoint and leaves the
   session](closing.md#closed-in-a-campaign-level) first.
-- Settings in your environment reach the game, but for a scripted gamepad, the frame file and, in a silent run, the
-  sound's.
+- Settings in your environment reach the game, but for a scripted gamepad, the frame file, the sound's wave file and,
+  in a silent run, the rest of the sound's. `HALO2_PORT_WINDOW_SCALE`, `HALO2_PORT_WINDOW_DRIVER` and
+  `HALO2_PORT_GRAPHICS` do not count either: `--scale`, `--driver` and `--graphics` set those. `demo.py` sets
+  `HALO2_PORT_WINDOW` and `HALO2_PORT_WINDOW_STATE_FILE` itself.
 
 After the run comes a table with a row for every 100 frames (when, the frames a
-second, the share of pixels that are not black, a checksum of the colours) and the
+second, the share of pixels that are not black, a checksum of the colors) and the
 stretches of black, still and moving pictures it makes, so that the log alone
 shows where the game was. The whole table is in `frames.tsv` beside the log.
 
@@ -89,9 +87,8 @@ After the run `demo.py` repeats the graphics device's own line on what drew.
 
 ## Kept between runs
 
-Allow about 2 GB for saves, settings and caches in `build/port/window-drives`
-or `--root DIR`. Use `--fresh` to try a blank console without losing
-[your saves](../../docs/saves.md).
+See [where saves go](../../docs/saves.md#where-the-saves-are) and [how much room to allow](../../docs/building.md#time-and-room).
+Use `--fresh` to try a blank console without losing your saves.
 
 - One run at a time: a second one on the same folder is refused, also when the first
   is a game whose `demo.py` is gone.
@@ -116,8 +113,9 @@ none of the game's data.
 [RecompLauncher](https://recomplauncher.com) how to install the folder: it takes the
 player's disc image or folder into `game`, starts `play.cmd` on that with the drives in
 the launcher's own data folder, and backs up the saves (`u:`) and the preferences. With
-`RECOMPLAUNCHER` set, no start waits for a key. The file is checked against the
-launcher's published format; nobody has started the port from the launcher yet.
+`RECOMPLAUNCHER` set, no start waits for a key, and `update.cmd` leaves updates to
+the launcher. The file is checked against the launcher's published format; nobody has
+started the port from the launcher yet.
 
 ## The Windows program under Wine
 

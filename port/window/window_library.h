@@ -36,6 +36,11 @@ union port_library_event
 	} window;
 	struct
 	{
+		uint32_t kind, time, index;
+		uint8_t what;
+	} display;
+	struct
+	{
 		uint32_t kind, time, window;
 		uint8_t pressed, repeat, unused1, unused2;
 		int32_t position; /* the key's place on the keyboard: its USB HID usage */
@@ -63,7 +68,8 @@ union port_library_event
 	uint8_t bytes[56];
 };
 
-/* the kind of the event that tells of a display which came or went */
+/* what a display's event says: it went away */
+#define PORT_LIBRARY_DISPLAY_GONE 3 /* SDL_DISPLAYEVENT_DISCONNECTED */
 #define PORT_LIBRARY_DISPLAY_EVENT 0x150u /* SDL_DISPLAYEVENT */
 
 /* a rectangle on the desktop, or in the window's inside (SDL_Rect) */
@@ -85,8 +91,8 @@ struct port_library_renderer_info;
 
 /* a window's state, as the library's flags have it */
 #define PORT_LIBRARY_HIDDEN 0x8u        /* SDL_WINDOW_HIDDEN */
-#define PORT_LIBRARY_MINIMISED 0x40u    /* SDL_WINDOW_MINIMIZED */
-#define PORT_LIBRARY_MAXIMISED 0x80u    /* SDL_WINDOW_MAXIMIZED */
+#define PORT_LIBRARY_MINIMIZED 0x40u    /* SDL_WINDOW_MINIMIZED */
+#define PORT_LIBRARY_MAXIMIZED 0x80u    /* SDL_WINDOW_MAXIMIZED */
 #define PORT_LIBRARY_INPUT_FOCUS 0x200u /* SDL_WINDOW_INPUT_FOCUS */
 
 /* ---- the library's calls (window_library_calls.c) ---- */
@@ -155,7 +161,7 @@ struct port_library_calls
 	void (*destroy_texture)(void *texture);
 	int (*update_texture)(void *texture, const struct port_library_rect *rect, const void *pixels, int pitch);
 	int (*texture_blend)(void *texture, int mode);
-	int (*draw_colour)(void *renderer, uint8_t red, uint8_t green, uint8_t blue, uint8_t alpha);
+	int (*draw_color)(void *renderer, uint8_t red, uint8_t green, uint8_t blue, uint8_t alpha);
 	int (*viewport)(void *renderer, const struct port_library_rect *rect);
 	int (*clear)(void *renderer);
 	int (*copy)(void *renderer, void *texture, const struct port_library_rect *from, const struct port_library_rect *to);
@@ -175,7 +181,7 @@ extern struct port_library_calls port_library;
 /* the library loaded and its calls taken in: 1, or 0 with WHY it cannot be used (nothing left loaded) */
 int port_library_take_calls(char *why, size_t room);
 void port_library_leave_calls(void);
-/* the calls of its 2-D renderer: 1, or 0 when it lacks one */
+/* the calls of its 2-D renderer: 1, or 0 when it lacks a required one */
 int port_library_take_renderer(void);
 /* the loaded file's name, without its folders */
 const char *port_library_file_name(void);
@@ -206,7 +212,7 @@ int port_library_card_draws(void);
 int port_library_show(const unsigned char *pixels, unsigned width, unsigned height, unsigned pitch,
 	struct port_window_picture *picture);
 /* the wait for the display's refresh, where the player asked for one: off for a while, and on again */
-void port_library_refresh_wait(int on);
+void port_library_switch_refresh_wait(int on);
 /* the graphics device was lost, and the textures with it */
 void port_library_device_lost(void);
 
@@ -226,9 +232,15 @@ void port_library_size(unsigned *width, unsigned *height);
    its old size returns. It corrects small shifts and leaves larger moves
    to the desktop. */
 int port_library_fullscreen(int on);
+/* 1 while the window is full screen. On a Wayland desktop SDL also knows of a switch that the desktop made; on X11 SDL 2
+   knows of its own switches alone. */
+int port_library_is_full(void);
 /* before the events: what the way back from full screen still needs */
 void port_library_place_turn(void);
-/* the guard against a display that goes away: before the library's start, and after it */
+/* Remember a lost full-screen display even if the count later recovers. */
+void port_library_disconnected(unsigned display);
+/* Sets up the guard against a display that goes away, before and after the library starts.
+   App builds skip both steps. */
 void port_library_keep_displays(void);
 void port_library_watch_displays(void);
 

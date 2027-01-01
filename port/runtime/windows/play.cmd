@@ -2,7 +2,8 @@
 rem Starts the game and keeps this text window open when it has ended. The program
 rem beside this file, halo2-port.exe, does all of it and can be started by itself
 rem just as well. Your copy of the game's files, the image of your disc or a folder,
-rem can be dropped on either, or in a command prompt: play.cmd C:\path\to\copy
+rem can be dropped on either. In a Command Prompt here, quote paths with spaces.
+rem     play.cmd "D:\Games\Halo 2.iso"
 setlocal DisableDelayedExpansion
 set "HERE=%~dp0"
 set COPY=%1
@@ -13,8 +14,8 @@ setlocal EnableDelayedExpansion
 if not exist "!HERE!halo2-port.exe" goto noprogram
 rem A folder dropped on this file comes without quotation marks when its name has no
 rem space, and the command interpreter then reads the signs ^& ^^ %% , ; = in the name
-rem itself. The line it was started with, CMDCMDLINE, has the name whole, behind this
-rem file's own: the program reads it there
+rem itself. This script takes the text after its name in CMDCMDLINE and passes
+rem it in HALO2_PORT_DROPPED. The program extracts the first name from that text.
 set "LINE=!CMDCMDLINE!"
 if defined LINE set "HALO2_PORT_DROPPED=!LINE:*%~nx0" =!"
 if "!HALO2_PORT_DROPPED!"=="!LINE!" set "HALO2_PORT_DROPPED="
@@ -52,11 +53,12 @@ echo If you opened this file inside a ZIP file, unpack the whole ZIP file into a
 echo first, and start the game there. If the program was here before, a virus scanner may
 echo have taken it away: leave the scanner on, and look at 31 in by-hand.txt, which says
 echo what to compare before you take the file back.
+echo If update.cmd was stopped in the middle, start it again: it puts the program back.
 set "STATUS=2"
 :done
 echo.
 if not defined RECOMPLAUNCHER pause
-rem What stands behind a sign ^& in a dropped folder's name would be started as a
-rem command after this file: this ends the command interpreter with it
+rem Exit the command interpreter so it cannot run the text after ^& in a
+rem dropped folder's name as another command when this file finishes.
 if defined HALO2_PORT_DROPPED exit !STATUS!
 exit /b !STATUS!

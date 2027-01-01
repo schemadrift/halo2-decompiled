@@ -4,6 +4,10 @@
         android:layout_width="match_parent" android:layout_height="wrap_content">
         <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
             android:paddingBottom="16dp" android:text="@string/settings_about" />
+        <CheckBox android:id="@+id/system_link" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:text="@string/system_link" />
+        <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:paddingBottom="16dp" android:text="@string/system_link_about" />
         <CheckBox android:id="@+id/wide_picture" android:layout_width="match_parent"
             android:layout_height="wrap_content" android:text="@string/wide_picture" />
         <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
@@ -12,8 +16,75 @@
             android:layout_height="wrap_content" android:text="@string/stretched_picture" />
         <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
             android:paddingBottom="16dp" android:text="@string/stretched_picture_about" />
+        <Button android:id="@+id/language" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:textAllCaps="false" />
+        <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:paddingBottom="16dp" android:text="@string/language_about" />
+        <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:text="@string/shading" android:textSize="18sp" android:textColor="#7DE0CE" />
+        <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:paddingVertical="8dp" android:text="@string/shading_about" />
+        <!-- In the order of ShadingChoice's constants. -->
+        <RadioGroup android:id="@+id/shading_ways" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:paddingBottom="16dp">
+            <RadioButton android:id="@+id/shading_automatic" android:layout_width="match_parent"
+                android:layout_height="wrap_content" android:text="@string/shading_automatic" />
+            <RadioButton android:id="@+id/shading_faster" android:layout_width="match_parent"
+                android:layout_height="wrap_content" android:text="@string/shading_faster" />
+            <RadioButton android:id="@+id/shading_exact" android:layout_width="match_parent"
+                android:layout_height="wrap_content" android:text="@string/shading_exact" />
+        </RadioGroup>
+        <CheckBox android:id="@+id/simpler_models" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:text="@string/simpler_models" />
+        <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:paddingBottom="16dp" android:text="@string/simpler_models_about" />
+        <CheckBox android:id="@+id/second_core" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:text="@string/second_core" />
+        <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:paddingBottom="16dp" android:text="@string/second_core_about" />
+        <CheckBox android:id="@+id/fast_cores" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:text="@string/fast_cores" />
+        <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:paddingBottom="16dp" android:text="@string/fast_cores_about" />
+        <CheckBox android:id="@+id/chip_corners" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:text="@string/chip_corners" />
+        <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:paddingBottom="16dp" android:text="@string/chip_corners_about" />
+        <CheckBox android:id="@+id/direct_window" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:text="@string/direct_window" />
+        <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:paddingBottom="16dp" android:text="@string/direct_window_about" />
         <Button android:id="@+id/controller_buttons" android:layout_width="match_parent"
             android:layout_height="wrap_content" android:text="@string/controller_buttons" />
+        <CheckBox android:id="@+id/slim_controller" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:text="@string/slim_controller" />
+        <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:paddingBottom="16dp" android:text="@string/slim_controller_about" />
+        <Button android:id="@+id/arrange" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:text="@string/arrange" />
+        <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:paddingBottom="16dp" android:text="@string/arrange_about" />
+        <CheckBox android:id="@+id/tap_to_crouch" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:text="@string/tap_to_crouch" />
+        <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:paddingBottom="16dp" android:text="@string/tap_to_crouch_about" />
+        <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:text="@string/double_tap_left" android:labelFor="@+id/double_tap_left" />
+        <Spinner android:id="@+id/double_tap_left" android:layout_width="match_parent" android:layout_height="48dp" />
+        <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:text="@string/double_tap_right" android:labelFor="@+id/double_tap_right" />
+        <Spinner android:id="@+id/double_tap_right" android:layout_width="match_parent" android:layout_height="48dp" />
+        <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:paddingBottom="16dp" android:text="@string/double_tap_about" />
+        <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:text="@string/touch" android:textSize="18sp" android:textColor="#7DE0CE" />
+        <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:paddingTop="8dp" android:text="@string/touch_about" />
+        <TextView android:id="@+id/touch_speed_text" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:paddingTop="16dp" android:labelFor="@+id/touch_speed" />
+        <!-- Its places are TouchChoice.SPEEDS. -->
+        <SeekBar android:id="@+id/touch_speed" android:layout_width="match_parent"
+            android:layout_height="48dp" android:layout_marginBottom="16dp" />
         <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
             android:text="@string/tilt" android:textSize="18sp" android:textColor="#7DE0CE" />
         <TextView android:id="@+id/tilt_missing" android:layout_width="match_parent" android:layout_height="wrap_content"

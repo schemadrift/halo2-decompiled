@@ -1,28 +1,46 @@
 # From the mixer to the sound card
 
-`output.c` sends the mixer's frames to a wave file, to the speakers or nowhere.
-`HALO2_PORT_SOUND_WAV` names a wave file and takes precedence over
-`HALO2_PORT_SOUND_OUTPUT`. Set the latter to `off` for silence or `auto` to
-let the port choose an output. Look for `sound: auto output:` in the log.
+[`sound_output_write`](../output.c) sends the [mixer's frames](mixing.md#one-packet) to a wave file,
+to the speakers or nowhere. Each frame has [two or six samples](#six-speakers).
+On this page the *host* is the system's sound library with the server or card behind it.
+Set `HALO2_PORT_SOUND_OUTPUT` to `off` for silence or `auto` to let the port
+choose an output. With `auto`, look for `sound: auto output:` in the log.
+[Settings](../../docs/settings.md) explains where to set these values.
 
-On Linux `auto` tries PulseAudio (`pulse.c`) and then ALSA (`alsa.c`). A sound server
-that takes the connection and does not answer within a second is passed over: the
-card is tried first, and with none the port goes on asking the server.
-On Windows it uses `output_windows.c`, on Android `android/aaudio.c` and
-on the Mac `port/macos/sound/coreaudio.c`.
+`HALO2_PORT_SOUND_WAV` sends the mix to a wave file instead, even with
+`HALO2_PORT_SOUND_OUTPUT=off`. **Choose a new file name. A new recording
+overwrites an existing file.**
+An app also keeps the last line that says where the sound goes in its report of the run:
+which output `auto` chose, that none answers, or that a device is gone (`sound_tell_where` in
+`host_output.h`). The report does not mention a wave file or an unknown output name.
 
-**The queue.** The mixer never waits for the sound card. `host_output.c` keeps a
-queue between the two: the mixer copies its frames in, and one thread hands them
-to the system in pieces of 10 ms. Windows holds ten writes, however short each
-one is, so ten full writes give it 100 ms of sound.
+**The queue.** For speakers, [`queue_write`](../host_output.c) copies the samples into a queue.
+On a separate thread, `serve` takes up to 480 frames (10 ms) at a time.
+Follow `write_chunk` to `play_chunk`, then the output's [`play` function](../host_output.h).
+The mixer never waits for the card.
 
-`HALO2_PORT_SOUND_QUEUE_MS` sets the queue's capacity, 200 ms by default. At the start
-and after the card runs dry, the thread waits until the oldest sound is half that long
-past due. A shorter queue is heard sooner, down to about 50 ms behind the mixer, and
-bridges less of a hold-up. On overflow, as while a sound server stands still, the thread
-keeps the newest half of the queue. Once the card plays again, or another one has
-opened, all that is more than the usual lead goes too, so later sounds are as near their
-pictures as before. The system's library is asked to hold 100 ms of sound itself, since
+On Linux `auto` tries PulseAudio ([`pulse_play`](../pulse.c)) and then ALSA ([`alsa_play`](../alsa.c)).
+If the PulseAudio server does not finish connecting and answer the
+speaker query within a second, the port tries ALSA. If neither opens, the port
+keeps trying both if either allows a retry. Once one opens,
+the port retries only that output if the device goes away.
+On Windows [`wave_play`](../output_windows.c) can have ten writes outstanding.
+Ten full writes give the system 100 ms of sound. On Android and the Mac, look for
+`play` in [aaudio.c](../android/aaudio.c) and [coreaudio.c](../../macos/sound/coreaudio.c).
+
+`HALO2_PORT_SOUND_QUEUE_MS` sets the queue's capacity, from 40 to 10,000 ms.
+The default is 200 ms. The *lead* is half the capacity, normally 100 ms.
+At the start and after the card runs dry, the thread waits until the oldest
+frame is that far past due. A 40 ms queue gives a 20 ms lead, but covers
+shorter delays. The device can add a delay of its own.
+
+On overflow the mixer drops the oldest frames and keeps the newest half
+of the queue. A card can also stop long enough to fall behind without
+filling the queue. After an overflow or a write that took at least 20 ms
+and a fifth of the lead, `catch_up` checks every 20 writes for two seconds. If even the lowest queue level leaves
+more than a quarter of the lead too much, counting what the card holds, the thread drops the excess.
+Less than that cannot be heard, and `clock_follow.c` takes it back frame by frame. When another device opens,
+the thread keeps at most the usual lead. The system's library is asked to hold 100 ms of sound itself, since
 nothing in the queue can help while the thread that feeds it is held up.
 
 At the end of a run one line gives the dry spells and the
@@ -31,30 +49,45 @@ frames that gave way, if any (`sound: NAME output: N underruns, M frames dropped
 **How far behind.** `sound_output_behind` estimates how many frames have been mixed but not yet
 heard. It averages the delay over about half a second, using the queue and the device's report of
 what it still has to play. On Windows the playback position can show a delay even after the driver
-has returned the blocks. A Linux sound server is asked at each write and its own answer is taken,
-since what its client library reckons between two answers wanders by tens of milliseconds. A film's
+has returned the blocks. After each write `pulse.c` asks the PulseAudio server for
+the delay unless it still awaits an answer. The client library's estimate between
+answers can wander by tens of milliseconds. A film's
 pictures follow [that count](../../library/docs/movies.md). A headset may add a delay the driver
 cannot report. Other pictures keep their own pace.
 
-**The card's own clock** (`clock_follow.c`) runs a little fast or slow beside the
-PC's. The queue's level shows by how much, and the thread leaves out or repeats
-single frames, two in 10 ms at most, spread evenly. `follow_test.c` checks an
-hour of play with the card's clock 3,000 parts per million fast or slow. What a
-short hold-up has left in the queue is worked off the same way, in about half a
-minute. A change to a device with a longer delay is not taken for a slow clock.
+**The card's own clock** (`clock_follow.c`) runs a little fast or slow beside the PC's. How much
+sound waits in the queue and in the device shows it, and the thread leaves out or repeats single
+frames, two in 10 ms at most, spread evenly. `follow_test.c` checks an hour of play with the card's
+clock 3,000 parts per million fast or slow. What a short hold-up has left in the queue is worked
+off the same way, in about half a minute. A change to a device with a longer delay is not taken for
+a slow clock.
 
-**A host that fails.** All calls into the system's sound library are made on the
-queue's thread, so none can hold the game up for long:
+## Testing for gaps
 
-- The start waits five seconds at most; a host that answers later is heard then.
+Set `HALO2_PORT_SOUND_FOLLOW=0` in the environment to try without
+clock correction. Restore it before trying `HALO2_PORT_SOUND_TICK_MS=0`, which stops
+the mixer's periodic wakeups.
+
+## A host that fails
+
+The queue's thread makes the calls into the system's sound library.
+
+- [`sound_host_call`](../host_output.c) normally waits up to five seconds at startup.
+  If the host has already started the output, it waits for the call to return.
+  Otherwise the game can start in silence and play sound when the host answers.
 - With no sound card, with one that another program has to itself, or after a write
   that fails (a headset pulled out, a server started again), the queue looks for one
   every second. The mixer goes on, so the sound comes back where the game is by then.
-- If no suitable library is installed, or ALSA lacks the 32-bit part that its
-  default device needs, the game starts in silence. With `auto` the log says
-  `sound: auto output: silence`.
-- The end waits for the queued sound and three seconds more. A thread that is
-  still in the library then is left behind.
+  The log announces the first loss and return. The final count includes later stops.
+- Windows gives a block two seconds to come back. PulseAudio gets two seconds
+  to make room for a write even if the server keeps sending other events.
+  It also gets two seconds to acknowledge the final drain. These limits cover
+  the port's waits. A call inside the library can itself take longer.
+- If no output opens or allows a retry, `auto` logs `sound: auto output: silence`.
+  A missing library rules out its output. ALSA also needs the component for its
+  default device (a 32-bit part for a 32-bit build).
+- At shutdown `queue_close` allows time for the queue and the host's reserve to play,
+  plus three seconds. It leaves behind a thread still in the library.
 
 The thread stays when an output closes: a program that ends as one of its threads
 does can fault. On Windows the library stays loaded too, by the runtime's one loader
@@ -68,18 +101,47 @@ is stopped leaves a file that plays. If the game makes the device again in the
 same run, recording continues in the same file provided the path and channel
 count are unchanged. The file stops growing at the format's 4 GB limit.
 
+## Checking a change of devices
+
+The game goes on when the speakers go away. Once a device can play again, the sound is back within
+one retry and the time to fill the device. A second after an interruption it is at most a quarter of
+the lead later than usual, plus the device's own delay. No piece is heard twice. A driver that is stuck
+holds up the end of the game only for the time allowed above.
+
+[The queue test](../host_output_test.c) starts the writer with working
+speakers or an unanswered open. Each step lets one write or retry proceed,
+interrupts it, or quits. Stopping just the card leaves the mixer running.
+Sleeping stops both. The test numbers the frames, counts the log lines and
+checks the time to retry and quit.
+
+[The output test](../outputs_search_test.c) sends numbered six-channel
+sound through each output and its stand-in library. Steps include a new
+speaker layout, a failed write, a driver that stops playing and a close.
+The Android test also tries a stream that answers 44,100 Hz to a request
+for 48,000. The output closes that stream and tries stereo at 48,000 Hz.
+
+Run the commands at the tops of those files on 64-bit Linux. The second
+lists the extra compiler flags for Android. Both try the shortest orders
+first through six steps, extending each state once. Each trial ends with
+working speakers and fresh sound unless it already quit. A failure prints
+the steps that led to it.
+
 ## The device's clock
 
-One counter of output frames follows the PC's steady clock. A call that changes a
-sound first renders everything due before it. The console's hardware played on
-between the game's calls. Here, while a host output plays, a thread takes the
-device's lock every 10 ms by default and renders what is due. The thread leaves
-packet callbacks for `DirectSoundDoWork`, which the game normally calls at the
-start of each frame. With a wave file, no output or `HALO2_PORT_SOUND_TICK_MS=0`,
-the game's calls do all the mixing.
+One counter of output frames follows the PC's steady clock. Starting, stopping,
+feeding, pausing or resuming a sound first renders everything due before the
+change. Some settings, such as pitch, can take effect up to 32 frames
+(0.7 ms) early. [What the mix costs](mixing.md#what-the-mix-costs) explains
+which calls render and when.
 
-A PC that slept, or a program that was stopped, comes back to a clock that is far
-ahead. With the clock thread running, an interval longer than two seconds is
+The console's hardware played on between the game's calls. Here, while a host
+output plays, a thread takes the device's lock every 10 ms by default and renders
+what is due. The thread leaves packet callbacks for `DirectSoundDoWork`, which the
+game normally calls at the start of each frame. With a wave file, no output or
+`HALO2_PORT_SOUND_TICK_MS=0`, the game's calls do all the mixing.
+
+A stopped program can resume with the clock far ahead. On Windows the clock
+also counts system sleep. With the clock thread running, a gap over two seconds is
 skipped in full. Each sound resumes where it was. Without the thread one call
 renders a minute at most.
 
@@ -105,7 +167,9 @@ going during a load. This routine can call `DirectSoundDoWork` on the clock
 thread. The game's thread waits for the routine to finish before going on.
 
 During a campaign cutscene `waits_game.cpp` skips the update. The sound already
-handed over plays out, then the words wait for the picture.
+handed over plays out, then the words wait for the picture. On the Mac the
+clock thread mixes the queued sound but cannot yet call the game's update
+routine during a graphics wait.
 
 ## Six speakers
 
@@ -113,21 +177,35 @@ With `HALO2_PORT_SOUND_CHANNELS` unset or set to `auto`, the Linux, Windows
 and Mac outputs ask the system about the default device. They choose six
 channels if the device reports surround sound, two otherwise. Android and
 wave files default to two. Set `HALO2_PORT_SOUND_CHANNELS=2` or
-`HALO2_PORT_SOUND_CHANNELS=6` to choose for yourself. Restart the game after
-a change. It asks for the speaker count only once.
+`HALO2_PORT_SOUND_CHANNELS=6` to choose for yourself. A value of `1` gives a warning
+and stereo. See [how to try mono in a fork](mixing.md#one-packet). Restart the game after
+a change. The game asks for the speaker count when it creates the sound
+device. Plugging in another output during play leaves that count unchanged.
+With automatic detection, look for `the host has six speakers, using 6 channels`
+in the log. The port does not announce a choice of two.
 
 ALSA can report six channels even when only two speakers are plugged in.
 Use `HALO2_PORT_SOUND_CHANNELS=2` in that case. Where ALSA's default device
 hands the sound to a sound server, it cannot say how many speakers there are,
 and the port plays two channels. Use `HALO2_PORT_SOUND_CHANNELS=6` for six.
 
-If a device refuses six channels, ALSA, Windows and Android try two. If that
-works, the log says `the device takes no six channels, playing them as two`.
-Each front channel gets the centre and its own rear channel at 181/256 of
-their level and the low frequency channel at half level. PulseAudio does
-its own mixing.
+ALSA's usual device takes six channels for a device of two and plays the front
+pair alone. So with six channels the port first asks the device how many it has
+itself. It asks again when it reopens after a loss. For one with fewer
+than six it mixes the six down to two. If a device
+refuses six channels, ALSA, Windows and Android try two. When one of these plays
+the six as two, the log says `the device takes no six channels, playing them as two`.
+Each front channel gets the center and its own rear channel at 181/256 of
+their level and the low frequency channel at half level. PulseAudio and
+the Mac's sound do their own mixing.
 
-The order in a frame is front left, front right, centre, low frequency, rear left,
+If you plug headphones in during six-speaker play, the mixer still uses
+the [six-speaker ear filters](mixing.md#placed-sounds). When the port folds
+the six channels into two, a sound directly behind you beyond half a meter
+has the tone of one ahead and plays about 3 dB quieter. Restart with the
+headphones selected for stereo placement.
+
+The order in a frame is front left, front right, center, low frequency, rear left,
 rear right; an output puts it into the system's order. The low frequency channel
 gets the whole band, and a receiver keeps what it plays of it.
 
@@ -138,8 +216,9 @@ gets the whole band, and a receiver keeps what it plays of it.
 - The buffer's flags say whether it takes input from streams or effects. Stopping
   a buffer keeps its place, pausing freezes it, and a place past the end is the end.
 - The game's sound driver asks for two packets per stream. The film player asks
-  for 128. An accepted packet's status is `0x8000000a` until it finishes. On
-  success the device writes the byte count and then status 0. A callback can
+  for 128. If supplied, the status word reads `0x8000000a` until an accepted packet finishes.
+  On success the device writes the byte count and then status 0 where requested.
+  [ADPCM packets](../../../src/sound/sound_stream_codecs.cpp) leave both fields null. A callback can
   supply another packet at the same output frame without a gap. A later refill
   after the stream runs dry starts a fresh sound.
 - `Flush` returns outstanding packets before it returns, with the count of bytes
@@ -147,14 +226,15 @@ gets the whole band, and a receiver keeps what it plays of it.
   leave the callbacks for a later work call.
 - `CommitDeferredSettings` applies deferred listener and source changes together.
   `XAudioSetEffectData` updates a room as soon as it is called.
-- The campaign's pause screen asks streams that allow a pause to fade out over
-  0.25 s. A sound's class can let it play through a pause. On resume the game
-  restarts the streams it stopped, with a rise of 0.1 s.
-- To find the byte offset for a restart, `sound_format_duration_to_bytes` needs
-  the channel type first and the format second. The console call passes them in
-  the opposite order. The port corrects the call in
-  [`sound_voice_restart_stream`](../../../src/sound_playback.cpp) so playback
-  resumes at the right place.
+- The campaign's pause screen requests a 0.25 s fade for streams that allow a pause.
+  On resume the game requests a 0.1 s rise. [`sound_stream_set_envelope`](../../../src/sound/sound_stream_codecs.cpp)
+  rounds both down to whole [envelope steps](mixing.md#filters-oscillators-and-envelopes).
+  The fade takes 23 steps (230 ms) and the rise takes 9 (96 ms).
+  A sound's class can let it play through a pause.
+- [`sound_voice_restart_stream`](../../../src/sound/sound_playback.cpp) works out
+  the byte in the current chunk at which a sound goes on. ADPCM starts a little
+  earlier if fewer than 72 bytes would be left, and at the beginning of a chunk
+  shorter than that. WMA ignores the offset.
 
 **Less common buffer calls.** `buffer_test.cpp` checks locking a buffer's samples,
 setting its playback position, asking whether it is playing, stopping it and

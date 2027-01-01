@@ -1,4 +1,5 @@
-"""The processes of a run: whose child is whose, when each began, and how a run is ended."""
+"""The processes of a run: what they get of this program's environment, whose child is whose, when each began, and how a
+run is ended."""
 import os
 import signal
 import subprocess
@@ -7,11 +8,20 @@ import time
 
 # set by a termination request: every run in progress ends the way the guard ends one, and no new one starts
 STOPPING = threading.Event()
-# port/play/run.py started with the interrupt's default action, whatever the runner itself was started with (a shell's
-# background jobs ignore it, and so would link.py: end_game)
+# A small program for "python -c". It gives the interrupt (SIGINT) its default action again and then becomes the command
+# in its arguments, the Linux or Windows harness. A shell can start background jobs with the interrupt ignored.
+# On Linux, link.py would then ignore it too, and end_game could not end the run.
 TAKES_INTERRUPT = "import os, signal, sys; signal.signal(signal.SIGINT, signal.SIG_DFL); " \
                   "os.execv(sys.argv[1], sys.argv[1:])"
 STATE, PARENT, STARTED = 0, 1, 19       # in process_fields
+ZOMBIE, DEAD = "Z", "X"
+
+
+def environment_without_display(*names):
+    """This program's environment for a game that shows nothing: without the displays, the setting for a window and NAMES,
+    further settings to leave out."""
+    unset = ("DISPLAY", "WAYLAND_DISPLAY", "HALO2_PORT_WINDOW") + names
+    return {name: value for name, value in os.environ.items() if name not in unset}
 
 
 def process_fields(pid):
@@ -49,7 +59,7 @@ def process_start(pid):
 def alive(pid):
     """Whether PID still runs (a dead one its parent has not taken yet does not)."""
     fields = process_fields(pid)
-    return fields is not None and fields[STATE] not in ("Z", "X")
+    return fields is not None and fields[STATE] not in (ZOMBIE, DEAD)
 
 
 def end_game(game):

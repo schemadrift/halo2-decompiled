@@ -53,7 +53,8 @@ final class ImageChoice {
         throw new FileNotFoundException();
     }
 
-    // Opens the document as a disc image. DiscImage.Unusable says what is wrong with another file.
+    // Opens the document as a disc image. The caller closes the image.
+    // DiscImage.Unusable tells why the game cannot play from this document.
     DiscImage look(Uri document) throws IOException {
         ParcelFileDescriptor file = open(resolver, document);
         FileInputStream stream = new ParcelFileDescriptor.AutoCloseInputStream(file);
@@ -79,11 +80,12 @@ final class ImageChoice {
             release(previous);
     }
 
-    private void release(Uri document) {
+    // Give up the saved right to read an image or a folder.
+    void release(Uri document) {
         try {
             resolver.releasePersistableUriPermission(document, READ);
         } catch (SecurityException gone) {
-            // The player or the document's provider already withdrew it.
+            // The app may already have released it, or the player or provider may have withdrawn it.
         }
     }
 }

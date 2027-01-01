@@ -10,7 +10,6 @@ import re
 import shutil
 import subprocess
 import time
-from operator import itemgetter
 
 from card_tests import watch_library_path, watch_lines
 from graphics_tools import (
@@ -27,6 +26,7 @@ CODE_MOST = CODE_HEAD + 12 * 256    # the "few" build allows the header and 12 p
 
 # Each build gives the test, the compiler options and the source files to rebuild with those options.
 # "soon" and "again" shorten the delay before saving. "again" also tests device loss and recovery.
+# "once" keeps the usual delay, so the device is lost before the first save.
 BOTH = ("graphics_vulkan", "graphics_code")
 PROGRAMS = {"plain": ("levels_test", [], ()),
             "soon": ("levels_test", ["-DPORT_VK_CODE_REST=100"], BOTH),
@@ -48,7 +48,8 @@ def build_program(name, objs, log):
     parts = [str(OUT / ("code_%s_%s" % (name, pathlib.Path(o).name)))
              if pathlib.Path(o).stem in files else str(o) for o in objs]
     exe = OUT / ("code_" + name)
-    # link_test prints errors immediately. These parallel builds report a single failure after all variants finish.
+    # compile_and_link_test would print errors at once. These builds go side by side: what the compiler says of each goes into
+    # the log, and run_code_test reports once, when all are through, if one of them failed.
     p = run(LINK + [str(OUT / (test + ".o"))] + parts + LINK_LIBS + ["-o", str(exe)], log)
     return exe if p.returncode == 0 else None
 
@@ -59,12 +60,17 @@ def recovery_args(*, losses, reopenings, backend_active, pause_ms):
 
 
 class DriverCounts(list):
-    """Name the watch's CODE fields. Keep the list for failure reports, even for an interrupted line."""
+    """The numbers of the watch's CODE line, with names for the four that the tests read. A line that breaks off has
+    fewer: the names of those that are missing read as 0. CodeRuns.go() reports such a line, except for a run that the test
+    itself stops, which may break off anywhere."""
 
-    compiled = property(itemgetter(0))
-    hits = property(itemgetter(1))
-    initial_bytes = property(itemgetter(2))  # bytes given to the first device
-    requests = property(itemgetter(3))       # requests for cache data
+    def number(self, index):
+        return self[index] if index < len(self) else 0
+
+    compiled = property(lambda self: self.number(0))
+    hits = property(lambda self: self.number(1))
+    initial_bytes = property(lambda self: self.number(2))   # bytes given to the first device
+    requests = property(lambda self: self.number(3))        # requests for cache data
 
 
 class CodeRuns:
@@ -92,7 +98,8 @@ class CodeRuns:
 
     @staticmethod
     def finish(p, until):
-        """a started program's end: its status, or "killed" (stopped as the file UNTIL came) or "timeout" in its place"""
+        """Wait for a started program and return its exit status.
+        Kill it and return "killed" once the file UNTIL exists, or "timeout" after 240 seconds."""
         began = time.monotonic()
         while p.poll() is None and time.monotonic() - began < 240:
             if until is not None and until.exists():
@@ -123,6 +130,8 @@ class CodeRuns:
         code = DriverCounts(map(int, re.findall(r"\d+", code_line))) if code_line else DriverCounts([0] * 4)
         if status != 0 and until is None:
             self.wrong.append("%s: ended with %s" % (name, status))
+        if len(code) < 4 and until is None:
+            self.wrong.append("%s: the CODE line breaks off after %s" % (name, code))
         self.wrong.extend("%s: %s" % (name, line) for line in found if line.startswith("REPORT "))
         self.wrong.extend("%s: %s" % (name, line) for line in lines if line.startswith("FAIL"))
         self.runs.append(name)
@@ -143,11 +152,12 @@ class CodeRuns:
             self.wrong.append(what)
 
     def first_of(self, name, got):
+        """Check that a first start compiled pipelines and gave its first device no saved code."""
         self.check(got["code"].compiled > 0 and got["code"].initial_bytes == 0,
                    "%s: a first start that compiled nothing or was given code: %s" % (name, got["code"]))
 
     def second_of(self, name, got, first):
-        """nothing compiled, and the picture the same"""
+        """Check that a second start compiled nothing, reused the saved code and drew the first start's picture."""
         code = got["code"]
         self.check(code.compiled == 0 and code.hits >= first["code"].compiled and code.initial_bytes > CODE_HEAD,
                    "%s: a second start that compiled what the first had: %s after %s" % (name, code, first["code"]))
@@ -170,7 +180,8 @@ class CodeRuns:
         return first["code"].compiled, times
 
     def off(self):
-        """the setting that keeps no code, and a root folder that is not there"""
+        """Check that HALO2_PORT_DRIVER_CODE=0 saves no code and supplies none from an empty folder.
+        Check too that the port does not create a root folder that is missing."""
         home = self.root("off")
         counts = [self.go(home, "off-%d" % n, HALO2_PORT_DRIVER_CODE="0")["code"] for n in range(2)]
         self.check(all(c.compiled > 0 and not c.initial_bytes and not c.requests for c in counts) and not os.listdir(home),
@@ -200,7 +211,8 @@ class CodeRuns:
         self.second_of("damaged", self.go(home, "mended"), first)
 
     def cards(self):
-        """another card's code is none of this one's"""
+        """Check that a card gets no code saved for another card.
+        A second start on the same card must reuse that card's own code."""
         home = self.root("cards")
         self.first_of("cards", self.go(home, "card", WATCH_CARDS="discrete"))
         other = self.go(home, "card-other", WATCH_CARDS="second")
@@ -208,7 +220,8 @@ class CodeRuns:
         self.second_of("cards", self.go(home, "card-again", WATCH_CARDS="second"), other)
 
     def killed(self):
-        """stopped by force once its code was written: what is there is whole"""
+        """Check that the cache file is whole when the program is killed right after writing it.
+        The next start must find pipelines in the file."""
         home = self.root("killed")
         got = self.go(home, "killed", "soon", until=home / CODE_FILE)
         self.check(got["status"] == "killed", "killed: no code written while the program ran")
@@ -280,12 +293,17 @@ class CodeRuns:
         first = self.go(home, "store-first", watch=False)
         if "backend vulkan" not in "\n".join(first["lines"]):
             return None
-        there = files()
-        self.check(there, "store: the driver put nothing into the folder")
+        first_files = files()
+        self.check(first_files, "store: the driver put nothing into the folder")
         second = self.go(home, "store-second", watch=False)
-        self.check(files() == there and second["hashes"] == first["hashes"], "store: a second start compiled again (%d files, "
-                   "then %d), or drew another picture" % (len(there), len(files())))
-        for k, path in enumerate(there):
+        # The host driver reports no compilation count. We can compare only cache paths and picture hashes.
+        second_files = files()
+        self.check(second_files == first_files,
+                   "store: the cache file paths changed on the second start (before %d, after %d)" %
+                   (len(first_files), len(second_files)))
+        self.check(second["hashes"] == first["hashes"], "store: the picture hashes changed on the second start")
+        # A driver may have replaced files on the second start. Damage the files it left behind.
+        for k, path in enumerate(second_files):
             bytes_ = path.read_bytes()
             path.write_bytes(bytes_[:len(bytes_) // 2] if k % 3 == 0 else b"x" * len(bytes_) if k % 3 == 1 else
                              bytes_[:-9] + b"damaged!!")
@@ -296,7 +314,7 @@ class CodeRuns:
             self.go(away, "store-" + name, watch=False, **words)
             self.check(not (away / CODE_FOLDER).exists(), "store: a folder made with the word %s" % words)
         self.check((self.folder / "mine").exists(), "store: the player's own folder was not used")
-        return len(there)
+        return len(first_files)
 
 
 def run_code_test(objs, log, report):

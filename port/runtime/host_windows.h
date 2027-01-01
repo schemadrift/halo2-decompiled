@@ -5,8 +5,9 @@
    clock_gettime and the rest) over the C library (msvcrt.dll's
    underscore calls) and over Windows calls whose names the game does not
    use. The host layer holds the parts that are more than a rename:
-   host_windows_files.c the files and folders, host_windows_threads.c the
-   clocks and threads, host_windows.c all else.
+   host_windows_files.c the files, host_windows_folders.c the folders,
+   host_windows_names.c the names of both, host_windows_threads.c the clocks
+   and threads, host_windows.c all else.
 
    Start with the section for the call you need. The declarations run
    from the C library and streams through files, time, threads, memory,
@@ -17,7 +18,7 @@
    Why the port avoids certain Windows imports. 41 calls the runtime gives the game
    (CreateFileA, ReadFile, CloseHandle, Sleep, GetTickCount,
    VirtualAlloc ...) are also exported by Windows's kernel32.dll under the
-   same names, with other behaviour (the console's paths, handles and
+   same names, with other behavior (the console's paths, handles and
    clock are the runtime's). The game's objects reference them as
    _Name@N; a Windows link must take the runtime's definition, never the
    system library's. A linker takes an import library's member only for a
@@ -25,8 +26,9 @@
    libraries, define those names first; and no code in the program may
    import one of them (__imp__Name@N), or the import library's member is
    loaded and its stub of the same name clashes (lld-link stops with
-   "duplicate symbol"). So the runtime reaches the host's services only
-   through other names: the C library's _read, _write, _lseeki64,
+   "duplicate symbol"). So the runtime imports host services under other
+   names. It also looks up CloseHandle and GetSystemTimeAsFileTime by
+   name when needed. The calls it uses include the C library's _read, _write, _lseeki64,
    _wfindfirst64, _beginthread; SleepEx for Sleep, slim locks and
    condition variables for the mutexes and semaphores, the system's
    GetCurrentThreadId looked up by name (GetProcAddress, so never
@@ -53,9 +55,10 @@
    also gives joined and detached threads, a mutex taken without waiting,
    a sleep until a given time, a write at an offset, the float forms of
    the math calls, the floating-point environment and a library loaded
-   at run time. What it does not give (memory mapped at a chosen address,
-   a file kept in memory, a new process) is listed in
-   docs/windows.md. */
+   at run time. The layer has no POSIX mmap call, no call to keep a file
+   in memory and no call to start a process. See docs/windows.md for the
+   limits and the memory section below for Windows calls that map memory
+   at a chosen address. */
 #ifndef PORT_HOST_WINDOWS_H
 #define PORT_HOST_WINDOWS_H
 
@@ -77,6 +80,11 @@ char *__cdecl getenv(const char *name);
 /* a variable set for this program and those it starts: "NAME=value", or
    "NAME=" to take it away */
 int __cdecl _putenv(const char *setting);
+/* POSIX's two calls for the same, made of _putenv. Windows keeps no empty
+   variable: an empty value takes the variable away */
+int port_host_setenv(const char *name, const char *value, int overwrite);
+#define setenv port_host_setenv
+#define unsetenv(name) port_host_setenv(name, "", 1)
 char *__cdecl _fullpath(char *whole, const char *path, size_t size);
 void *__cdecl memcpy(void *to, const void *from, size_t size);
 void *__cdecl memset(void *to, int value, size_t size);
@@ -114,6 +122,8 @@ int __cdecl atexit(void(__cdecl *routine)(void));
    graphics device writes its frame file under a temporary name and renames
    it over the last one), open or not; the C library's refuses then */
 int port_host_rename(const char *from, const char *to);
+/* Move a folder only if the destination is still free. */
+int port_host_move_folder(const char *from, const char *to);
 #define rename(from, to) port_host_rename(from, to)
 /* remove is unlink (below): the port's host code removes no folder so */
 #define remove(path) port_host_unlink(path)
@@ -130,7 +140,7 @@ char *port_host_strtok_r(char *text, const char *separators, char **next);
 typedef struct port_host_stream FILE;
 #define EOF (-1)
 /* the C library's stream on a file opened as open does (below), so it may
-   be deleted or replaced while the stream is open (host_windows_files.c,
+   be deleted or replaced while the stream is open (host_windows_names.c,
    "names"). The mode starts with r, w or a and accepts +, b, x, e and t
    in any order after it. With w or a, x requires a new file. The flags
    e and t have no effect. */
@@ -155,9 +165,10 @@ int __cdecl printf(const char *format, ...);
 FILE *__cdecl port_windows_c_library_stdout(void);
 #define stdout (port_windows_c_library_stdout())
 /* a header's form of stderr differs between C libraries, so here stderr
-   is a marker: fprintf, fputs and fputc write a text for it to the C
-   library's handle 2 (port_host_error_text; fprintf's text is cut at 1 KB
-   there), and pass any other stream on to the C library. The formats are
+   is a marker: fprintf and fputs write text to the C library's handle 2
+   through port_host_error_text. fprintf cuts the text to 1023 bytes.
+   fputc writes one byte to handle 2 through port_error_write. All three
+   pass any other stream on to the C library. The formats are
    the Windows C library's (msvcrt.dll knows no %zu). */
 #define stderr ((FILE *)0)
 int port_host_fprintf(FILE *stream, const char *format, ...);
@@ -228,8 +239,8 @@ typedef unsigned short mode_t;
 #define O_TRUNC 0x0200
 #define O_EXCL 0x0400
 #define O_CLOEXEC 0x0080 /* not inherited by a child process */
-/* an open that may not wait: no named pipes or devices among what the
-   port opens, so the flag means nothing here. An open may still wait
+/* an open that may not wait: the flag has no effect here. The port
+   opens the NUL device without this flag. An open may still wait
    to try again when another program holds the file */
 #define O_NONBLOCK 0
 #define SEEK_SET 0
@@ -250,6 +261,15 @@ typedef unsigned short mode_t;
    absolute first. A name alone, such as "NUL", stays unchanged. */
 #define PORT_HOST_WIDE_SIZE 1100
 int port_host_wide_name(const char *path, unsigned short *wide, int size);
+
+/* Returns how many bytes to advance when looking for a path separator.
+   Returns 2 for a lead byte followed by a nonzero byte in a double-byte
+   code page. Otherwise it returns 1.
+   On Japanese or Chinese Windows before Windows 10 version 1903, the
+   second byte of a character can have the same value as a backslash.
+   UTF-8 is safe to scan one byte at a time because its continuation
+   bytes never have ASCII values. */
+int port_host_letter_size(const char *letter);
 
 /* a text of UTF-8, as the settings file has it, in the process's code page,
    which a file's name and the environment are in: a new block, or NULL for
@@ -272,10 +292,12 @@ int port_host_ftruncate(int handle, long long size);
    The test uses the file system's name. FAT and FAT32 require those
    writes. NTFS and exFAT can record the new length without them. */
 int port_host_disk_fills_room(int handle);
-/* a folder for this program alone, among programs that ask the same, until
-   it is let go: 1 with its lock, 0 when another has it now, -1 when it
-   cannot be locked. For as long as the lock is held the folder has one more
-   file, port~saves.lock, which goes with it, however the program ends */
+/* Locks the folder against other programs that use the same lock.
+   Returns 1 with the lock in *lock. Returns 0 if the lock file is
+   already held, even by this program, if its deletion is pending,
+   or if it exists but access stays denied. Returns -1 for other failures.
+   The lock file is port~saves.lock. Windows deletes it when the handle
+   closes, however the program ends. */
 int port_host_folder_take(const char *folder, intptr_t *lock);
 void port_host_folder_let_go(intptr_t lock);
 /* Writes the folder's identity into two 64-bit words. Compare both words
@@ -292,11 +314,12 @@ void port_host_console_say(const char *line);
    ends straight after shows none; else it returns when the player has
    closed the window, or after so many seconds (player.c) */
 void port_host_message(const char *text, int seconds);
-/* whether the standard error goes to the file of this name in the
-   program's own folder, as a start file sends it: then two descriptors, one
-   that writes bytes as they are where the standard error's next line would
-   go (the two share the one handle, so never close the writer), and one
-   that reads the file (log_limit.c) */
+/* Returns 1 if standard error goes to the named file in the program's
+   folder and both descriptors are ready for log_limit.c. The launcher
+   sends standard error there. On a return of 0, use neither descriptor.
+   *writes writes bytes unchanged at standard error's current position.
+   Never close it because it shares the handle with standard error.
+   *reads reads the same file through a separate handle. */
 int port_host_own_log(const char *name, int *writes, int *reads);
 int port_host_unlink(const char *path);
 int port_host_chmod(const char *path, unsigned int mode);
@@ -433,7 +456,8 @@ struct tm *port_host_localtime_r(const time_t *when, struct tm *parts);
 struct tm *port_host_gmtime_r(const time_t *when, struct tm *parts);
 #define localtime_r port_host_localtime_r
 #define gmtime_r port_host_gmtime_r
-/* the host's offset from UTC at that time, in seconds */
+/* the host's offset from UTC at that time, in seconds.
+   Returns 0 if _localtime64_s fails. */
 long port_host_local_offset(int64_t seconds);
 
 /* ---- threads ---- */
@@ -572,7 +596,7 @@ int port_host_program_inside(const unsigned short *variable);
 /* These calls let host_memory.h show the same memory at two addresses.
    port_host_shared_new creates a zero-filled block of size bytes backed
    by the page file. It returns the block's handle or NULL with errno set.
-   port_host_shared_map maps the whole block at the requested address.
+   port_host_shared_map maps the first size bytes of the block at the requested address.
    It returns that address or NULL on failure. errno is EINVAL for a
    zero size or an address outside a 64 KB boundary, EEXIST if the range
    is occupied, and ENOMEM otherwise.

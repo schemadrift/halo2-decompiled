@@ -6,9 +6,9 @@
    play PAUSES (Linux and Windows) simulates slow game frames on the real
    clock. Give four to 32 comma-separated pauses in milliseconds.
    LIVE reports a host output. MOVED counts pauses during which the device
-   renders on its own. CALLBACKS gives the completion counts before and
+   renders on its own. CALLBACKS gives the counts of callbacks delivered before and
    after the third work call following a pause, then the packet order.
-   WORK_US is the longest such call. CPU_US and WALL_US give process CPU
+   WORK_US is the longest work call after any pause. CPU_US and WALL_US give process CPU
    time and elapsed time. Linux also reports the clock thread's CPU time
    and voluntary context switches. CPU figures are unavailable on Windows.
 
@@ -18,12 +18,12 @@
    first two buffers and the time spent on the jump in microseconds.
 
    rooms HIGHS RATIO (Linux) sets the high-frequency level and decay
-   ratio of two rooms. Feed them 2 s of noise and 30 s of silence.
+   ratio of two rooms. It feeds them 2 s of noise and 30 s of silence.
    ROOMS gives CPU nanoseconds per frame during the noise and the final
    10 s, nonzero frames in those 10 s and consecutive silent frames at
    the end. A fading echo can get stuck at a subnormal value and stay
    expensive to mix indefinitely. */
-#include "checks.h"
+#include "stereo_buffer_test.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -35,7 +35,6 @@
 ENTRY(DirectSoundCreate, 12);
 ENTRY(DirectSoundDoWork, 0);
 ENTRY(IDirectSound_CreateSoundStream, 16);
-ENTRY(IDirectSoundBuffer_SetBufferData, 12);
 ENTRY(IDirectSoundBuffer_Play, 16);
 ENTRY(IDirectSoundBuffer_GetStatus, 8);
 ENTRY(IDirectSoundBuffer_Release, 4);
@@ -75,7 +74,7 @@ static uint64_t device_frame(void)
 
 /* Prints the device clock thread's CPU time in microseconds and its
    voluntary context switches, or "none" if the thread is unavailable. */
-static void clock_thread(void)
+static void print_clock_thread(void)
 {
 #ifdef __linux__
     DIR *tasks = opendir("/proc/self/task");
@@ -114,18 +113,6 @@ static void clock_thread(void)
     printf("CLOCK_THREAD none\n");
 }
 
-static WAVEFORMATEX stereo = {WAVE_FORMAT_PCM, 2, rate, 4 * rate, 4, 16, 0};
-
-static LPDIRECTSOUNDBUFFER buffer(int16_t *samples, unsigned frames)
-{
-    DSBUFFERDESC desc = {sizeof(DSBUFFERDESC), 0, 0, &stereo, NULL, 0};
-    LPDIRECTSOUNDBUFFER b = NULL;
-    DirectSoundCreateBuffer(&desc, &b);
-    if (b)
-        IDirectSoundBuffer_SetBufferData(b, samples, frames * 4);
-    return b;
-}
-
 /* A 2 s buffer, a stream of four half-second packets and a 1 s buffer. */
 struct sounds {
     LPDIRECTSOUND device;
@@ -135,19 +122,27 @@ struct sounds {
 };
 static DWORD done_bytes[packets], status[packets];
 
+/* Fill the two stereo buffers used by both play and jump. */
+static void fill_buffers(void)
+{
+    test_fill_pairs(first_sound, first_frames, first_left, first_right);
+    test_fill_pairs(last_sound, last_frames, last_left, last_right);
+}
+
+/* Set up both buffers and the stream for play. Return NULL on success or the reason for failure. */
 static const char *make_sounds(struct sounds *s)
 {
-    DSSTREAMDESC desc = {0, packets, &stereo, completed, NULL, 0};
-    test_fill_pairs(first_sound, first_frames, first_left, first_right);
+    DSSTREAMDESC desc = {0, packets, &test_stereo, completed, NULL, 0};
+    fill_buffers();
     test_fill_pairs(stream_sound, packets * packet_frames, stream_left, stream_right);
-    test_fill_pairs(last_sound, last_frames, last_left, last_right);
     if (DirectSoundCreate(NULL, &s->device, NULL) != S_OK || !s->device)
         return "no device";
-    s->first = buffer(first_sound, first_frames);
-    s->last = buffer(last_sound, last_frames);
+    s->first = test_stereo_buffer(first_sound, first_frames);
+    s->last = test_stereo_buffer(last_sound, last_frames);
     if (!s->first || !s->last ||
         IDirectSound_CreateSoundStream(s->device, &desc, &s->stream, NULL) != S_OK || !s->stream)
         return "no buffers or stream";
+    IDirectSoundStream_SetHeadroom(s->stream, 0);
     s->calls = test_stream_calls(s->stream);
     return NULL;
 }
@@ -188,6 +183,8 @@ static void print_times(uint64_t start)
 }
 
 /* Plays two buffers and a stream across simulated slow game frames.
+   The first buffer starts before the first pause, the stream's packets go
+   in after the second and the last buffer starts after the third.
    Calls DirectSoundDoWork after each pause and reports how many pauses
    the device advances through on its own and when the packet completions arrive. */
 static void play_sounds(const struct sounds *s, const unsigned *pauses, unsigned count)
@@ -216,7 +213,7 @@ static void play_sounds(const struct sounds *s, const unsigned *pauses, unsigned
         }
     }
     printf("WORK_US %llu\n", (unsigned long long)longest_work);
-    clock_thread();
+    print_clock_thread();
     printf("MOVED %u %u\n", moved, count);
     printf("CALLBACKS %u %u", before, after);
     for (unsigned k = 0; k < packets && k < delivered; ++k)
@@ -274,11 +271,10 @@ static int jump(void)
         printf("FAIL no device\n");
         return 1;
     }
-    test_fill_pairs(first_sound, first_frames, first_left, first_right);
-    test_fill_pairs(last_sound, last_frames, last_left, last_right);
+    fill_buffers();
     LPDIRECTSOUNDBUFFER b[voices];
     for (unsigned i = 0; i < voices; ++i) {
-        b[i] = i ? buffer(last_sound, last_frames) : buffer(first_sound, first_frames);
+        b[i] = i ? test_stereo_buffer(last_sound, last_frames) : test_stereo_buffer(first_sound, first_frames);
         if (!b[i])
             return 1;
         IDirectSoundBuffer_Play(b[i], 0, 0, i ? play_looping : 0);
@@ -317,6 +313,9 @@ static int rooms(LONG room_highs, float decay_highs)
     if (!image)
         return 1;
     sound_device.image = image;
+    /* Both test rooms have faint reflections after 7 ms and a stronger echo 11 ms later.
+       Full diffusion and density exercise the filters and delay lines in both rooms.
+       Only the decay times differ, so their echoes die away at different rates. */
     for (DWORD effect = second_room_effect; effect <= first_room_effect; ++effect) {
         DSFX_HIGH_LEVEL_EFFECT_DESCRIPTION *d = &image->settings[effect];
         port_dsi3dl2reverb *r = &d->I3DL2Reverb;
@@ -374,18 +373,25 @@ static int rooms(LONG room_highs, float decay_highs)
 }
 #endif
 
+/* Runs the part that the arguments name and returns its exit status. Returns -1 where this system has no such part or the
+   part's own arguments are not all there. */
+static int run_part(int argc, char **argv)
+{
+    if (argc > 2 && !strcmp(argv[1], "play"))
+        return play(argv[2]);
+#ifdef __linux__
+    if (argc == 4 && !strcmp(argv[1], "rooms"))
+        return rooms(strtol(argv[2], NULL, 10), (float)atof(argv[3]));
+    if (argc == 2 && !strcmp(argv[1], "jump"))
+        return jump();
+#endif
+    return -1;
+}
+
 int main(int argc, char **argv)
 {
-    int code;
-    if (argc > 2 && !strcmp(argv[1], "play"))
-        code = play(argv[2]);
-#ifdef __linux__
-    else if (argc == 4 && !strcmp(argv[1], "rooms"))
-        code = rooms(strtol(argv[2], NULL, 10), (float)atof(argv[3]));
-    else if (argc == 2 && !strcmp(argv[1], "jump"))
-        code = jump();
-#endif
-    else {
+    int code = run_part(argc, argv);
+    if (code < 0) {
         printf("usage: clock_test play PAUSES | rooms HIGHS RATIO | jump\n");
         return 2;
     }

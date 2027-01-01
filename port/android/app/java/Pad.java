@@ -1,14 +1,18 @@
 package io.github.kirklandsig.halo2port;
 
-// Combine a controller's keys and axes into the state the game reads.
+// Combine the keys and axes of a controller, or of the touch controls, into the state the game reads.
 // Keep them separate until snapshot() so releasing one leaves the other intact.
 final class Pad {
     private static final int DEAD_ZONE = 9000;
-    private static final int LEFT_X = 0, LEFT_Y = 1, RIGHT_X = 2, RIGHT_Y = 3, STICK_AXES = 4;
-    // Pad.key bits 8 through 15 become pressure words in bridge.c. Those below are only up or down.
+    // The sticks' axes, for stick().
+    static final int LEFT_X = 0, LEFT_Y = 1, RIGHT_X = 2, RIGHT_Y = 3;
+    private static final int STICK_AXES = 4;
+    // Pad.key bits 8 through 15 have a word each in snapshot() for how far they are down. Those below are only up or down.
     private static final int FIRST_PRESSURE = 8, PRESSURE_COUNT = 8;
+    // Where the words of snapshot() begin: the button bits, the pressures, the sticks' axes and the flag for touch.
     private static final int BUTTONS = 0, PRESSURES = 1;
-    private static final int STICKS = PRESSURES + PRESSURE_COUNT, TOUCH = STICKS + STICK_AXES;
+    static final int STICKS = PRESSURES + PRESSURE_COUNT;
+    private static final int TOUCH = STICKS + STICK_AXES;
     private static final int FULL = 255, HALF = 128, THIRD = 85;
 
     // keys holds all pressed buttons, including directions. hat holds the directions that some
@@ -35,8 +39,7 @@ final class Pad {
                 (x < -.5f ? 1 << Touch.LEFT : x > .5f ? 1 << Touch.RIGHT : 0);
     }
 
-    // Hands a stick's axis on as it is, with Y reversed. The index is one of
-    // LEFT_X, LEFT_Y, RIGHT_X and RIGHT_Y. The game takes a dead zone off each axis, 9000
+    // Hands a stick's axis on as it is, with Y reversed. The game takes a dead zone off each axis, 9000
     // of 32767, so one here would only shorten the stick's travel. A pad that
     // drifts further than that when it is let go is no case the app looks after.
     void stick(int index, float value) {
@@ -45,12 +48,15 @@ final class Pad {
         axes[index] = Math.round(Math.max(-1, Math.min(1, value)) * (value < 0 ? 32768 : 32767));
     }
 
+    // Sets the right stick from a touch drag. x and y are the drag's speed to the right and down.
+    // At 1 the stick goes the whole way.
     void look(float x, float y) {
         axes[RIGHT_X] = lookAxis(x);
         axes[RIGHT_Y] = lookAxis(-y);
     }
 
-    // Offset touch input by the 9000 counts that input_gamepads.cpp
+    // Return the stick's place on one axis for a drag's speed, 1 for the whole way.
+    // It starts beyond the 9000 counts that input_gamepads.cpp
     // removes from each stick axis. This preserves slow drags.
     private static int lookAxis(float value) {
         if (value == 0)

@@ -1,7 +1,10 @@
 /* Infer how a console function receives arguments and returns a float.
    Try register and stack assignments against the port's results. Keep the
-   highest-scoring assignment and the score of the runner-up. The search stops
-   once both of these scores are perfect.
+   assignment with the highest positive score and the next highest positive score.
+   A zero means no positive score for that place. The search stops once both
+   scores are perfect. Start at find_way.
+   compare runs both functions on one input and tells how far apart their results are.
+   truths.h and test.c use it too.
    Part of test.c. */
 
 enum { TRIES = 600, FIRST_MISSES = 6, TRIES_PER_MISS = 6 };
@@ -34,10 +37,10 @@ static int near_word(unsigned a, unsigned b)
 
 static int show; /* so many differences are still to be told */
 
-/* Print a word's one-based block number and byte offset within the block. */
-static void tell_block_position(int word)
+/* Print the start of a line, a word's one-based block number and its byte offset within the block. */
+static void tell_block_position(char const *line_start, int word)
 {
-	printf("# block %d, +0x%x: ", word / WORDS_PER_BLOCK + 1, word % WORDS_PER_BLOCK * 4);
+	printf("%sblock %d, +0x%x: ", line_start, word / WORDS_PER_BLOCK + 1, word % WORDS_PER_BLOCK * 4);
 }
 
 static void tell(int word, unsigned console, unsigned port)
@@ -45,7 +48,7 @@ static void tell(int word, unsigned console, unsigned port)
 	if (word < 0)
 		printf("# result: ");
 	else
-		tell_block_position(word);
+		tell_block_position("# ", word);
 	printf("the console %08x (%.9g), the port %08x (%.9g)\n",
 		console, *(float const *)&console, port, *(float const *)&port);
 }
@@ -85,7 +88,7 @@ static struct
 {
 	struct way way;
 	int score, variety, far; /* variety counts changes between successive hashes */
-	int next;                /* the score of the runner-up */
+	int next;                /* the runner-up's score, or zero if no other score is positive */
 } best;
 
 /* Locate a trial in the packed array. Each trial stores only the blocks in the learned layout. */
@@ -104,7 +107,7 @@ static void score(struct function const *f, struct trial *tests, struct way *con
 	int i;
 	for (console->from_unit = 0; console->from_unit <= (f->result == 'f'); console->from_unit++)
 	{
-		int equal = 0, far = 0, variety = 0;
+		int equal = 0, far = 0, variety = 0, have_last = 0;
 		unsigned last = 0, kinds = 0;
 		for (i = 0; i < TRIES && far < FIRST_MISSES + i / TRIES_PER_MISS; i++)
 		{
@@ -113,7 +116,10 @@ static void score(struct function const *f, struct trial *tests, struct way *con
 				continue;
 			equal += apart == SAME;
 			far += apart >= OTHERWISE;
-			variety += i && kinds != last;
+			if (apart == NO_ANSWER)
+				continue;
+			variety += have_last && kinds != last;
+			have_last = 1;
 			last = kinds;
 		}
 		const int candidate_score = equal * 2 - far;
@@ -133,8 +139,8 @@ static void score(struct function const *f, struct trial *tests, struct way *con
 	}
 }
 
-/* Whether an argument is left out behind the last one on the stack. A function that takes nothing off the stack itself
-   cannot tell this from the same argument on the stack. */
+/* Is an argument omitted after the last one passed on the stack? A function that leaves stack cleanup to the caller
+   cannot tell whether that argument was passed on the stack. */
 static int leaves_out_the_end(struct way const *way, int count)
 {
 	while (count && way->where[count - 1] != STACK_ARGUMENT)
@@ -143,7 +149,8 @@ static int leaves_out_the_end(struct way const *way, int count)
 	return 0;
 }
 
-/* The first search must use all allowed registers and may leave out spare arguments.
+/* What stays the same during one search by try_ways.
+   The first search must use all allowed registers and may leave out spare arguments.
    The fallback search may use any registers but must pass every argument. */
 struct search
 {

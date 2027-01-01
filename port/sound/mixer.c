@@ -1,13 +1,17 @@
 /* Mixes all voices into 16-bit samples for the output (output.c).
    Start at sound_mix_update to see how one counter of output frames
-   follows the PC's steady clock. Game calls that take the mixing lock
-   first render the frames due. While a host output plays, the device's
-   clock thread also renders between calls.
+   follows the PC's steady clock. Some game calls render the frames due
+   before changing a sound. Many calls that set or ask one thing use
+   sound_mix_if_step_due. It renders when at least sound_step_frames
+   frames are due or a flush waits for the next render.
+   While a host output plays, the device's clock thread also renders
+   between calls.
    render mixes one block. For a single voice, see sound_rate for pitch,
    sound_seek and sound_cursor for position, and sound_mix_span for
    resampling. */
 #define _GNU_SOURCE
 #include "state.h"
+#include "lanes.h"
 #include "music.h"
 #include "urgent.h"
 #include "voice_source.h"
@@ -25,24 +29,27 @@
    device and make it again: SESSION counts the starts. */
 static int running, rendering;
 static unsigned session;
-/* The clock at the last look, and the part of a frame left over then, in
-   thousand millionths. */
+/* The PC's clock at the last update, in nanoseconds, and the part of a frame
+   that was left over then, in billionths of a frame. */
 static uint64_t last_ns, clock_fraction;
 
 /* The device's clock. The console's sound hardware plays on between the
    game's calls. Here the device renders when it is called, and the game
    calls once a frame, so a long frame would leave the sound card dry.
    While a host output plays, a thread therefore takes the device's lock
-   every tick (HALO2_PORT_SOUND_TICK_MS; 0: never), and taking the lock
-   renders what is due.
+   every tick (HALO2_PORT_SOUND_TICK_MS; 0: never) and renders what is due
+   (sound_lock_and_mix).
 
-   The game's completion callbacks are left to the game's own thread, at its
-   work call. Only while that thread is held up in the graphics driver does
-   this one make the call in its place (waits.h).
+   The game's own thread normally delivers completion callbacks at its
+   work call. A synchronous flush or a stream release also delivers pending
+   callbacks. During a long graphics wait, this thread can make the work
+   call in the game's place (waits.h).
 
-   With a wave file or no output there is no such thread, and the game's
-   calls alone set the pace. Once started it stays for the rest of the
-   process, waiting while no output plays: under Wine a process that ends
+   With a wave file or no output at startup, the game's calls alone set the
+   pace. If a host output fails during playback, the clock keeps ticking
+   until the mixer stops. Once started, the thread waits between mixer
+   runs. It stays until the game ends in an app or the process ends
+   elsewhere. Under Wine a process that ends
    just as one of its threads starts or ends can fault. */
 enum { default_tick_ms = 10, most_tick_ms = 1000 };
 static pthread_mutex_t tick_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -156,8 +163,8 @@ double sound_format_pitch(const struct sound_format *format)
     return pitch_units_per_octave * log2((double)format->wave.nSamplesPerSec / sound_output_rate);
 }
 
-/* What a voice's phase moves on for each output frame, frame_unit for one
-   frame of its source. The limits are the game's own
+/* Converts a pitch to a voice's step: how far its phase moves for each output
+   frame, with frame_unit for one frame of its source. The limits are the game's own
    (sound_driver_channel_properties.cpp): eight octaves down, two up. */
 uint64_t sound_rate(double pitch)
 {
@@ -174,8 +181,9 @@ static uint64_t block_units(const struct sound_format *format)
     return (uint64_t)(format->samples_per_block ? format->samples_per_block : 1) * frame_unit;
 }
 
-/* The phase of a place in bytes, rounded up, so that sound_cursor gives the
-   same place back. */
+/* The phase of a place in bytes, rounded up so that sound_cursor gives the
+   same place back. If the phase reaches the end of a partial block at the
+   end of the span, sound_cursor returns the span's byte count. */
 uint64_t sound_seek(const struct sound_format *format, DWORD offset)
 {
     unsigned align = format->wave.nBlockAlign;
@@ -196,90 +204,23 @@ DWORD sound_cursor(const struct sound_format *format, uint64_t phase, const stru
     return bytes < span->bytes ? (DWORD)bytes : span->bytes;
 }
 
-/* How many source frames are read at a time. One more is read behind them,
-   for the line from the last of them to the next. A fast voice needs more
-   for a block and reads again on the way. */
-enum { source_chunk = 512 };
-
-/* The source frames from FIRST (always inside the span) up to LAST, or
-   source_chunk + 1 of them if fewer. LAST may be the frame after the
-   span's last: that one is the next span's first, or with no next span
-   the last frame again. */
-static void source_frames(const struct sound_format *format, struct sound_player *player,
-                          const struct sound_span *span, const struct sound_span *next,
-                          uint64_t first, uint64_t last, int16_t (*out)[2])
-{
-    unsigned count = last - first < source_chunk ? (unsigned)(last - first) + 1 : source_chunk + 1;
-    uint64_t inside = span->frames - first;
-    unsigned own = inside < count ? (unsigned)inside : count;
-    sound_samples(format, span, first, own, &player->block, out);
-    for (unsigned j = own; j < count; ++j) {
-        if (next && next->frames)
-            sound_sample(format, next, 0, &player->block, out[j]);
-        else
-            memcpy(out[j], out[j - 1], sizeof(out[j]));
-    }
-}
-
 /* Renders at most FRAMES output frames of the span into SAMPLES (NULL: only
    the player moves on) and gives how many there were before the span ended.
    NEXT is what plays after it, the next packet or the same span for a loop:
-   the last line goes to its first frame. With none the last sample is held
-   until its end. */
+   a loop plays all FRAMES and leaves wrapping the final phase to the
+   caller. Outside a recording the neighbors are silent. */
 unsigned sound_mix_span(const struct sound_format *format, struct sound_player *player,
                         const struct sound_span *span, const struct sound_span *next,
                         struct sound_pair *samples, unsigned frames)
 {
     uint64_t end = span->frames * frame_unit;
-    if (player->phase >= end)
+    if (!frames || player->phase >= end)
         return 0;
-    uint64_t remaining = 1 + (end - player->phase - 1) / player->step;
-    if (remaining < frames)
-        frames = (unsigned)remaining;
-    if (samples) {
-        /* Read a chunk of source frames ahead and refill it when K reaches
-           its end. A fast voice may need several chunks for one output block.
-           This saves a call per output frame and a test the processor cannot
-           predict well, whether the source advances to another frame.
-           Keep the source position as K whole frames from BASE plus a
-           FRACTION. Computing it anew takes a 64-bit division each time,
-           which calls a library on a 32-bit host. */
-        uint64_t base = player->phase / frame_unit;
-        uint64_t last = (player->phase + (uint64_t)(frames - 1) * player->step) / frame_unit + 1;
-        unsigned whole = (unsigned)(player->step / frame_unit);
-        unsigned fraction = (unsigned)(player->phase % frame_unit), part = (unsigned)(player->step % frame_unit);
-        int16_t source[source_chunk + 1][2];
-        unsigned k = 0;
-        source_frames(format, player, span, next, base, last, source);
-        /* At the output's own rate a voice that is on a frame stays on one,
-           and its samples can be copied. Not while the processor rounds
-           down: there the loop makes -0 of a zero with a smaller sample
-           behind it, and both ways have to give the same bits. */
-        enum { MXCSR_RC_MASK = 0x6000, MXCSR_RC_DOWN = 0x2000 };
-        if (player->step == frame_unit && !fraction && frames <= source_chunk &&
-            (__builtin_ia32_stmxcsr() & MXCSR_RC_MASK) != MXCSR_RC_DOWN) {
-            for (unsigned i = 0; i < frames; ++i)
-                samples[i] = (struct sound_pair){source[i][0], source[i][1]};
-        } else {
-            for (unsigned i = 0; i < frames; ++i) {
-                if (k >= source_chunk) {
-                    base += k;
-                    k = 0;
-                    source_frames(format, player, span, next, base, last, source);
-                }
-                const int16_t *a = source[k], *b = source[k + 1];
-                double left = a[0], right = a[1];
-                double t = (double)(int)fraction / frame_unit;
-                left += (b[0] - a[0]) * t;
-                right += (b[1] - a[1]) * t;
-                samples[i] = (struct sound_pair){left, right};
-                fraction += part;
-                unsigned carry = fraction >= frame_unit;
-                fraction -= carry ? frame_unit : 0;
-                k += whole + carry;
-            }
-        }
-    }
+    /* Only a short packet or a non-looping buffer needs the division. */
+    if (next != span && player->phase + (frames - 1) * player->step >= end)
+        frames = (unsigned)(1 + (end - player->phase - 1) / player->step);
+    if (samples)
+        sound_resample(format, player, span, next, samples, frames);
     player->phase += frames * player->step;
     return frames;
 }
@@ -296,8 +237,8 @@ static int16_t quantize(double value)
 
 /* The four further speakers' sums and all six speakers' samples of the one
    block that is being rendered (struct sound_mix; under the device's lock). */
-static struct sound_pair centre_low[sound_block_frames], rear[sound_block_frames];
-static int16_t speakers[sound_output_most * sound_block_frames];
+static struct sound_pair center_low[sound_block_frames], rear[sound_block_frames];
+static int16_t speakers[sound_output_most_channels * sound_block_frames];
 
 /* The next COUNT frames of everything that plays. Without an output, or
    with a COUNT of 0, nothing is summed: the voices only move on, and packets
@@ -307,31 +248,33 @@ static void render(unsigned count)
     struct sound_mix sums;
     struct sound_mix *mix = sound_output_active() && count ? &sums : NULL;
     if (mix) {
+        mix->frames = count;
         memset(mix->dry, 0, count * sizeof(*mix->dry));
         for (unsigned i = 0; i < sound_rooms; ++i)
             memset(mix->send[i], 0, count * sizeof(*mix->send[i]));
-        mix->centre_low = mix->rear = NULL;
+        mix->center_low = mix->rear = NULL;
         if (sound_output_channels() == 6) {
-            mix->centre_low = centre_low;
+            mix->center_low = center_low;
             mix->rear = rear;
-            memset(centre_low, 0, count * sizeof(*centre_low));
+            memset(center_low, 0, count * sizeof(*center_low));
             memset(rear, 0, count * sizeof(*rear));
         }
     }
-    for (LPDIRECTSOUNDBUFFER b = sound_device.buffers; b; b = b->next)
+    for (LPDIRECTSOUNDBUFFER b = sound_device.buffers; b; b = b->next) {
         sound_buffer_mix(b, mix, count);
+    }
     for (LPDIRECTSOUNDSTREAM s = sound_device.streams; s; s = s->next)
         sound_stream_mix(s, mix, count);
     sound_voice_mix(mix, count);
     if (mix) {
         sound_bus_mix(mix, count);
-        if (mix->centre_low) {
+        if (mix->center_low) {
             for (unsigned i = 0; i < count; ++i) {
-                int16_t *frame = speakers + sound_output_most * i;
+                int16_t *frame = speakers + sound_output_most_channels * i;
                 frame[speaker_front_left] = quantize(mix->dry[i].left);
                 frame[speaker_front_right] = quantize(mix->dry[i].right);
-                frame[speaker_centre] = quantize(mix->centre_low[i].left);
-                frame[speaker_low] = quantize(mix->centre_low[i].right);
+                frame[speaker_center] = quantize(mix->center_low[i].left);
+                frame[speaker_low] = quantize(mix->center_low[i].right);
                 frame[speaker_rear_left] = quantize(mix->rear[i].left);
                 frame[speaker_rear_right] = quantize(mix->rear[i].right);
             }
@@ -358,6 +301,37 @@ static void render(unsigned count)
      sound goes on from there. */
 enum { most_elapsed_s = 60, asleep_s = 2 };
 
+/* The frames due at the clock's time NOW. LEFT_OVER gets the part of the next
+   one that has gone by, in thousand millionths. */
+static uint64_t frames_due(uint64_t now, uint64_t *left_over)
+{
+    const uint64_t ns_per_second = 1000000000;
+    uint64_t ns = now >= last_ns ? now - last_ns : 0;
+    if (tick_ms && ns > asleep_s * ns_per_second)
+        ns = 0;
+    if (ns > most_elapsed_s * ns_per_second)
+        ns = most_elapsed_s * ns_per_second;
+    /* The elapsed time cap keeps the product within 64 bits. */
+    uint64_t scaled = ns * sound_output_rate + clock_fraction;
+    *left_over = scaled % ns_per_second;
+    return scaled / ns_per_second;
+}
+
+/* The frames that sound_mix_update would render now. */
+uint64_t sound_frames_due(void)
+{
+    uint64_t left_over;
+    return running && !rendering ? frames_due(sound_now(), &left_over) : 0;
+}
+
+/* Renders the frames due by now if they are a step of the oscillators or
+   more, or if a flush waits for the next render. */
+void sound_mix_if_step_due(void)
+{
+    if (sound_device.flush_due || sound_frames_due() >= sound_step_frames)
+        sound_mix_update(0);
+}
+
 /* Renders the frames due by now. With CALLBACKS set, this is the game's
    work call. First deliver any pending packet callbacks. Then stop at
    each new packet completion that needs a callback so the game can
@@ -367,17 +341,8 @@ void sound_mix_update(int callbacks)
     if (!running || rendering)
         return;
     uint64_t now = sound_now();
-    uint64_t ns = now >= last_ns ? now - last_ns : 0;
-    const uint64_t ns_per_second = 1000000000;
-    if (tick_ms && ns > asleep_s * ns_per_second)
-        ns = 0;
-    if (ns > most_elapsed_s * ns_per_second)
-        ns = most_elapsed_s * ns_per_second;
+    uint64_t frames = frames_due(now, &clock_fraction);
     last_ns = now;
-    /* The elapsed time cap keeps the product within 64 bits. */
-    uint64_t scaled = ns * sound_output_rate + clock_fraction;
-    uint64_t frames = scaled / ns_per_second;
-    clock_fraction = scaled % ns_per_second;
     unsigned active_session = session;
     rendering = 1;
     if (callbacks || sound_device.flush_due) {
@@ -392,11 +357,8 @@ void sound_mix_update(int callbacks)
     while (frames && running && active_session == session) {
         unsigned limit = sound_output_active() ? sound_block_frames : sound_output_rate;
         unsigned count = frames < limit ? (unsigned)frames : limit;
-        for (LPDIRECTSOUNDSTREAM s = sound_device.streams; s; s = s->next) {
-            count = sound_modulate(s, count);
-            if (callbacks)
-                count = sound_stream_interval(s, count);
-        }
+        for (LPDIRECTSOUNDSTREAM s = sound_device.streams; callbacks && s; s = s->next)
+            count = sound_stream_interval(s, count);
         render(count);
         frames -= count;
         if (callbacks)

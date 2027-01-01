@@ -1,10 +1,11 @@
 // Tests where cooperative players regroup when the next part of a level loads.
-// A level can put a flag inside a wall. The game then tries the first player's position
-// for players on foot or drops the destination for vehicles.
-// @with src/record_pool.cpp
+// The level marks the places with two flags, one for players on foot and one for vehicles.
+// It can put a flag inside a wall. For players on foot, the game then tries the center of the lower collision
+// sphere of the player who triggers the switch. For vehicles, it drops the destination.
+// @with src/base/record_pool.cpp
 
-#include "../../../src/player_creation.cpp"
-#include "../../../src/data_iterator.cpp"
+#include "../../../src/players/player_creation.cpp"
+#include "../../../src/base/data_iterator.cpp"
 #include "record_pools.h"
 
 enum { PLAYERS = 2, WALKERS = 0, VEHICLES = 1, NO_DESTINATION = -1000 };
@@ -49,8 +50,8 @@ void __stdcall player_relocate_on_bsp_switch(long player_index, long, point3f co
 }
 
 /* Records where the game asks the second player to regroup on foot and in a vehicle.
-   If the flag for players on foot is inside solid ground, the game tries the first player's position.
-   If that position is also inside solid ground, the game asks for no move. */
+   If the flag for players on foot is inside solid ground, the game tries the center of the first player's
+   lower collision sphere. If that point is also inside solid ground, the game asks for no move. */
 static void gathers(real walkers, real vehicles, real first_player_height)
 {
 	flags[WALKERS].position.z = walkers;
@@ -64,7 +65,7 @@ static void gathers(real walkers, real vehicles, real first_player_height)
 
 static void port_test(void)
 {
-	real const foot_flag_height = 1.0f, vehicle_flag_height = 2.0f;
+	real const foot_flag_height = 1.0f, vehicle_flag_height = 2.0f, player_height = 5.0f;
 	real const foot_destination = foot_flag_height + collision_radius;
 	real const vehicle_destination = vehicle_flag_height + k_vehicle_regroup_lift;
 
@@ -77,20 +78,20 @@ static void port_test(void)
 	trigger.destination_flag_index = NONE;
 	trigger.regroup_flag_index = WALKERS;
 	trigger.alternate_flag_index = VEHICLES;
-	scenario.relocations = (byte *)&trigger;
+	scenario.bsp_switch_triggers = &trigger;
 	scenario.cutscene_flags = flags;
 	g_scenario = &scenario;
 
-	gathers(foot_flag_height, vehicle_flag_height, 5.0f);
+	gathers(foot_flag_height, vehicle_flag_height, player_height);
 	limit_check(walks_to == foot_destination && drives_to == vehicle_destination, "a player goes to the flags");
 	limit_check(moved == second_player && globals.bsp_switch_trigger_index == NONE,
 		"it is the other one, and the move is over");
-	gathers(-foot_flag_height, vehicle_flag_height, 5.0f);
-	limit_check(walks_to == 5.0f && drives_to == vehicle_destination,
+	gathers(-foot_flag_height, vehicle_flag_height, player_height);
+	limit_check(walks_to == player_height && drives_to == vehicle_destination,
 		"with the first flag in the ground one on foot goes to the first player");
-	gathers(foot_flag_height, -vehicle_flag_height, 5.0f);
+	gathers(foot_flag_height, -vehicle_flag_height, player_height);
 	limit_check(walks_to == foot_destination && drives_to == NO_DESTINATION, "with the second one in the ground no vehicle moves");
-	gathers(-foot_flag_height, -vehicle_flag_height, -5.0f);
+	gathers(-foot_flag_height, -vehicle_flag_height, -player_height);
 	limit_check(walks_to == NO_DESTINATION && globals.bsp_switch_trigger_index == NONE,
 		"with no free place nobody moves");
 }

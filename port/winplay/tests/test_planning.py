@@ -61,9 +61,10 @@ class Ways:
 
 @check
 def plan_process():
-    """plan.py as a process, against a stand-in for port/online's classes: a way round a gap into a box, to a place, as near
-    as can be to one that cannot be reached, round a place that held the unit, and no way with no level loaded; and what can
-    be seen."""
+    """Run plan.py as a process, with PLAN_STAND_IN in place of port/online's classes, and check its answers.
+    The routes asked for lead round a gap into a box, to a place, to one that cannot be reached, round a place that
+    held the unit, and onto a saved route ("via"). With "near", the route ends as near as can be to the place that
+    cannot be reached. With no level loaded there is no route. The last requests ask what can be seen."""
     with scratch_folder(prefix="winplay-plan-") as folder:
         source = os.path.join(folder, "stand_in.py")
         with open(source, "w") as f:
@@ -77,7 +78,7 @@ def plan_process():
                   "via": [[2.75, 2.25, 0.5], [3.75, 4.25, 0.5], [4.25, 4.25, 3.0], [30.0, 4.0, 0.5]]}]
 
         def plans(loaded, requests):
-            # a file as the run's memory: the word at 8 says whether a level is loaded
+            # A file as the run's memory. The word at 8 (the symbol's address 4 plus "moved") says whether a level is loaded.
             with open(os.path.join(folder, "memory"), "wb+") as held_memory:
                 held_memory.write(struct.pack("<3I", 0, 0, loaded))
                 held_memory.flush()
@@ -98,6 +99,7 @@ def plan_process():
         # (the way's third place has no floor at its height, its fourth none at all)
         assert via["whole"] and via["via"] == 1 and geometry.flat(via["way"][-1], [3.75, 4.25]) < 0.3, via
         # Retry the destination that has no floor. With "near", the planner returns a route to the nearest reachable place.
+        # The start is 37.75 from the destination, so the route has to end nearer than that.
         nearest = plans(1, [dict(asked[2], near=True)])[0]
         assert nearest["way"] and not nearest["whole"] and nearest["why"] == "no floor at the place" and nearest["left"] == round(
             geometry.flat(nearest["way"][-1], asked[2]["to"]), 2) and nearest["left"] < 37.75, nearest
@@ -116,7 +118,8 @@ def plan_process():
 
 @check
 def search_no_goals():
-    """With no goal cell, search as far as the closest reachable point to the requested centre."""
+    """With no goal cell, return a route to the visited point with the smallest horizontal distance
+    to the requested center plus twice the height difference."""
     planner = Planner(None, None)
     points = [(0, 0, 0), (1, 0, 0), (2, 0, 2)]
     planner.ways = SimpleNamespace(point=points.__getitem__, edge=lambda i: 0, worse={},
@@ -128,21 +131,23 @@ def search_no_goals():
 class CarrierMemory:
     """What the planner reads of an object THING (definition 5) whose model has a floor on node 0 and a wall on node 1, which is
     turned a quarter to the left; both nodes are AT one place. BARE is an object with no collision model."""
+    MATRIX_OFFSET = 0x200
     TAGS, THING, DEFINITION, MODEL, SHAPE = 0x100000, 0x200000, 0x300000, 0x400000, 0x500000
     REGIONS, LOOKS, MESHES, BARE, NO_MODEL = 0x600000, 0x610000, 0x620000, 0x700000, 0x710000
 
     def __init__(self, at):
         self.at, self.reads = at, 0
         self.known = {self.THING: ("<I", 0xe0000005), self.BARE: ("<I", 0xe0000008),
-                      self.THING + carriers.CARRIER_MATRICES: ("<h", 0x200), self.BARE + carriers.CARRIER_MATRICES: ("<h", 0x200),
+                      self.THING + carriers.CARRIER_MATRICES: ("<h", self.MATRIX_OFFSET),
+                      self.BARE + carriers.CARRIER_MATRICES: ("<h", self.MATRIX_OFFSET),
                       self.DEFINITION + carriers.CARRIER_MODEL: ("<I", 0xe0000006),
                       self.NO_MODEL + carriers.CARRIER_MODEL: ("<I", 0xffffffff),
                       self.SHAPE + surfaces.SHAPE_REGIONS_AT: ("<iI", 1, self.REGIONS),
                       self.REGIONS + surfaces.SHAPE_LOOKS_AT: ("<iI", 2, self.LOOKS),
                       self.LOOKS + surfaces.SHAPE_MESHES_AT: ("<iI", 2, self.MESHES),
                       self.MESHES: ("<h", 0), self.MESHES + surfaces.SHAPE_MESH_BYTES: ("<h", 1)}
-        for kind, where in ((5, self.DEFINITION), (6, self.MODEL), (7, self.SHAPE), (8, self.NO_MODEL)):
-            self.known[self.TAGS + TAG_ENTRY_SIZE * kind + TAG_DEFINITION] = ("<I", where)
+        for index, where in ((5, self.DEFINITION), (6, self.MODEL), (7, self.SHAPE), (8, self.NO_MODEL)):
+            self.known[self.TAGS + TAG_ENTRY_SIZE * index + TAG_DEFINITION] = ("<I", where)
 
     def bytes(self, address, size):
         if address == self.MODEL:
@@ -154,7 +159,7 @@ class CarrierMemory:
             return struct.pack("<%dI" % len(model), *model)
         words = self.known.get(address)
         for node, turned in ((0, (1, 0, 0, 0, 1, 0)), (1, (0, 1, 0, -1, 0, 0))):
-            if address == self.THING + 0x200 + carriers.CARRIER_MATRIX * node:
+            if address == self.THING + self.MATRIX_OFFSET + carriers.CARRIER_MATRIX_SIZE * node:
                 words = ("<13f", 1.0) + turned + (0, 0, 1) + tuple(self.at)
         raw = struct.pack(*words) if words else None
         return raw if raw is not None and len(raw) == size else None
@@ -231,9 +236,13 @@ def plan_carried_floor():
 
 @check
 def way_file_check():
-    """The way file's check against a level with no game running (plan.py --check): the legs a planner finds no way for, or
-    only one much longer, by their numbers; the weapons lying within NEAR_WAY of a way, each at the leg that passes nearest,
-    and whether near enough for its rounds; a file's own frame turned to the world's. No level is read here."""
+    """Check the parts of plan.py --check, which tests a way file with no game running. No level is read here.
+    failed_legs() gives the numbers of the legs a planner finds no way for, or only one much longer.
+    world_ways() turns the places from the file's own frame to the world's.
+    passed_by() gives the weapons lying within NEAR_WAY of a way, each at the leg that passes nearest. One within
+    TAKEN_WITHIN is near enough for its rounds.
+    off_floor() reports places where at least one of five vertical probes misses a collision surface.
+    True means the center probe hits and a side probe misses. False means the center probe misses."""
     asked = []
 
     def answer(req):
@@ -254,7 +263,8 @@ def way_file_check():
     assert [(v, k, round(d, 2), one[0]) for v, k, d, one in got] == [(7, 1, 0.58, 2), (7, 4, 0.67, 4), (9, 1, 2.02, 6)], got
     assert got[0][2] < way_check.TAKEN_WITHIN < got[1][2]
     # a floor 4 by 2 in two halves, 0.35 under the places: in its middle, 0.1 from its edge, 0.1 past it, on a floor far below
-    floors = [surfaces.flat_of([[x, 0.0, 0.0], [x + 2.0, 0.0, 0.0], [x + 2.0, 2.0, 0.0], [x, 2.0, 0.0]]) for x in (0.0, 2.0)]
+    floors = [surfaces.surface_of([[x, 0.0, 0.0], [x + 2.0, 0.0, 0.0], [x + 2.0, 2.0, 0.0], [x, 2.0, 0.0]])
+              for x in (0.0, 2.0)]
     stand = [[2.0, 1.0, 0.35], [3.9, 1.0, 0.35], [4.1, 1.0, 0.35], [1.0, 1.0, 3.0]]
     assert way_check.off_floor(floors, stand) == [(2, True), (3, False), (4, False)], way_check.off_floor(floors, stand)
     return "4 legs, 2 told; 3 weapons of 4 by a way, one near enough; 3 places of 4 at or past a floor's edge"
@@ -290,9 +300,9 @@ def plan_rotated_bounds():
     points = [[0, 0, 0], [2, 0, 0], [0, 1, 0]]
     polygons = [(points, [0, 0, 1])]
     local = ([0, 0, 0], [2, 1, 0])
-    assert surfaces.flat_of(points)[:2] == surfaces.bounds(polygons, None) == local
+    assert surfaces.surface_of(points)[:2] == surfaces.bounds(polygons, None) == local
     assert surfaces.bounds_of_points(iter(points)) == local
-    assert surfaces.flat_of([]) is None
+    assert surfaces.surface_of([]) is None
     try:
         surfaces.bounds([], None)
     except ValueError:

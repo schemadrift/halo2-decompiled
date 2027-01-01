@@ -34,12 +34,15 @@ static void WINAPI complete(void *context, void *token, DWORD result)
     }
 }
 
+enum { packet_bytes = 100 * 4 };  /* 100 stereo frames of two 16-bit samples each */
+
 /* A stream of two packets at most, 100 ms each, and what the device wrote of
    them: the third is the one that the callback of the second submits. */
 struct queue {
     LPDIRECTSOUNDSTREAM stream;
     completions log;
-    BYTE samples[400];
+    WAVEFORMATEX wave;
+    BYTE samples[packet_bytes];
     DWORD done[3], state[3];
     XMEDIAPACKET packet;
 };
@@ -50,25 +53,25 @@ static void work_after(DWORD ms)
     DirectSoundDoWork();
 }
 
-/* Check that the device refuses a stream with no room for a packet.
-   Then open the queue's stream and prepare its refill packet. Return
-   true if the queue's stream opens. */
+/* Check that the device refuses a stream with no room for a packet. Then open the queue's stream
+   and prepare its refill packet. Return true if the queue's stream opens. The result words start at 999
+   and 33, which the device never writes, so fill can see that a refused packet leaves them alone. */
 static bool open_queue(LPDIRECTSOUND sound, queue *q)
 {
-    WAVEFORMATEX wave = {WAVE_FORMAT_PCM, 2, 1000, 4000, 4, 16, 0};
+    q->wave = pcm_format(16, 2, 1000);
     DSSTREAMDESC invalid = {};
-    invalid.lpwfxFormat = &wave;
+    invalid.lpwfxFormat = &q->wave;
     LPDIRECTSOUNDSTREAM rejected = (LPDIRECTSOUNDSTREAM)1;
     CHECK(IDirectSound_CreateSoundStream, FAILED(IDirectSound_CreateSoundStream(sound, &invalid, &rejected, NULL)) &&
           !rejected);
-    q->stream = q->log.stream = open_stream(sound, &wave, 2, complete, &q->log);
-    wave.nAvgBytesPerSec = 100; /* the stream has a copy of its own */
+    q->stream = q->log.stream = open_stream(sound, &q->wave, 2, complete, &q->log);
+    q->wave.nBlockAlign = 8; /* A stream that kept the pointer would finish each packet in 50 ms instead of 100. */
     q->samples[0] = 7;
     for (unsigned i = 0; i < 3; ++i) {
         q->done[i] = 999;
         q->state[i] = 33;
     }
-    q->log.refill = (XMEDIAPACKET){q->samples, 400, q->done + 2, q->state + 2, (HANDLE)3, NULL};
+    q->log.refill = (XMEDIAPACKET){q->samples, packet_bytes, q->done + 2, q->state + 2, (HANDLE)3, NULL};
     return q->stream != NULL;
 }
 
@@ -78,12 +81,12 @@ static void fill(queue *q)
 {
     LPDIRECTSOUNDSTREAM s = q->stream;
     const DWORD *done = q->done, *state = q->state;
-    q->packet = (XMEDIAPACKET){q->samples, 400, q->done, q->state, (HANDLE)1, NULL};
+    q->packet = (XMEDIAPACKET){q->samples, packet_bytes, q->done, q->state, (HANDLE)1, NULL};
     CHECK(stream.GetStatus, stream_status(s) == DSSTREAMSTATUS_READY);
     CHECK(stream.Process, SUCCEEDED(s->Process(&q->packet, NULL)) && !done[0] &&
           state[0] == XMEDIAPACKET_STATUS_PENDING);
     s->Discontinuity();
-    q->packet = (XMEDIAPACKET){q->samples, 400, q->done + 1, q->state + 1, (HANDLE)2, NULL};
+    q->packet = (XMEDIAPACKET){q->samples, packet_bytes, q->done + 1, q->state + 1, (HANDLE)2, NULL};
     CHECK(stream.Process, SUCCEEDED(s->Process(&q->packet, NULL)));
     s->Discontinuity();
     CHECK(stream.Discontinuity, state[0] == XMEDIAPACKET_STATUS_PENDING &&
@@ -94,7 +97,7 @@ static void fill(queue *q)
     work_after(99);
     CHECK(stream.Process, !q->log.count && state[0] == XMEDIAPACKET_STATUS_PENDING);
     work_after(1);
-    CHECK(stream.Process, done[0] == 400 && state[0] == XMEDIAPACKET_STATUS_SUCCESS && q->log.count == 1 &&
+    CHECK(stream.Process, done[0] == packet_bytes && state[0] == XMEDIAPACKET_STATUS_SUCCESS && q->log.count == 1 &&
           q->log.tokens[0] == (HANDLE)1 && q->log.results[0] == XMEDIAPACKET_STATUS_SUCCESS);
     CHECK(stream.GetStatus, stream_status(s) == (DSSTREAMSTATUS_READY | stream_playing));
 }
@@ -113,9 +116,9 @@ static void pause_and_refill(queue *q)
     CHECK(IDirectSoundStream_Pause, q->log.count == 1);
     work_after(1);
     CHECK(stream.Process, q->log.count == 2 && q->log.tokens[1] == (HANDLE)2 && q->log.refill_ok &&
-          state[2] == XMEDIAPACKET_STATUS_PENDING && state[1] == XMEDIAPACKET_STATUS_SUCCESS && done[1] == 400);
+          state[2] == XMEDIAPACKET_STATUS_PENDING && state[1] == XMEDIAPACKET_STATUS_SUCCESS && done[1] == packet_bytes);
     work_after(100);
-    CHECK(stream.Discontinuity, q->log.count == 3 && q->log.tokens[2] == (HANDLE)3 && done[2] == 400 &&
+    CHECK(stream.Discontinuity, q->log.count == 3 && q->log.tokens[2] == (HANDLE)3 && done[2] == packet_bytes &&
           state[2] == XMEDIAPACKET_STATUS_SUCCESS && stream_status(s) == DSSTREAMSTATUS_READY && q->samples[0] == 7);
 }
 
@@ -123,7 +126,7 @@ static void pause_and_refill(queue *q)
 static void flush_at_once(queue *q)
 {
     LPDIRECTSOUNDSTREAM s = q->stream;
-    q->packet = (XMEDIAPACKET){q->samples, 400, q->done, q->state, (HANDLE)4, NULL};
+    q->packet = (XMEDIAPACKET){q->samples, packet_bytes, q->done, q->state, (HANDLE)4, NULL};
     s->Process(&q->packet, NULL);
     test_advance(25);
     s->Flush();
@@ -133,8 +136,8 @@ static void flush_at_once(queue *q)
     CHECK(stream.Flush, q->log.count == 4 && stream_status(s) == DSSTREAMSTATUS_READY);
 }
 
-/* A flush with the envelope plays the release first: 3 steps of 512 frames,
-   which are 32 ms. */
+/* A flush with the envelope plays the release first: 3 units of 15 chip
+   frames, which are 30 ms. */
 static void flush_with_release(queue *q)
 {
     LPDIRECTSOUNDSTREAM s = q->stream;
@@ -149,10 +152,10 @@ static void flush_with_release(queue *q)
     s->Process(&q->packet, NULL);
     IDirectSoundStream_FlushEx(s, 0, DSSTREAMFLUSHEX_ASYNC | DSSTREAMFLUSHEX_ENVELOPE);
     CHECK(IDirectSoundStream_FlushEx, state[0] == XMEDIAPACKET_STATUS_PENDING && q->log.count == 4);
-    work_after(31);
+    work_after(29);
     CHECK(IDirectSoundStream_FlushEx, !(stream_status(s) & DSSTREAMSTATUS_READY) && q->log.count == 4);
     work_after(1);
-    CHECK(IDirectSoundStream_FlushEx, q->log.count == 5 && done[0] == 128 && (LONG)state[0] < 0 &&
+    CHECK(IDirectSoundStream_FlushEx, q->log.count == 5 && done[0] == 120 && (LONG)state[0] < 0 &&
           state[0] != XMEDIAPACKET_STATUS_PENDING && stream_status(s) == DSSTREAMSTATUS_READY);
 }
 
@@ -194,7 +197,9 @@ static void change_pitch(LPDIRECTSOUNDSTREAM s)
     CHECK(stream.Discontinuity, stream_status(s) == DSSTREAMSTATUS_READY);
 }
 
-/* The voice's settings, each read back. */
+/* Set each of the voice's settings and read it back. The stream keeps a copy
+   of the list of bins, so a later change to PAIRS does not reach it. A new
+   level goes to every pair with its bin, here both pairs of bin 11. */
 static void set_voice(LPDIRECTSOUNDSTREAM s)
 {
     DSMIXBINVOLUMEPAIR pairs[] = {{11, 0}, {4, -600}, {11, -3}};
@@ -228,8 +233,8 @@ static void set_voice(LPDIRECTSOUNDSTREAM s)
           !memcmp(&lfo1, test_lfo(s, 1), sizeof(lfo1)));
 }
 
-/* A buffer that a stream plays into goes on as long as the stream does. The
-   stream lets go of it when the buffer is given back. */
+/* Check that the buffer reports playing while the stream has packets and
+   is not paused. Releasing the buffer clears the stream's output buffer. */
 static void play_into_buffer(LPDIRECTSOUND sound, LPDIRECTSOUNDSTREAM s)
 {
     static BYTE samples[mono_packet_bytes];

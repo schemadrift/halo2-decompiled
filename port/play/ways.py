@@ -1,20 +1,25 @@
 #!/usr/bin/env python3
-"""port/play/ways.py: ways over a level's floors by hand, from the player's own map file, before any run has been there.
+"""port/play/ways.py: a tool to run by hand that prints routes over a level's floors from place to place. It plans them
+from the player's own map file, before any run has been there.
+
+--volumes picks the level by its number of trigger volumes: 52 is the third level. --structure picks one part of the
+level's collision mesh. The exit code is 1 if a route falls short of its goal.
 
 The output identifies objects by number and prints no names from the map.
 The third level uses the player's start, x forward, y left and z up. The fourth and fifth share an origin and use
 world axes. For the sixth and seventh give --frame.
 From the eighth level on, the driver plans routes in world coordinates.
 
-    python3 port/play/ways.py --data FOLDER --volumes 52 --structure 3 --region=-72,2,-100,-25,-32,-2 \\
+    python3 port/play/ways.py --data COPY --volumes 52 --structure 3 --region=-72,2,-100,-25,-32,-2 \\
         --machines 0 -- -7.7,-67.1,-13.0 -41.0,-53.8,-12.0
-    python3 port/play/ways.py --data FOLDER --volumes 107 -- -441.8,31.1,15.7 5
+    python3 port/play/ways.py --data COPY --volumes 107 -- -441.8,31.1,15.7 5
     ... --list          the machines in the region: their number, type, script object number, place and size, and
                         which do not open by themselves
     ... --weapons       the weapons the level keeps in the region: their number, type, script object number and place
     ... --boxes 21,26   those trigger volumes' corners and heights
 
-A place is x,y,z or a trigger volume number. A number normally means the centre of the volume.
+COPY is the image of the disc, or the folder that holds maps/.
+A place is x,y,z or a trigger volume number. A number normally means the center of the volume.
 From the eighth level on, a numbered destination means a place to stand clear of the volume's sides and top.
 On earlier levels --machines adds floors missing from the structure's mesh, such as the third level's gun arm across a gap."""
 import argparse
@@ -25,7 +30,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.append(HERE)
 sys.dont_write_bytecode = True      # (no compiled copies left in the folders it reads from)
-from driver.geometry import box, centre  # noqa: E402
+from driver.geometry import box, center  # noqa: E402
 from driver.levels import level3, level4, level5  # noqa: E402
 from driver.levels.later import LEVELS  # noqa: E402
 from planner import GRIDS  # noqa: E402
@@ -34,8 +39,8 @@ from planner.map_file import level_file  # noqa: E402
 from planner.search import Grid, Search, off_point  # noqa: E402
 
 GOAL_HORIZONTAL_TOLERANCE = 0.1
-MACHINE_RADIUS_OFFSET = 4  # cull_radius in the object definition (include/object_tag_definitions.h)
-MACHINE_NOT_AUTOMATIC = 1  # k_machine_not_automatic_flag (include/machine_object_type.h)
+MACHINE_RADIUS_OFFSET = 4  # cull_radius in the object definition (include/objects/object_tag_definitions.h)
+MACHINE_NOT_AUTOMATIC = 1  # k_machine_not_automatic_flag (include/objects/machine_object_type.h)
 
 
 def numbers(text, count):
@@ -115,7 +120,7 @@ def later_ways(a, places):
     Print the routes and return the number that fall short."""
     floors, bad = Floors(a.data, a.volumes, GRIDS), 0
     for start, goal in zip(places, places[1:]):
-        at = list(centre(floors.boxes[start])) if isinstance(start, int) else start
+        at = list(center(floors.boxes[start])) if isinstance(start, int) else start
         got = floors.answer(dict({"volume": goal} if isinstance(goal, int) else {"point": goal}, at=at,
                                  structure=a.structure))
         bad += got["end"] != "there"
@@ -133,7 +138,7 @@ def ways(a, memory, reads, frame, places):
     print("%d of the structure's %d surfaces and the machines' %d kept, %d places to stand at" % (
         mesh.kept, mesh.surfaces, len(more), sum(len(v) for v in mesh.floors.values())))
     search = Search(Grid(mesh))
-    points = [tuple(centre(box(reads, p))) if isinstance(p, int) else frame.world(p) for p in places]
+    points = [tuple(center(box(reads, p))) if isinstance(p, int) else frame.world(p) for p in places]
     for i, (start, goal) in enumerate(zip(points, points[1:])):
         at, to = search.grid.place(start), search.grid.place(goal)
         whole = False
@@ -149,7 +154,7 @@ def ways(a, memory, reads, frame, places):
 def main(argv):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--data", default=os.environ.get("HALO2_PORT_DRIVE_D"),
-                    help="the folder that holds maps/ (default: $HALO2_PORT_DRIVE_D)")
+                    help="the disc image, or the folder that holds maps/ (default: $HALO2_PORT_DRIVE_D)")
     ap.add_argument("--volumes", type=int, default=level3.VOLUMES, help="the level: how many trigger volumes it has")
     ap.add_argument("--structure", type=int, default=0)
     ap.add_argument("--region", type=lambda t: numbers(t, 6), default=(-1e6, 1e6) * 3,

@@ -18,7 +18,7 @@ enum {
     wave_outside_format = 28, /* 12 for RIFF and WAVE, 8 each for the fmt and data chunk headers */
     wave_pcm = 1, wave_extensible = 0xfffe,
     wave_extension_bytes = 22, /* valid bits, speaker mask and PCM identifier */
-    wave_six_speakers = 0x3f   /* front pair, centre, low frequency and rear pair */
+    wave_six_speakers = 0x3f   /* front pair, center, low frequency and rear pair */
 };
 
 /* Byte offsets in the file. Stereo ends the format before the extension size. */
@@ -52,7 +52,8 @@ static int write_at(off_t offset, const void *data, size_t size)
     return 1;
 }
 
-/* Writes the wave header with the current sample data size. Stereo uses
+/* Writes the wave header with the current sample data size. Returns 1 if the
+   whole header is written, otherwise 0. Stereo uses
    a 16-byte PCM format. The Windows device also needs a two-byte extension
    size for stereo. The extended header also gives the valid bits, the speaker
    mask and the PCM subformat identifier. */

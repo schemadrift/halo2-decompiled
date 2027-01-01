@@ -1,26 +1,32 @@
 """Test the Vulkan backend on simulated cards and a real driver without its card.
-Start with run_least_test and run_made_test for picture comparisons.
+Start with run_least_test and run_made_test for picture comparisons. Their reference is
+the headless device: the software path, which draws on the processor without Vulkan.
 run_cardless_test checks that the real driver builds enough pipelines without
 drawing. It records how long the slowest pipeline takes to build.
-run_light_test checks shading choices. run_told_test checks what the player
-sees when Vulkan cannot start. run_layer_test checks validation messages.
+run_light_test draws the lighter way, on simulated phones too, and checks
+which way the backend takes. run_told_test checks what the player sees when
+Vulkan cannot start. run_layer_test compares look-key reports on the 64-bit
+device and checks validation messages.
 run_rules_test checks the rules that the stand-in for the Vulkan loader enforces.
 The tables above the runners give the cases and expected results for each test."""
 
 import concurrent.futures
+from difflib import unified_diff
 import os
 import pathlib
 import re
 import shutil
 
 import test_settings
+from shape_tests import LEVELS_SHAPES, LEVELS_TEST, numeric_rows
 from graphics_tools import (
-    GRAPHICS, LINK, OUT, ROOT, RUNTIME_CC, SOFTWARE_VULKAN_DEVICE, WINDOW, build_test, build_watch, run,
-    run_built, run_test_program, symbols)
+    GRAPHICS, LINK, OUT, ROOT, RUNTIME_CC, SOFTWARE_VULKAN_DEVICE, WINDOW, build_test, build_watch,
+    compile_and_link_test, game_cxx, run, run_built, run_test_program, symbols)
 
 # The checking layer needs 64-bit programs. Build the tests in LAYER_RUNS with 32-bit console words
 # and keep their memory below 4 GB so that the game's addresses still fit.
 # Each run gives its name, source file, command-line arguments and settings.
+LOOK_TEST = "host/look_test.c"
 LAYER_START = "host/layer_start.c"
 LAYER_TARGET = ["--target=x86_64-linux-gnu", "-O1", "-g", "-w", "-fno-pic"]
 LAYER_CC = ["clang", "-std=c99"] + LAYER_TARGET
@@ -30,7 +36,11 @@ LAYER_WORDS = {"DWORD": "unsigned int", "LONG": "int", "HRESULT": "int"}
 # what the game's own C++ names are here
 LAYER_NAMES = {"_ZN3D3D18MakeRequestedSpaceEjj": "?MakeRequestedSpace@D3D@@YGPCKKK@Z",
                "_ZN3D3D7CDevice17m_PushSegmentSizeE": "?m_PushSegmentSize@CDevice@D3D@@2KA",
-               "_ZN3D3D8SetFenceEj": "?SetFence@D3D@@YGKK@Z"}
+               "_ZN3D3D8SetFenceEj": "?SetFence@D3D@@YGKK@Z",
+               # The synthetic level must replace the three weak pointers that port_level_arrived checks.
+               "g_tag_instances": "?g_tag_instances@@3PAUs_tag_instance@@A",
+               "g_loaded_level_section": "?g_loaded_level_section@@3PAUs_structure_bsp_tag@@A",
+               "g_scenario": "?g_scenario@@3PAUs_loaded_scenario@@A"}
 # the tests name some of the C library's calls themselves, with 32-bit sizes, so its own headers stay out
 LAYER_STRING = """#pragma once
 extern "C" void *memcpy(void *to, const void *from, unsigned long size) throw();
@@ -43,7 +53,7 @@ LAYER_RUNS = (("pixels", "pixel_test.cpp", [], {}),
               ("water", "water_test.cpp", [], {}),
               ("merge", "merge_test.cpp", [], {"HALO2_PORT_VULKAN_TEXTURE_ROOM": "256"}),
               ("second-thread", "second_test.cpp", [], {"HALO2_PORT_SECOND_THREAD": "1"}),
-              ("levels", "levels_test.cpp", ["levels", 2], {"HALO2_PORT_VULKAN_OPEN_SHAPES": "0",
+              ("levels", LEVELS_TEST, ["levels", 2], {"HALO2_PORT_VULKAN_OPEN_SHAPES": "0",
                                                             "HALO2_PORT_VULKAN_PIPELINES": "96,0"}))
 LAYER_MESSAGE = re.compile(r"^((?:VUID|SYNC|UNASSIGNED)-[\w-]+)", re.M)
 LAYER_AT_ONCE = 3
@@ -52,6 +62,8 @@ LAYER_AT_ONCE = 3
 CARD_PICTURE_TESTS = ("draw_test.cpp", "pixel_test.cpp", "twosided_test.cpp", "water_test.cpp")
 
 # The least card the specification allows, alone and with its queues in separate families.
+# LEAST_TOLD has the line that pixel_test.cpp must print on each. "counts 1" means that the card
+# gives exact pixel counts, and "computes 1" that the backend can run compute shaders there.
 LEAST_TOLD = {"least": "card counts 0 computes 1", "families": "card counts 0 computes 1", "draws": "card counts 0 computes 0"}
 LEAST_CARDS = {"least": {"WATCH_LEAST": "1"}, "families": {"WATCH_LEAST": "1", "WATCH_FAMILIES": "draws,both"},
                "draws": {"WATCH_LEAST": "1", "WATCH_FAMILIES": "draws"}}
@@ -63,37 +75,98 @@ CARDLESS_FOLDERS = ("/usr/share/vulkan/icd.d", "/etc/vulkan/icd.d", "/usr/local/
 CARDLESS_TESTS = {"pixel_test.cpp": 100, "draw_test.cpp": 5, "water_test.cpp": 200}    # shapes at least
 
 # made-up cards that answer as the usual ones of the three big makers do (host/vulkan_watch.c's WATCH_CARD), and
-# one whose first kind of memory the processor sees is not coherent (WATCH_STALE): the same tests, the same pictures
-MADE_CARDS = {"green": {"WATCH_CARD": "green"}, "red": {"WATCH_CARD": "red"}, "blue": {"WATCH_CARD": "blue"},
-              "stale": {"WATCH_CARD": "blue", "WATCH_STALE": "1"},
-              # and three phones' chips
-              "power": {"WATCH_CARD": "power"}, "adreno": {"WATCH_CARD": "adreno"}, "mali": {"WATCH_CARD": "mali"}}
+# one whose first kind of memory the processor sees is not coherent (WATCH_STALE): the same tests, the same pictures.
+# LAYERS_AS_LAID keeps the game's own depths on the made-up Intel cards. There port_vk_depth_choose moves later layers
+# a step nearer, and pixel_test.cpp expects the equal test to refuse a layer that is even one step nearer.
+# layers_test.c checks the step itself
+LAYERS_AS_LAID = {"HALO2_PORT_LAYERS_NEARER": "0"}
+MADE_CARDS = {"green": {"WATCH_CARD": "green"}, "red": {"WATCH_CARD": "red"},
+              "blue": dict(LAYERS_AS_LAID, WATCH_CARD="blue"),
+              "stale": dict(LAYERS_AS_LAID, WATCH_CARD="blue", WATCH_STALE="1"),
+              # and four phones' chips
+              "power": {"WATCH_CARD": "power"}, "adreno": {"WATCH_CARD": "adreno"}, "mali": {"WATCH_CARD": "mali"},
+              "mali-small": {"WATCH_CARD": "mali-small"}}
 # the frame of every blend. A card with no ordered read blends by itself, and may round otherwise than the shaders
 EVERY_BLEND = ("pixel_test.cpp", "10")
 MADE_DEVICE = "watch"                        # prefix of every simulated card's name
-# Simulate division by reciprocal and keep exact shading on for the picture comparisons.
+# Simulate rounding errors in reciprocals and square roots and keep exact shading on for the picture comparisons.
 MADE_CARD = {"HALO2_PORT_VULKAN_DIVISION": "reciprocal", "HALO2_PORT_VULKAN_LIGHT": "0"}
 
-# LIGHT_RUNS requests lighter shading on the software driver and three simulated phones. HALF_RUNS draws HALF_TEST on two
+# LIGHT_RUNS requests lighter shading on the software driver and simulated phones. "own" and "mali-old" give each
+# triangle corners of its own, "chip" runs use a vertex attribute, the rest an index buffer. HALF_RUNS draws HALF_TEST on two
 # chips that keep in 16-bit floats what a shader marks for half precision: all of it, and the texture reads alone.
-# pixel_test.h gives the allowed differences. LIGHT_CHOICES checks which devices use it by default.
+# pixel_test.h gives the allowed differences.
+# LIGHT_CHOICES checks which way the backend takes in a phone's build (PHONE_BUILD) and in a PC's, by its line for the app's
+# report. Each entry gives the name of the case, whether the build is a phone's, the settings and the expected line.
+# None means no line: a PC's build writes one only when the setting chooses the way. Without WATCH_LANES a card works on as
+# many pixels at once as made_cards says, or else as the driver behind it does (host/vulkan_watch_card.c).
+LIGHT_CHOICE_TEST = "twosided_test.cpp"
 LIGHT_TESTS = ("pixel_test.cpp", "draw_test.cpp", "twosided_test.cpp", "frame_test.cpp")
 LIGHT_RUNS = {"asked": {}, "power": {"WATCH_CARD": "power"}, "adreno": {"WATCH_CARD": "adreno"},
-              "mali": {"WATCH_CARD": "mali"}}
+              "mali": {"WATCH_CARD": "mali"}, "mali-small": {"WATCH_CARD": "mali-small"},
+              "own": {"HALO2_PORT_VULKAN_CORNERS": "own"},
+              "mali-old": {"WATCH_CARD": "mali-old", "HALO2_PORT_VULKAN_CORNERS": "own"},
+              "chip": {"HALO2_PORT_VULKAN_CORNERS": "chip", "WATCH_CARD": "mali-old"},
+              "chip-adreno": {"HALO2_PORT_VULKAN_CORNERS": "chip", "WATCH_CARD": "adreno"}}
+LIGHT_DEPTH_TEST = "depth_test.cpp"
 HALF_TEST = "pixel_test.cpp"
 HALF_RUNS = {"half": {"WATCH_HALF": "1"}, "half texels": {"WATCH_HALF": "texels"}}
-SMALL_CHIP = {"WATCH_CARD": "adreno", "WATCH_LANES": "8"}
-LIGHT_CHOICES = (("a phone's small chip, no 64-bit integers and 8 pixels at once", SMALL_CHIP, True),
-                 ("the same with the setting at 0", dict(SMALL_CHIP, HALO2_PORT_VULKAN_LIGHT="0"), False),
-                 ("a phone's chip that works on 64 pixels at once", dict(SMALL_CHIP, WATCH_LANES="64"), False),
-                 ("a phone's chip that has 64-bit integers", {"WATCH_CARD": "mali", "WATCH_LANES": "8"}, False),
-                 ("a PC's card", {"WATCH_CARD": "green"}, False), ("the software driver", {}, False))
-LIGHT_NOTE = "graphics: the lighter way of shading"
+PHONE_BUILD = ["-DPORT_VK_PHONE=1"]
+LIGHT_NOTE = "graphics: the lighter way of shading, "
+LIGHT_QUALCOMM = LIGHT_NOTE + "as the phone's chip is one of Qualcomm's"
+LIGHT_FEW = LIGHT_NOTE + "as the phone's chip works on fewer than 64 pixels at once"
+LIGHT_UNSAID = LIGHT_NOTE + "as the phone's driver does not say how many pixels its chip works on at once"
+LIGHT_CHOSEN = LIGHT_NOTE + "as the player chose (HALO2_PORT_VULKAN_LIGHT=1)"
+EXACT_NOTE = "graphics: the exact way of shading, "
+EXACT_MANY = EXACT_NOTE + "as the phone's chip works on 64 or more pixels at once"
+EXACT_CHOSEN = EXACT_NOTE + "as the player chose (HALO2_PORT_VULKAN_LIGHT=0)"
+# "lacks": a loader without this call, by which a driver says how many pixels its chip works on at once
+LIGHT_LACKS = "vkGetPhysicalDeviceProperties2"
+SMALL_CHIP = {"WATCH_CARD": "power", "WATCH_LANES": "8"}
+WIDE_CHIP = dict(SMALL_CHIP, WATCH_LANES="64")
+QUALCOMM_CHIP = {"WATCH_CARD": "adreno", "WATCH_LANES": "64"}
+LIGHT_CHOICES = (
+    ("a phone's small chip, 8 pixels at once", True, SMALL_CHIP, LIGHT_FEW),
+    ("the same with the setting at 0", True, dict(SMALL_CHIP, HALO2_PORT_VULKAN_LIGHT="0"), EXACT_CHOSEN),
+    ("a phone's chip that works on 64 pixels at once", True, WIDE_CHIP, EXACT_MANY),
+    ("one of another maker that works on 64 pixels at once", True, dict(WIDE_CHIP, WATCH_CARD="mali"), EXACT_MANY),
+    ("one that works on 64 pixels at once, with the setting at 1", True, dict(WIDE_CHIP, HALO2_PORT_VULKAN_LIGHT="1"),
+     LIGHT_CHOSEN),
+    ("a phone's chip of Qualcomm's that works on 64 pixels at once", True, QUALCOMM_CHIP, LIGHT_QUALCOMM),
+    ("a phone's chip of Qualcomm's that works on fewer", True, dict(QUALCOMM_CHIP, WATCH_LANES="8"), LIGHT_QUALCOMM),
+    ("a phone's chip of Qualcomm's whose driver does not say", True, dict(QUALCOMM_CHIP, lacks=LIGHT_LACKS), LIGHT_QUALCOMM),
+    ("a phone's chip of Qualcomm's, with the setting at 0", True, dict(QUALCOMM_CHIP, HALO2_PORT_VULKAN_LIGHT="0"),
+     EXACT_CHOSEN),
+    ("a PC with a chip of Qualcomm's", False, QUALCOMM_CHIP, None),
+    ("a phone's chip that has 64-bit integers", True, {"WATCH_CARD": "mali", "WATCH_LANES": "8"}, LIGHT_FEW),
+    ("a phone's chip of one core with a new driver", True, {"WATCH_CARD": "mali-small"}, LIGHT_FEW),
+    ("a phone's chip that draws no tiles", True, {"WATCH_CARD": "red"}, LIGHT_FEW),
+    ("a phone's chip whose driver does not say", True, dict(WIDE_CHIP, lacks=LIGHT_LACKS), LIGHT_UNSAID),
+    ("a PC's card", False, {"WATCH_CARD": "green"}, None), ("the software driver", False, {}, None),
+    ("a PC with a phone's small chip", False, SMALL_CHIP, None),
+    ("the same with the setting at 1", False, dict(SMALL_CHIP, HALO2_PORT_VULKAN_LIGHT="1"), LIGHT_CHOSEN))
+# how the shader gets a corner: the case, whether the build is a phone's, the settings and
+# the answer in the log's line, or None where the exact way writes no such line
+CORNER_CHOICES = (
+    ("a Mali of an older design", True, {"WATCH_CARD": "mali-old"}, "own"),
+    ("the same with the setting at own", True, {"WATCH_CARD": "mali-old", "HALO2_PORT_VULKAN_CORNERS": "own"}, "own"),
+    ("a Mali of an older design finishing corners", True,
+     {"WATCH_CARD": "mali-old", "HALO2_PORT_VULKAN_CORNERS": "chip"}, "chip"),
+    ("a Mali of the ninth design", True, {"WATCH_CARD": "mali-small"}, "shared"),
+    ("a Mali of the tenth design", True, {"WATCH_CARD": "mali", "WATCH_LANES": "8"}, "shared"),
+    ("the same with the setting at own", True,
+     {"WATCH_CARD": "mali", "WATCH_LANES": "8", "HALO2_PORT_VULKAN_CORNERS": "own"}, "own"),
+    ("a phone's chip of Qualcomm's", True, QUALCOMM_CHIP, "own"),
+    ("a phone's small chip of another maker", True, SMALL_CHIP, "own"),
+    ("the same with the setting at shared", True, dict(SMALL_CHIP, HALO2_PORT_VULKAN_CORNERS="shared"), "shared"),
+    ("a phone's chip in the exact way", True, WIDE_CHIP, None),
+    ("a PC's card in the lighter way", False, {"WATCH_CARD": "blue", "HALO2_PORT_VULKAN_LIGHT": "1"}, "shared"),
+    ("a PC's card", False, {"WATCH_CARD": "green"}, None))
 # what a player is told, and what draws, when the drawing cannot start as asked (TOLD_TEST behind the stand-in): the
 # stand-in's and the port's settings, parts of the lines the log must have, and whether a card draws in the end.
 # "empty": the loader's file is there and is no library, as on a PC with no Vulkan at all; "lacks": the loader has no
 # such call. WATCH_AGAIN covers a card lost while drawing.
-# WATCH_FAIL gives the call name, first call to fail, number of calls to fail
+# WATCH_FAIL gives the call name, first call to override, number of calls to override
 # and result code, separated by colons. The first call is number 1.
 TOLD_TEST = "draw_test.cpp"
 TOLD_LACKS = "vkCreateDevice"
@@ -134,6 +207,8 @@ TOLD_RUNS = (
       "Vulkan backend on (watch integrated)"), 1))
 # Each entry gives a case in host/rules_test.c, the card's settings and the expected result.
 # A string must occur in a report. None means no reports. An integer is the test's printed result.
+# A negative integer is a Vulkan result: -3 for a call the stand-in refuses, -7 for a missing extension,
+# -8 for a missing feature, -11 for a missing format and -1000069000 for a pool with no room.
 # Two entries for the same case and card can check both the report and the return value.
 RULES_TEST = "host/rules_test.c"
 RULES = (
@@ -234,7 +309,7 @@ def watch_library_path(folder, env):
 
 def watch_lines(path):
     """Read the watch log in order, or return no lines if the loader wrote no log."""
-    return path.read_text(errors="replace").splitlines() if path.exists() else []
+    return path.read_text(encoding="utf-8", errors="replace").splitlines() if path.exists() else []
 
 
 def fresh_watch_log(folder, test, card):
@@ -252,7 +327,7 @@ def vulkan_line(output):
 def check_results(result, reports=(), missing=""):
     """Count passes and list failed checks, loader reports and an incomplete run, in that order.
     A missing requirement such as lighter shading also makes the run incomplete."""
-    checks = [check for calls in result["calls"].values() for check in calls]
+    checks = [check for group in result["checks"].values() for check in group]
     failures = [what for state, what in checks if state != "PASS"]
     passed = len(checks) - len(failures)
     failures.extend(reports)
@@ -262,7 +337,8 @@ def check_results(result, reports=(), missing=""):
 
 
 def watch_reports(path):
-    """Return distinct reports in sorted order. The rules test keeps every occurrence in log order."""
+    """Return distinct reports in sorted order. The rules test keeps each report line in log order.
+    The loader counts repeated occurrences on the same line."""
     return sorted({line for line in watch_lines(path) if line.startswith("REPORT ")})
 
 
@@ -401,7 +477,28 @@ def run_made_test(objs, log, report):
     return run_card_pictures(objs, log, report, "made", cards, check_card, title)
 
 
-def build_layer_tests(log, tests=tuple(sorted({test for _, test, _, _ in LAYER_RUNS})), place="layer", more=()):
+def write_layer_headers(folder):
+    """Write platform headers with 32-bit console words and the C declarations used by the 64-bit tests."""
+    platform = folder / "platform"
+    platform.mkdir(parents=True, exist_ok=True)
+    for header in sorted((ROOT / "port" / "platform").glob("*.h")):
+        text = header.read_text()
+        if header.name == "system_types.h":
+            for name, kind in LAYER_WORDS.items():
+                text, count = re.subn(r"(?m)^typedef (?:unsigned )?long %s;" % name, "typedef %s %s;" % (kind, name), text)
+                if count != 1:
+                    raise ValueError(f"Expected one definition of {name} in port/platform/system_types.h")
+        (platform / header.name).write_text(text)
+    for words, text in (("words", LAYER_STRING), ("more", LAYER_STRING_MORE)):
+        (folder / words).mkdir(exist_ok=True)
+        (folder / words / "string.h").write_text(text)
+        (folder / words / "stdlib.h").write_text("#pragma once\n")
+
+
+LAYER_TESTS = tuple(sorted({test for _, test, _, _ in LAYER_RUNS}))
+
+
+def build_layer_tests(log, tests=LAYER_TESTS, place="layer", more=()):
     """Build the device and these tests for 64 bits under OUT/PLACE, with MORE words for the compiler and the linker.
     Remove the platform and obj folders there first.
     Return ({test: executable}, "") on success or (None, reason) on failure."""
@@ -409,31 +506,23 @@ def build_layer_tests(log, tests=tuple(sorted({test for _, test, _, _ in LAYER_R
     platform, objdir = folder / "platform", folder / "obj"
     for made in (platform, objdir):
         shutil.rmtree(made, ignore_errors=True)
-        made.mkdir(parents=True)
-    for header in sorted((ROOT / "port" / "platform").glob("*.h")):
-        text = header.read_text()
-        if header.name == "system_types.h":
-            for name, kind in LAYER_WORDS.items():
-                text, count = re.subn(r"(?m)^typedef (?:unsigned )?long %s;" % name, "typedef %s %s;" % (kind, name), text)
-                if count != 1:
-                    return None, "port/platform/system_types.h has no %s as this test knows it" % name
-        (platform / header.name).write_text(text)
-    for words, text in (("words", LAYER_STRING), ("more", LAYER_STRING_MORE)):
-        (folder / words).mkdir(exist_ok=True)
-        (folder / words / "string.h").write_text(text)
-        (folder / words / "stdlib.h").write_text("#pragma once\n")
+    objdir.mkdir(parents=True)
+    try:
+        write_layer_headers(folder)
+    except ValueError as error:
+        return None, str(error)
     sources = [src for where in (GRAPHICS, ROOT / "port" / "runtime", WINDOW) for src in sorted(where.glob("*.c"))
                if "_test" not in src.name] + [GRAPHICS / LAYER_START]
 
     def one(src):
         obj = objdir / ("%s_%s.o" % (src.parent.name, src.stem))
-        p = run(LAYER_CC + [*more, "-I" + str(platform), "-c", str(src.relative_to(ROOT)), "-o", str(obj)], log)
+        p = run(LAYER_CC + [*more, "-I" + str(platform), "-c", src.relative_to(ROOT).as_posix(), "-o", str(obj)], log)
         return obj if p.returncode == 0 else None
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
         objs = list(pool.map(one, sources))
     if None in objs:
         return None, "%s did not compile for 64 bits" % sources[objs.index(None)].relative_to(ROOT)
-    # the device's names are the console's (_Name@16): the 64-bit compiler writes the game's calls without that
+    # Match the test's names to the device's, including the console's _Name@16 calls.
     names = dict(LAYER_NAMES)
     for obj in objs:
         for name in symbols(obj, True):
@@ -450,7 +539,7 @@ def build_layer_tests(log, tests=tuple(sorted({test for _, test, _, _ in LAYER_R
         obj, exe = folder / (stem + ".o"), folder / stem
         for words in ("words", "more"):
             p = run(LAYER_CXX + [*more] + ["-I" + str(d) for d in (folder / words, platform, GRAPHICS, OUT)] +
-                    ["-c", str((GRAPHICS / test).relative_to(ROOT)), "-o", str(obj)], log)
+                    ["-x", "c++", "-c", str((GRAPHICS / test).relative_to(ROOT)), "-o", str(obj)], log)
             if p.returncode == 0:
                 break
         if p.returncode == 0:
@@ -465,40 +554,75 @@ def build_layer_tests(log, tests=tuple(sorted({test for _, test, _, _ in LAYER_R
     return (None, "%s did not build for 64 bits" % ", ".join(missing)) if missing else (programs, "")
 
 
-def run_layer_test(objs, log, report):
-    """Run the 64-bit tests under the Vulkan checking layer. Return 0 if they pass without reports.
-    Skip with 0 if the compiler cannot build the probe or the layer misses a deliberately invalid call."""
+def compare_look_reports(program, env, log, report):
+    """A fresh device per thread setting. Only the look lines should agree, in full and in order."""
+    captures = []
+    for second in ("0", "1"):
+        settings = dict(env, HALO2_PORT_LOOK_KEY="f9", HALO2_PORT_SECOND_THREAD=second)
+        result = run_built(program, log, settings, "second-" + second)
+        if result["status"] == 77 and not captures:
+            report.append("look key: NOT RUN: no 64-bit Vulkan device")
+            return 0
+        lines = result["output"].splitlines()
+        if result["status"] or f"queued {second}" not in lines:
+            report.append(f"FAIL look key: expected queued {second}, exit {result['status']}, "
+                          f"see {program.name}-second-{second}.out")
+            return 1
+        captures.append([line for line in lines if line.startswith("stderr: look: ")])
+
+    direct, queued = captures
+    # Header, draw, coordinates, four texture stages, combiners and constants.
+    header = "frame 2 640x480 point=320,240 draws=1 covering=1 shown=1"
+    if len(direct) != 9 or header not in direct[0] or "stage 0 mode=1 screen-copy" not in direct[3]:
+        report.append("FAIL look key: expected one frame with one triangle reading the screen copy")
+        return 1
+    if direct != queued:
+        report.append("FAIL look key: different reports with the second thread off and on")
+        report.extend(unified_diff(direct, queued, "off", "on", lineterm=""))
+        return 1
+    report.append("PASS look key: identical screen copy reports with the second thread off and on")
+    return 0
+
+
+def run_layer_test(objs, log, report, look_only=False):
+    """Compare look reports on the 64-bit device before testing under the optional checking layer.
+    Skip validation if the layer misses a deliberately invalid call. Keep any failure of the look test."""
     probe = OUT / "layer-probe"
     if run(LAYER_CC + ["-x", "c", "-", "-o", str(probe)], log, input="#include <stdio.h>\nint main(void) { return 0; }\n").returncode:
-        report.append("the checking layer: NOT RUN: this computer builds no 64-bit programs")
+        report.append("look key and checking layer: NOT RUN: this computer builds no 64-bit programs")
         return 0
-    programs, why = build_layer_tests(log)
+    tests = (LOOK_TEST,) if look_only else (LOOK_TEST, *LAYER_TESTS)
+    programs, why = build_layer_tests(log, tests, "look" if look_only else "layer")
     if programs is None:
-        report.append("the checking layer: %s" % why)
+        report.append("64-bit device: %s" % why)
         return 1
     clean = test_settings.fresh()
-    # the 32-bit code writers stay out, and so do the driver's and the shapes' stores of other runs
+    # The 32-bit code writers stay out, as do the port's saved pipelines and shapes.
+    # The driver can still use its own shared cache.
     clean.update(MALLOC_ARENA_MAX="1", MALLOC_MMAP_MAX_="0", HALO2_PORT_GRAPHICS="vulkan", HALO2_PORT_RASTER_THREADS="2",
                  HALO2_PORT_VULKAN_DEVICE=os.environ.get("HALO2_PORT_VULKAN_DEVICE", SOFTWARE_VULKAN_DEVICE),
-                 HALO2_PORT_VERTEX_CODE="0", HALO2_PORT_PIXEL_CODE="0", HALO2_PORT_DRIVER_CODE="0",
-                 VK_INSTANCE_LAYERS="VK_LAYER_KHRONOS_validation", VK_KHRONOS_VALIDATION_VALIDATE_SYNC="1",
-                 VK_LAYER_ENABLES="VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT")
+                 HALO2_PORT_VERTEX_CODE="0", HALO2_PORT_PIXEL_CODE="0", HALO2_PORT_DRIVER_CODE="0")
     clean.setdefault("LP_NUM_THREADS", "2")
+    status = compare_look_reports(programs[LOOK_TEST], clean, log, report)
+    if look_only:
+        return status
+    clean.update(VK_INSTANCE_LAYERS="VK_LAYER_KHRONOS_validation", VK_KHRONOS_VALIDATION_VALIDATE_SYNC="1",
+                 VK_LAYER_ENABLES="VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT")
     # one call wrong on purpose: a layer that is there says so
     wrong = run_built(programs["water_test.cpp"], log, dict(clean, PORT_LAYER_WRONG="1"), "layer-wrong")
     if not LAYER_MESSAGE.search(wrong["output"]):
         report.append("the checking layer: NOT RUN: no layer here that reports a wrong call")
-        return 0
+        return status
 
     def one(job):
         name, test, words, settings = job
         return run_built(programs[test], log, dict(clean, **settings), "layer-" + name, words=words)
     with concurrent.futures.ThreadPoolExecutor(LAYER_AT_ONCE) as pool:
         results = list(pool.map(one, LAYER_RUNS))
-    status, checks_pass, told = 0, 0, []
-    for (name, test, _, _), result in zip(LAYER_RUNS, results):
+    checks_pass, told = 0, []
+    for (name, test, words, _), result in zip(LAYER_RUNS, results):
         messages = LAYER_MESSAGE.findall(result["output"])
-        states = [state for checks in result["calls"].values() for state, _ in checks]
+        states = [state for checks in result["checks"].values() for state, _ in checks]
         checks_pass += states.count("PASS")
         backend = vulkan_line(result["output"])
         if messages or "FAIL" in states or not states or result["status"] != 0 or not result["done"] or not backend:
@@ -506,6 +630,12 @@ def run_layer_test(objs, log, report):
             told.append("  FAIL layer %s (%s): %d messages%s; %d checks fail; exit %s%s" % (
                 name, test, len(messages), " (%s)" % ", ".join(sorted(set(messages))[:6]) if messages else "",
                 states.count("FAIL"), result["status"], "" if backend else "; not on the backend"))
+        elif test == LEVELS_TEST:
+            # Each visit, including the return to the first level, must find all the synthetic passes.
+            visits = [row[:2] for row in numeric_rows(result["output"].splitlines(), "level", 2)]
+            if visits != [[n, LEVELS_SHAPES] for n in range(1, words[1] + 2)]:
+                status = 1
+                told.append("  FAIL layer %s: levels loaded and passes on each visit: %s" % (name, visits))
     report.append("the checking layer over the backend's calls (%s, 64 bits): %d runs, %d checks pass, %d runs with something to "
                   "say; the wrong call made on purpose is reported" % (
                       ", ".join(sorted({test for _, test, _, _ in LAYER_RUNS})), len(LAYER_RUNS), checks_pass, len(told)))
@@ -514,10 +644,11 @@ def run_layer_test(objs, log, report):
 
 
 def run_with_light(exe, test, name, settings, folder, log):
-    """Run one shading test and return the record from run_built with two extra fields.
+    """Run one shading test and return the record from run_built with three extra fields.
     faults lists reports from the stand-in Vulkan loader. If WATCH_HALF is set,
     it also lists an error if the loader rounds nothing to half precision.
-    light is true if the program reports that it uses lighter shading."""
+    way is the program's line on its way of shading, or None if it has none.
+    corners is the method named in the log, or None."""
     name = re.sub(r"\W", "", name)
     kept = fresh_watch_log(folder, test, name)
     env = test_settings.fresh()
@@ -526,49 +657,84 @@ def run_with_light(exe, test, name, settings, folder, log):
                HALO2_PORT_VULKAN_WAIT="120", WATCH_LOG=str(kept), WATCH_JOINS="1",
                HALO2_PORT_VULKAN_DEVICE=MADE_DEVICE if "WATCH_CARD" in settings else SOFTWARE_VULKAN_DEVICE,
                LD_LIBRARY_PATH=watch_library_path(folder, env))
-    result = run_built(exe, log, env, "light-" + name)
+    # Only the equality checks apply to both paths. The offset checks require exact per-pixel arithmetic.
+    if test == LIGHT_DEPTH_TEST:
+        result = run_built(exe, log, env, "light-" + name, words=("equal",))
+    else:
+        result = run_built(exe, log, env, "light-" + name)
     faults = watch_reports(kept)
     if "WATCH_HALF" in settings and not any(re.match(r"HALF rounded [1-9]", line) for line in watch_lines(kept)):
         faults.append("nothing was rounded to half precision")
-    return dict(result, faults=faults, light=LIGHT_NOTE in result["output"])
+    way = re.search(r"graphics: the (?:lighter|exact) way of shading, .*", result["output"])
+    corners = re.search(r"graphics: corners: (own|shared|chip)$", result["output"], re.M)
+    return dict(result, faults=faults, way=way and way.group(), corners=corners and corners[1])
+
+
+def build_phone_test(test, objs, log):
+    """Build and link one test program over the backend as a phone's build has it. Return its path, or None."""
+    backend = OUT / "phone_graphics_vulkan.o"
+    if run(RUNTIME_CC + PHONE_BUILD + ["-c", str((GRAPHICS / "graphics_vulkan.c").relative_to(ROOT)), "-o", str(backend)],
+           log).returncode:
+        return None
+    objs = [str(backend) if pathlib.Path(obj).name == "graphics_vulkan.o" else obj for obj in objs]
+    return compile_and_link_test(test, objs, log, game_cxx() + ["-I", str(OUT)], "-phone")
 
 
 def run_light_test(objs, log, report):
-    """LIGHT_TESTS in each of LIGHT_RUNS, HALF_TEST in HALF_RUNS, and who takes the lighter way unasked (LIGHT_CHOICES);
-    returns 0 when the requested runs pass without watch reports and the choices hold. Skip with 0 without Vulkan."""
+    """Test lighter shading and the backend's choice of shading with and without the player's setting.
+    Run LIGHT_TESTS on each card in LIGHT_RUNS, HALF_TEST on each in HALF_RUNS and LIGHT_DEPTH_TEST once.
+    These runs must use lighter shading, pass their checks and produce no watch reports.
+    For LIGHT_CHOICES, check only the shading message and the exit status. For CORNER_CHOICES, check the line on
+    corners, the exit status and the watch reports.
+    Return 0 if all checks pass. Skip with 0 without Vulkan."""
     title = "the lighter way of shading"
     folder = build_watch("light", log, report)
-    built = {test: build_test(test, objs, log) for test in LIGHT_TESTS}
-    if folder is None or None in built.values():
+    lacking = build_watch("light-lacking", log, report, LIGHT_LACKS)
+    built = {test: build_test(test, objs, log) for test in (*LIGHT_TESTS, LIGHT_DEPTH_TEST)}
+    built["a phone's build"] = build_phone_test(LIGHT_CHOICE_TEST, objs, log)
+    if None in (folder, lacking) or None in built.values():
         report.append("%s: did not build: %s" % (title, ", ".join(t for t, exe in built.items() if exe is None)))
         return 1
     runs = [(test, name, dict(settings, HALO2_PORT_VULKAN_LIGHT="1")) for test in LIGHT_TESTS
             for name, settings in LIGHT_RUNS.items()]
     runs += [(HALF_TEST, name, dict(settings, HALO2_PORT_VULKAN_LIGHT="1")) for name, settings in HALF_RUNS.items()]
-    choices = [("twosided_test.cpp", name, settings) for name, settings, _ in LIGHT_CHOICES]
+    runs.append((LIGHT_DEPTH_TEST, "equal", {"HALO2_PORT_VULKAN_LIGHT": "1"}))
+    jobs = [(built[test], test, name, settings, folder) for test, name, settings in runs]
+    jobs += [(built["a phone's build" if phone else LIGHT_CHOICE_TEST], LIGHT_CHOICE_TEST, name,
+              {key: value for key, value in settings.items() if key != "lacks"}, lacking if "lacks" in settings else folder)
+             for name, phone, settings, _ in LIGHT_CHOICES]
+    jobs += [(built["a phone's build" if phone else LIGHT_CHOICE_TEST], LIGHT_CHOICE_TEST, "corners %d %s" % (number, name),
+              settings, folder) for number, (name, phone, settings, _) in enumerate(CORNER_CHOICES)]
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
-        got = list(pool.map(lambda job: run_with_light(built[job[0]], *job, folder, log), runs + choices))
+        got = list(pool.map(lambda job: run_with_light(*job, log), jobs))
     if not vulkan_line(got[0]["output"]):
         report.append("%s: NOT RUN: no Vulkan here" % title)
         return 0
     wrong, good = [], 0
     for (test, name, _), result in zip(runs, got):
-        missing = "" if result["light"] else ", not in the lighter way"
+        missing = "" if result["way"] == LIGHT_CHOSEN else ", not in the lighter way"
         passed, failures = check_results(result, result["faults"], missing)
+        if test == LIGHT_DEPTH_TEST and passed != 4:
+            failures.append("expected four equality checks on z, w, partial clears and memory writes")
         good += passed
         wrong.extend("%s, %s: %s" % (test, name, failure) for failure in failures)
-    for (what, _, wanted), result in zip(LIGHT_CHOICES, got[len(runs):]):
-        if result["light"] != wanted or result["status"] != 0:
-            wrong.append("%s: %s the lighter way" % (what, "takes" if result["light"] else "does not take"))
-    report.append("%s: %d runs, %d checks pass; %d kinds of card choose their way; %d wrong" % (
-        title, len(runs), good, len(LIGHT_CHOICES), len(wrong)))
+    for (what, _, _, wanted), result in zip(LIGHT_CHOICES, got[len(runs):]):
+        if result["way"] != wanted or result["status"] != 0:
+            wrong.append("%s: exit %s, its line on the way of shading: %s" % (what, result["status"], result["way"]))
+    for (what, _, _, wanted), result in zip(CORNER_CHOICES, got[len(runs) + len(LIGHT_CHOICES):]):
+        if result["corners"] != wanted or result["status"] != 0 or result["faults"]:
+            wrong.append("%s: exit %s, corners: %s, reports: %s" % (
+                what, result["status"], result["corners"], result["faults"][:2]))
+    report.append("%s: %d runs, %d checks pass; %d kinds of card choose their way and %d their corners; %d wrong" % (
+        title, len(runs), good, len(LIGHT_CHOICES), len(CORNER_CHOICES), len(wrong)))
     report.extend("  FAIL the lighter way: %s" % line for line in wrong)
     return 1 if wrong else 0
 
 
 def run_told_test(objs, log, report):
-    """TOLD_TEST in each of TOLD_RUNS; returns 0 when the log has each run's lines, the test's own checks pass and
-    what draws in the end is what the table says (the processor wherever no card can). Skip with 0 without Vulkan."""
+    """Run TOLD_TEST in each of TOLD_RUNS. Return 0 when the log has each run's lines, the test's own checks pass and
+    the backend reported at startup matches the table.
+    Unexpected layer notices and loader reports also fail the test. Skip with 0 without Vulkan."""
     folder = build_watch("told", log, report)
     lacking = build_watch("told-lacking", log, report, TOLD_LACKS)
     exe = build_test(TOLD_TEST, objs, log)
@@ -633,7 +799,7 @@ def run_rules_test(_objs, log, report):
     if folder is None:
         return 1
     obj = OUT / (src.stem + ".o")
-    p = run(RUNTIME_CC + ["-c", str(src.relative_to(ROOT)), "-o", str(obj)], log)
+    p = run(RUNTIME_CC + ["-c", src.relative_to(ROOT).as_posix(), "-o", str(obj)], log)
     if p.returncode == 0 and not p.stderr.strip():
         p = run(LINK + [str(obj), "-ldl", "-lpthread", "-o", str(exe)], log)
     if p.returncode != 0 or p.stderr.strip():

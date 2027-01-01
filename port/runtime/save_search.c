@@ -5,7 +5,18 @@
    so relying on the host's directory order would change the menu across systems.
 
    New saves get the lowest free folder number (save_folders.c). A new save
-   can therefore take a deleted save's place in the list. */
+   can therefore take a deleted save's place in the list.
+
+   Saves that are new to the game go through port_save_give at startup if
+   the runtime can lock and list the root. They go through it in each later
+   search if startup can also read the name of every save.
+   It leaves out an unfinished copy that has the name of another save.
+   Then save_names.c tries to give each save a name of its own.
+   Finally a Windows copy such as "00000001 - Copy" can take a free
+   folder number before the game learns its path.
+
+   Start with port_XFindFirstSaveGame for a search by the game, and with
+   port_save_search_start for the game's start. */
 
 #ifdef _WIN32
 #include "host_windows.h" /* the same calls on Windows */
@@ -23,6 +34,7 @@
 
 #include "runtime.h"
 #include "save_folders.h"
+#include "lost_files.h"
 
 struct port_save_search
 {
@@ -41,22 +53,20 @@ static void port_save_search_close(void *object)
 }
 
 /* Fill data for one save. Return 1 if listed, 0 if skipped or -1 if its
-   display name cannot be read now. Match port_save_is_listed in save_folders.c
-   so the game can open every folder it lists without truncating its path. */
+   display name cannot be read now. */
 static int port_save_fill(const char *root, const char *host_root, const char *name, XGAME_FIND_DATA *data)
 {
 	char folder[PORT_PATH_SIZE + 256];
 	struct stat status;
 	int there, named;
 	memset(data, 0, sizeof(*data));
-	if (name[0] == '.' || port_save_directory(root, name, data->szSaveGameDirectory, PORT_SAVE_DIRECTORY_KEPT + 1) != 0)
+	if (!port_save_is_listed(root, name, data->szSaveGameDirectory))
 		return 0;
 	snprintf(folder, sizeof(folder), "%s/%s", host_root, name);
 	there = port_is_there(stat(folder, &status));
 	if (!there || (there > 0 && !S_ISDIR(status.st_mode)))
 		return 0;
-	/* Check the name before recovery. Moving a file into place updates the
-	   folder's timestamp and could make an abandoned save look active. */
+	/* Skip missing names and unfinished saves before recovering files. */
 	named = port_save_name(folder, data->szSaveGameName, PORT_SAVE_NAME_LENGTH);
 	if (named < 0)
 		port_save_say(folder, "is not in the game's list, since its name cannot be read now. The save itself stays as it is. The "
@@ -77,21 +87,19 @@ static int port_save_order(const void *a, const void *b)
 	return strcmp(((const XGAME_FIND_DATA *)a)->wfd.cFileName, ((const XGAME_FIND_DATA *)b)->wfd.cFileName);
 }
 
-/* Collects the saves of the root and sorts them by folder name. ALL_READ says whether that is each save there: 0 where the
-   name of one cannot be read now. Returns 0, or errno's number where the root cannot be read or the memory is short.
-   The first of these the player is told here, because the game shows an unreadable folder as one with no saves. */
-static int port_save_list(struct port_save_search *search, const char *root, const char *host_root, int *all_read)
+/* Collects the saves of the root and sorts them by folder name. ALL_READ gets 0 if a save is missing from the list because
+   its name cannot be read now, else 1. LACKING gets 1 if anything in the root was passed over or no save was found at all,
+   else 0: so it looks on a lost disk of which the system remembers the folders alone. Returns 0, or errno's number where the
+   root cannot be read or the memory is short. */
+static int port_save_list(struct port_save_search *search, const char *root, const char *host_root, int *all_read, int *lacking)
 {
 	char *const names = port_folder_names(host_root);
 	const char *name;
 	size_t room = 0;
 	*all_read = 1;
+	*lacking = 0;
 	if (!names)
-	{
-		const int fault = errno;
-		port_drive_fault(port_path_drive(root), fault, PORT_DRIVE_READ);
-		return fault;
-	}
+		return errno;
 	for (name = names; *name; name = port_next_name(name))
 	{
 		int filled;
@@ -110,10 +118,14 @@ static int port_save_list(struct port_save_search *search, const char *root, con
 		filled = port_save_fill(root, host_root, name, &search->saves[search->count]);
 		if (filled > 0)
 			search->count++;
-		else if (filled < 0)
+		else
+			*lacking = 1;
+		if (filled < 0)
 			*all_read = 0;
 	}
 	free(names);
+	if (!search->count)
+		*lacking = 1;
 	if (search->count > 1)
 		qsort(search->saves, search->count, sizeof(*search->saves), port_save_order);
 	return 0;
@@ -123,25 +135,86 @@ static int port_save_list(struct port_save_search *search, const char *root, con
    is no newcomer. */
 static int port_saves_all_seen;
 
-/* Gives those of the saves found that are new to the game their names (save_names.c). The game has them all from then on. */
-static void port_save_give(struct port_save_search *search, int all_read, const char *host_root)
+/* whether another save of the list has the name of the one at INDEX */
+static int port_save_has_twin(const struct port_save_search *search, size_t index)
 {
 	size_t i;
-	port_save_names_apart(search->saves, search->count, all_read, host_root);
 	for (i = 0; i < search->count; i++)
+		if (i != index && port_save_same_name(search->saves[i].szSaveGameName, search->saves[index].szSaveGameName))
+			return 1;
+	return 0;
+}
+
+/* Hide a new duplicate while its main file is missing, empty or full of zeros.
+   The copy could otherwise take the original's name. Once all names are readable,
+   save_names.c tries to add a number to the second name in savename.port and
+   in a valid main file. It leaves a damaged main file unchanged. A file still
+   on its way would miss the change. */
+static void port_save_leave_unfinished(struct port_save_search *search, const char *host_root)
+{
+	size_t i = 0;
+	while (i < search->count)
+	{
+		XGAME_FIND_DATA *save = &search->saves[i];
+		char folder[PORT_PATH_SIZE + 256];
+		int state = PORT_SAVE_MAIN_SIGNED;
+		snprintf(folder, sizeof(folder), "%s/%s", host_root, save->wfd.cFileName);
+		if (!port_save_known(save->wfd.cFileName) && port_save_has_twin(search, i))
+			state = port_save_state(folder);
+		if (state == PORT_SAVE_MAIN_MISSING || state == PORT_SAVE_MAIN_ZERO_FILLED)
+		{
+			port_save_say(folder, "has the name of another and nothing in its own file yet, so it is not in the game's list. If it is a "
+				"copy, the rest may still be on its way. The game looks again when it next lists the saves.");
+			search->count--;
+			memmove(save, save + 1, (search->count - i) * sizeof(*save));
+		}
+		else
+			i++;
+	}
+}
+
+/* Gives those of the saves found that are new to the game their names (save_names.c). The runtime remembers each save
+   left in the list if it can allocate space for it. LATE: the game runs already. */
+static void port_save_give(struct port_save_search *search, int all_read, int late, const char *root,
+	const char *host_root)
+{
+	size_t i;
+	int moved = 0;
+	port_save_leave_unfinished(search, host_root);
+	search->count = port_save_names_apart(search->saves, search->count, all_read, late, host_root);
+	/* Settle display names first. Moving a copy ahead of its original
+	   while they still share a name could give it the original's place. */
+	if (all_read)
+		for (i = 0; i < search->count; i++)
+		{
+			XGAME_FIND_DATA *save = &search->saves[i];
+			const char *suffix = port_save_number_end(save->wfd.cFileName);
+			if (suffix && strcmp(suffix, " - Copy") == 0 && !port_save_has_twin(search, i))
+				moved |= port_save_number_copy(root, host_root, save);
+		}
+	if (moved && search->count > 1)
+		qsort(search->saves, search->count, sizeof(*search->saves), port_save_order);
+	for (i = 0; i < search->count; i++)
+	{
+		char folder[PORT_PATH_SIZE + 256];
 		port_save_known_note(search->saves[i].wfd.cFileName);
+		snprintf(folder, sizeof(folder), "%s/%s", host_root, search->saves[i].wfd.cFileName);
+		port_save_known_keep(folder, &search->saves[i].wfd.ftLastWriteTime);
+	}
 }
 
 /* Has the names of all saves looked at, at the game's start. host_root is the folder of u: on the PC. */
 void port_save_search_start(const char *host_root)
 {
 	struct port_save_search search = {NULL, 0, 0};
-	int fault, all_read;
+	int fault, all_read, lacking;
 	port_save_known_forget_all();
-	fault = port_save_list(&search, "u:\\", host_root, &all_read);
+	fault = port_save_list(&search, "u:\\", host_root, &all_read, &lacking);
 	port_saves_all_seen = !fault && all_read;
 	if (!fault)
-		port_save_give(&search, all_read, host_root);
+		port_save_give(&search, all_read, 0, "u:\\", host_root);
+	else
+		port_drive_fault('u', fault, PORT_DRIVE_READ);
 	free(search.saves);
 }
 
@@ -154,9 +227,11 @@ HANDLE WINAPI port_XFindFirstSaveGame(const char *root, XGAME_FIND_DATA *data)
 	char host_root[PORT_PATH_SIZE];
 	HANDLE handle;
 	struct port_save_search *search;
-	int fault, all_read;
+	int fault, all_read, lacking, tries = 0;
+	port_name_waits(port_path_drive(root));
 	port_save_not_made_forget();
-	if (port_save_root(root, host_root, sizeof(host_root)) != 0)
+	if (port_save_root(root, host_root, sizeof(host_root)) != 0 &&
+		(!port_save_again(root, 0, &tries) || port_save_root(root, host_root, sizeof(host_root)) != 0))
 		return INVALID_HANDLE_VALUE;
 	search = (struct port_save_search *)calloc(1, sizeof(*search));
 	if (!search || strlen(root) + 1 > PORT_SAVE_ROOT_SIZE)
@@ -166,11 +241,18 @@ HANDLE WINAPI port_XFindFirstSaveGame(const char *root, XGAME_FIND_DATA *data)
 		return INVALID_HANDLE_VALUE;
 	}
 	memset(data, 0, sizeof(*data));
-	port_save_begin(root);
-	fault = port_save_list(search, root, host_root, &all_read);
-	if (!fault && port_saves_all_seen)
-		port_save_give(search, all_read, host_root);
-	port_save_end();
+	do
+	{
+		search->count = 0;
+		port_save_begin(root);
+		fault = port_save_list(search, root, host_root, &all_read, &lacking);
+		if (!fault && port_saves_all_seen)
+			port_save_give(search, all_read, 1, root, host_root);
+		port_save_end();
+	}
+	while (port_save_again(root, !fault && lacking ? ENOENT : fault, &tries));
+	if (fault) /* the game shows an unreadable folder as one with no saves */
+		port_drive_fault(port_path_drive(root), fault, PORT_DRIVE_READ);
 	if (fault || !search->count)
 	{
 		port_save_search_close(search);

@@ -1,8 +1,8 @@
 /* port: the native networking, accounts and voice: start-up, clean-up and
    the link (docs/how_it_works.md). online_native.h names the
    other files. Built only when PORT_ONLINE_NATIVE is defined:
-   online_offline.cpp then leaves these families out and still answers every
-   other call the offline way. */
+   online_offline.cpp and online_service_offline.cpp then leave out
+   these families and answer the remaining calls. */
 
 #ifdef PORT_ONLINE_NATIVE
 
@@ -63,27 +63,31 @@ int __stdcall XNetCleanup(void)
 }
 
 /* Reports the link as active when the port has a host address and the
-   game's ports are available. The first poll after a bind failure on a
-   configured base still reports the link as active if it has an address.
+   game's ports are available. Without an address it reports the link
+   as down and skips port_is_taken.
+   After a bind failure on a configured base, the first poll with an
+   address reports the link as active. The next poll with an address
+   reports it as down even if the port is free by then.
    Polled every frame, it also reads waiting QoS probes, answers and hellos
-   and sends this copy's hello when due. */
+   and sends hellos and connection probes when due. */
 DWORD __stdcall XNetGetEthernetLinkStatus(void)
 {
 	port_read_anew();
 	if (port_transport_on)
 		port_hello();
 	port_probes_run();
-	return port_net_title(NULL, NULL) == 0 && !port_is_taken() ? XNET_ETHERNET_LINK_ACTIVE : 0;
+	if (port_transport_on)
+		port_update_connections();
+	return port_net_link() == 0 && !port_is_taken() ? XNET_ETHERNET_LINK_ACTIVE : 0;
 }
 
 /* The online service's start-up and clean-up (xonline.h): the service has
    nothing to start natively, so XOnlineStartup returns S_OK and
    transport_start_network_libraries can start the transport. With an account
    of this machine's (online_accounts.cpp), sign-in starts a task that ends
-   in failure. The other services still answer offline (online_offline.cpp).
-   Both go to the online
-   service trace (online_host.h, PORT_ONLINE_TRACE) as the stand-ins' recorded
-   calls do. */
+   in failure. The other services still answer offline (online_service_offline.cpp).
+   Both start-up and clean-up go to the online service trace (online_host.h,
+   PORT_ONLINE_TRACE) as the stand-ins' recorded calls do. */
 static unsigned long port_online_startups;
 static unsigned long port_online_cleanups;
 

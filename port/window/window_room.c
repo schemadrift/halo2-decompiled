@@ -11,7 +11,8 @@
    HALO2_PORT_WINDOW_ROOM=FITS[,HELD] sets the test and reserve sizes
    in MB (default 48,48). FITS=0 disables the address checks.
 
-   Quitting a solo campaign writes the last checkpoint to the profile.
+   On quitting a solo campaign, the game tries to restore the selected
+   checkpoint and then tries to save the resulting state to the profile.
    The window requests the same quit as the pause screen and waits for
    the save. Under address pressure a multiplayer or cooperative game
    can continue while a smaller block still fits. A player closing the
@@ -22,6 +23,10 @@
    then checks the address space if the game can continue.
    port_window_close_waits decides whether a player's close can wait
    for the next frame.
+
+   The file also reads the game's clock. port_window_level_ticks tells
+   window_player.c and window_title.c whether game time runs, and its
+   updates so far.
 
    See docs/closing.md, "When the addresses run out" and "Closed in a campaign
    level". */
@@ -41,7 +46,8 @@
 #include "window_backend.h"
 
 #ifdef _WIN32
-/* the two calls with a process: the plain ones are the runtime's own here
+/* Windows's calls for the reserve. VirtualAllocEx and VirtualFreeEx take a process.
+   The calls of the same names without Ex are the runtime's own here
    (port/runtime/host_windows.h) */
 __declspec(dllimport) void *__stdcall GetCurrentProcess(void);
 __declspec(dllimport) void *__stdcall VirtualAllocEx(void *process, void *address, size_t size, unsigned long type,
@@ -58,14 +64,15 @@ __declspec(dllimport) int __stdcall VirtualFreeEx(void *process, void *address, 
 volatile port_game_address port_room_options __asm__("?g_current_game@@3PAUs_current_game@@A")
 	__attribute__((weak)) = 0;
 unsigned char port_room_requests[0x54] __asm__("?main_globals@@3Us_main_globals@@A") __attribute__((weak)) = {0};
-#define PORT_ROOM_STATE 8
-#define PORT_ROOM_QUIT 0x49
-#define PORT_ROOM_CAMPAIGN 1
-#define PORT_ROOM_SHARED 2
-#define PORT_ROOM_COOPERATIVE 0x134 /* whether the campaign is cooperative */
+#define PORT_ROOM_STATE 8 /* offset of the game type in the current game */
+#define PORT_ROOM_QUIT 0x49 /* offset of the quit byte in port_room_requests */
+#define PORT_ROOM_CAMPAIGN 1 /* a game type */
+#define PORT_ROOM_SHARED 2 /* a game type: multiplayer */
+#define PORT_ROOM_COOPERATIVE 0x134 /* offset in the current game of the byte that says whether the campaign is cooperative */
 
 /* The game time record holds the active flag at byte 0, the pause flag
-   at byte 1 and the tick count at byte 8. A menu also has a map.
+   at byte 1 and the tick count at byte 8. The menus have a map of their
+   own, so game time runs there too.
    Linux merges this weak definition with gamepad_script_levels.h's. Windows
    rejects duplicates, so use the script's definition there. */
 #ifdef _WIN32
@@ -102,22 +109,28 @@ void __attribute__((fastcall)) port_room_leave(_Bool at_once)
 {
 	(void)at_once;
 }
-#define PORT_ROOM_SESSION_A 0x34
-#define PORT_ROOM_SESSION_B 0x3c
-#define PORT_ROOM_SESSION_STATE 0x741c /* in a session */
+#define PORT_ROOM_SESSION_A 0x34 /* offset of the party session's address in port_room_sessions */
+#define PORT_ROOM_SESSION_B 0x3c /* and of the match session's */
+#define PORT_ROOM_SESSION_STATE 0x741c /* offset of the state in a session's own record */
 
-/* the runtime's line for the player as the game ends (port/runtime/runtime.h),
-   where it has one; this one until then */
+/* Says the last words to the player as the game ends. In a program with the runtime
+   its own call (port/runtime/runtime.h) takes the place of this one */
 void PORT_WINDOW_CALL port_player_say_end(const char *prefix, const char *text) __attribute__((weak));
 void PORT_WINDOW_CALL port_player_say_end(const char *prefix, const char *text)
 {
 	fprintf(stderr, "%s%s\n", prefix, text);
 	fflush(stderr);
 }
+
+int PORT_WINDOW_CALL __attribute__((weak)) port_host_disk_away(void)
+{
+	return 0;
+}
+
 #define PORT_ROOM_MB (1u << 20)
 #define PORT_ROOM_LEAVE 60.0 /* seconds the game has to leave a level at the most */
-#define PORT_ROOM_SAVED 6.0  /* and the menus stand before the end: the save is written behind them */
-#define PORT_CLOSE_LEAVE 30.0 /* the same for a player who closed the window and waits */
+#define PORT_ROOM_SAVED 6.0  /* seconds the menus stand before the end. The save is whole by then, as their map loads after it */
+#define PORT_CLOSE_LEAVE 30.0 /* seconds the game has to leave a level when the player closed the window and waits */
 #define PORT_CLOSE_AGAIN 0.5 /* a close this soon after the first is the same one: one library tells it twice */
 #define PORT_ROOM_TELL 12.0  /* seconds the game has to leave the others' session at the most */
 #define PORT_ROOM_TOLD 0.5   /* and the seconds after it: the last message is on its way */
@@ -127,17 +140,17 @@ static struct
 	int ready, off;
 	unsigned fits, held;           /* MB */
 	void *piece;                   /* the piece held back */
-	double asked_at;               /* the last question */
+	double asked_at;               /* when the last check for room was made */
 	int step;                      /* PORT_WINDOW_ROOM_... */
 	int campaign;                  /* the game was asked to leave a campaign level */
 	int ending;                    /* the end is decided: the others are told first */
-	double since, menu_since;
+	double since, menu_since;      /* when the game was asked to leave the level; when the menus came after it (0: not yet) */
 	port_window_room_call driver;  /* the graphics driver's own answer */
 	int refused;                   /* a part's allocation was: set on any thread */
 } port_room;
 
 /* Count at most one second between frames. A suspended game or sleeping
-   PC makes no progress towards leaving a level or writing a save, so a
+   PC makes no progress toward leaving a level or writing a save, so a
    long gap must not consume the entire wait. */
 static struct
 {
@@ -151,7 +164,10 @@ static double port_room_time(double now)
 	return port_room_clock.sum += step < 0 ? 0 : step > 1.0 ? 1.0 : step;
 }
 
-/* the other machines of the session, told that this one goes */
+/* The leaving of a session with other machines (port_others_wait).
+   THERE: not begun. TOLD: the game was asked to leave the session.
+   LEFT: the session has ended, and the last message gets time to go out.
+   DONE: nothing is left to wait for. since: when TOLD or LEFT began */
 static struct
 {
 	enum { PORT_OTHERS_THERE, PORT_OTHERS_TOLD, PORT_OTHERS_LEFT, PORT_OTHERS_DONE } step;
@@ -161,35 +177,40 @@ static struct
 /* the player's close in a campaign level or with other machines */
 static struct
 {
-	int asked;         /* set on any thread; once the game was asked to leave, PORT_WINDOW_CLOSING_... */
+	int asked;         /* the stage: 0, or PORT_WINDOW_CLOSING_...; any thread sets _ASKED, the next frame _LEVEL or _SESSION */
 	double at;         /* the first close, by the caller's clock */
-	double since, menu_since;
+	double since, menu_since; /* when a frame took up the close; when the menus came after the level (0: not yet) */
 	const char *words; /* for the title */
 } port_close;
+static int port_system_ends; /* 1 when the system ends the program: the frames leave the session (port_window_others_told) */
 
+#ifdef _WIN32
 static void *port_room_take(unsigned megabytes)
 {
-#ifdef _WIN32
 	return VirtualAllocEx(GetCurrentProcess(), NULL, (size_t)megabytes * PORT_ROOM_MB,
 		0x2000 /* reserve */, 1 /* no access */);
-#else
-	void *piece = mmap(NULL, (size_t)megabytes * PORT_ROOM_MB, PROT_NONE,
-		MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-	return piece == MAP_FAILED ? NULL : piece;
-#endif
 }
 
 static void port_room_give(void *piece, unsigned megabytes)
 {
-	if (!piece)
-		return;
-#ifdef _WIN32
 	(void)megabytes;
-	VirtualFreeEx(GetCurrentProcess(), piece, 0, 0x8000 /* release */);
-#else
-	munmap(piece, (size_t)megabytes * PORT_ROOM_MB);
-#endif
+	if (piece)
+		VirtualFreeEx(GetCurrentProcess(), piece, 0, 0x8000 /* release */);
 }
+#else
+static void *port_room_take(unsigned megabytes)
+{
+	void *piece = mmap(NULL, (size_t)megabytes * PORT_ROOM_MB, PROT_NONE,
+		MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+	return piece == MAP_FAILED ? NULL : piece;
+}
+
+static void port_room_give(void *piece, unsigned megabytes)
+{
+	if (piece)
+		munmap(piece, (size_t)megabytes * PORT_ROOM_MB);
+}
+#endif
 
 /* Checks whether the system and the driver, if present, have room for a block of the requested size.
    The driver can free resources it can recreate, so a failed system reservation gets another try
@@ -210,6 +231,9 @@ static int port_room_fits(unsigned megabytes)
 	return piece != NULL;
 }
 
+/* Returns the kind of game in play: PORT_ROOM_CAMPAIGN for a solo campaign,
+   PORT_ROOM_SHARED for a multiplayer game or a cooperative campaign, 3 in the
+   menus and 0 without the game. */
 static int port_room_state(void)
 {
 	int state = 0;
@@ -243,11 +267,12 @@ static int port_others_wait(double now)
 {
 	if (port_others.step == PORT_OTHERS_THERE)
 	{
-		port_others.step = PORT_OTHERS_DONE;
-		if (!port_room_session() || port_room_machines() < 2)
-			return 0;
-		port_others.step = PORT_OTHERS_TOLD;
+		/* (port_window_others_told reads the step on another thread: DONE only where it is) */
+		const int there = port_room_session() && port_room_machines() >= 2;
 		port_others.since = now;
+		__atomic_store_n(&port_others.step, there ? PORT_OTHERS_TOLD : PORT_OTHERS_DONE, __ATOMIC_RELEASE);
+		if (!there)
+			return 0;
 		port_room_leave(0);
 	}
 	if (port_others.step == PORT_OTHERS_TOLD)
@@ -256,7 +281,7 @@ static int port_others_wait(double now)
 		{
 			fputs("port window: the session with the other machines did not end: they were perhaps not told\n", stderr);
 			fflush(stderr);
-			port_others.step = PORT_OTHERS_DONE;
+			__atomic_store_n(&port_others.step, PORT_OTHERS_DONE, __ATOMIC_RELEASE);
 		}
 		else if (!port_room_session())
 		{
@@ -265,7 +290,7 @@ static int port_others_wait(double now)
 		}
 	}
 	if (port_others.step == PORT_OTHERS_LEFT && now - port_others.since >= PORT_ROOM_TOLD)
-		port_others.step = PORT_OTHERS_DONE;
+		__atomic_store_n(&port_others.step, PORT_OTHERS_DONE, __ATOMIC_RELEASE);
 	return port_others.step != PORT_OTHERS_DONE;
 }
 
@@ -316,7 +341,9 @@ static void port_room_start(void)
 		port_room.driver(PORT_WINDOW_ROOM_HOLD, port_room.held);
 }
 
-/* the others told, the last word, then the end the window's close gives */
+/* Ends the game when the addresses run short. It tells the other machines first and
+   returns while that takes time, so port_window_room_step calls it again at each frame.
+   Then it says the last words to the player and closes the window */
 static void port_room_end(double now)
 {
 	port_room.ending = 1;
@@ -345,11 +372,12 @@ int port_window_close_waits(double now)
 {
 	const char *setting = getenv("HALO2_PORT_WINDOW_CLOSE"), *said;
 	/* Until the next frame handles the first close, allow the full leave
-	   timeout for a stalled driver. After that, ignore only duplicate
-	   close events within PORT_CLOSE_AGAIN of the first. */
+	   timeout for a stalled driver. After that, or while the game waits for
+	   a disk that is away and may never make another frame, ignore only
+	   duplicate close events within PORT_CLOSE_AGAIN of the first. */
 	if (port_window_closing())
-		return now - port_close.at <
-			(port_window_closing() == PORT_WINDOW_CLOSING_ASKED ? PORT_CLOSE_LEAVE : PORT_CLOSE_AGAIN);
+		return now - port_close.at < (port_window_closing() == PORT_WINDOW_CLOSING_ASKED && !port_host_disk_away() ?
+			PORT_CLOSE_LEAVE : PORT_CLOSE_AGAIN);
 	if (setting && strcmp(setting, "now") == 0)
 		return 0;
 	if (port_room_state() == PORT_ROOM_CAMPAIGN)
@@ -369,7 +397,19 @@ int port_window_close_waits(double now)
 	return 1;
 }
 
-/* the close on its way, a frame at a time: 1 while there is one */
+/* A campaign level is not left here, since a save can take longer than the system waits. */
+int PORT_WINDOW_CALL port_window_others_told(void)
+{
+	const char *setting = getenv("HALO2_PORT_WINDOW_CLOSE");
+	if (!__atomic_load_n(&port_system_ends, __ATOMIC_ACQUIRE) && (!port_room.ready || port_window_closing() ||
+		(setting && !strcmp(setting, "now")) || !port_room_session() || port_room_machines() < 2))
+		return 1;
+	__atomic_store_n(&port_system_ends, 1, __ATOMIC_RELEASE);
+	return __atomic_load_n(&port_others.step, __ATOMIC_ACQUIRE) == PORT_OTHERS_DONE;
+}
+
+/* Advances the player's close by one frame. Returns 1 if it handles a pending
+   close, even when it ends the run on this frame. Returns 0 if no close is pending. */
 static int port_close_step(double now)
 {
 	const int asked = port_window_closing(), level = port_room_state() == PORT_ROOM_CAMPAIGN;
@@ -394,12 +434,67 @@ static int port_close_step(double now)
 		now - port_close.menu_since >= PORT_ROOM_SAVED)
 	{
 		if (level)
-			fputs("port window: the level did not end: it closes without a save\n", stderr);
+			fputs("port window: the level did not end in time: it closes without waiting for a save\n", stderr);
 		port_window_end();
 	}
 	else if (!level && port_close.menu_since == 0)
 		port_close.menu_since = now;
 	return 1;
+}
+
+/* Returns whether the room for more addresses is gone. While it lasts, asks once a second whether a piece of the
+   size asked for still fits. After a refused allocation it counts as gone at once, with no such look. The first
+   time it is gone, gives the game what was held back and says so in the log. */
+static int port_room_is_short(double now, int refused)
+{
+	if (port_room.step != PORT_WINDOW_ROOM_ENOUGH)
+		return 1;
+	if (!refused && now - port_room.asked_at < 1.0)
+		return 0;
+	port_room.asked_at = now;
+	if (!refused && port_room_fits(port_room.fits))
+		return 0;
+	port_room_give(port_room.piece, port_room.held);
+	port_room.piece = NULL;
+	if (port_room.driver)
+		port_room.driver(PORT_WINDOW_ROOM_LET_GO, port_room.held);
+	__atomic_store_n(&port_room.refused, 0, __ATOMIC_RELEASE);
+	port_room.step = PORT_WINDOW_ROOM_SHORT;
+	port_room.since = now;
+	fprintf(stderr, "port window: room: %s; the %u MB held back are given to it, and the game is ended where nothing is "
+		"lost\n", refused ? "an allocation was refused" : "no free piece of addresses of the size asked for is left",
+		port_room.held);
+	fflush(stderr);
+	return 1;
+}
+
+/* Short of room in a solo campaign level: ask the game once to leave it and save.
+   The game tries to restore the selected checkpoint before saving. */
+static void port_room_leave_campaign(double now)
+{
+	if (!port_room.campaign)
+	{
+		port_room.campaign = 1;
+		port_room.since = now;
+		port_room_requests[PORT_ROOM_QUIT] = 1;
+	}
+	else if (now - port_room.since > PORT_ROOM_LEAVE)
+	{
+		port_room.campaign = 0; /* the level is still running. The save may have finished. */
+		port_room_end(now);
+	}
+}
+
+/* Short of room in a game with other players: end it on any reported allocation failure, even one that
+   triggers the release of the reserve on this frame. Otherwise let play continue while the smaller block
+   still fits. Check once a second. */
+static void port_room_watch_shared(double now, int refused)
+{
+	if (!refused && now - port_room.asked_at < 1.0)
+		return;
+	port_room.asked_at = now;
+	if (refused || !port_room_fits(port_room.fits / 4 + 1))
+		port_room_end(now);
 }
 
 /* Advance a pending close first. Otherwise check the available address
@@ -411,6 +506,11 @@ void port_window_room_step(double now)
 	now = port_room_time(now);
 	if (!port_room.ready)
 		port_room_start();
+	if (__atomic_load_n(&port_system_ends, __ATOMIC_ACQUIRE))
+	{
+		port_others_wait(now);
+		return;
+	}
 	if (port_room.step == PORT_WINDOW_ROOM_ENDED || port_close_step(now) || port_room.off)
 		return;
 	if (port_room.ending)
@@ -419,55 +519,16 @@ void port_window_room_step(double now)
 		return;
 	}
 	refused = __atomic_load_n(&port_room.refused, __ATOMIC_ACQUIRE);
+	if (!port_room_is_short(now, refused))
+		return;
 	state = port_room_state();
-	if (port_room.step == PORT_WINDOW_ROOM_ENOUGH)
-	{
-		if (!refused && now - port_room.asked_at < 1.0)
-			return;
-		port_room.asked_at = now;
-		if (!refused && port_room_fits(port_room.fits))
-			return;
-		port_room_give(port_room.piece, port_room.held);
-		port_room.piece = NULL;
-		if (port_room.driver)
-			port_room.driver(PORT_WINDOW_ROOM_LET_GO, port_room.held);
-		__atomic_store_n(&port_room.refused, 0, __ATOMIC_RELEASE);
-		port_room.step = PORT_WINDOW_ROOM_SHORT;
-		port_room.since = now;
-		fprintf(stderr, "port window: room: %s; the %u MB held back are given to it, and the game is ended where nothing is "
-			"lost\n", refused ? "an allocation was refused" : "no free piece of addresses of the size asked for is left",
-			port_room.held);
-		fflush(stderr);
-	}
 	if (state == PORT_ROOM_CAMPAIGN)
-	{
-		if (!port_room.campaign)
-		{
-			port_room.campaign = 1;
-			port_room.since = now;
-			port_room_requests[PORT_ROOM_QUIT] = 1;
-		}
-		else if (now - port_room.since > PORT_ROOM_LEAVE)
-		{
-			port_room.campaign = 0; /* it did not leave: nothing was saved */
-			port_room_end(now);
-		}
-	}
+		port_room_leave_campaign(now);
 	else if (state == PORT_ROOM_SHARED)
-	{
-		/* End multiplayer on any reported allocation failure, even one
-		   that triggers the release of the reserve on this frame.
-		   Otherwise let play continue while the smaller block still
-		   fits. Check once a second. */
-		if (refused)
-			port_room_end(now);
-		else if (now - port_room.asked_at >= 1.0)
-		{
-			port_room.asked_at = now;
-			if (!port_room_fits(port_room.fits / 4 + 1))
-				port_room_end(now);
-		}
-	}
+		port_room_watch_shared(now, refused);
+	/* In the menus, start shutdown at once unless the game leaves a solo campaign
+	   to save it. In that case, wait PORT_ROOM_SAVED seconds in the menus before
+	   shutdown. The menu map loads after the save finishes. */
 	else if (!port_room.campaign)
 		port_room_end(now);
 	else if (port_room.menu_since == 0)

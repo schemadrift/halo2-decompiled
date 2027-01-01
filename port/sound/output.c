@@ -10,12 +10,14 @@
 #include <stdio.h>
 #include <string.h>
 
-/* The mixer's thread sets it, others may look whether there is one. */
+/* The thread that opens or closes the output sets it. Other threads may look whether there is one. */
 static const struct sound_sink *sink;
-/* The samples of a frame, 2 or 6. CHANNELS is what the setting says, and only
-   the mixer's thread sets it. 0 leaves it to the host, whose answer is in
-   DETECTED. The two are apart since a host that was given up on may still
-   answer later: that must not change a device or a file opened since. */
+/* CHANNELS fixes the number of samples per frame at 2 or 6, or leaves
+   the choice to the host when it is 0. Only the thread that opens the output sets it.
+   With automatic detection, the mixer fixes it at 2 for a wave file,
+   for no output or when it stops waiting for the host.
+   DETECTED holds the host's answer separately. A late answer must
+   never change the channel count of a device or file opened since. */
 static unsigned channels = 2;
 static unsigned detected = 2;
 
@@ -46,9 +48,9 @@ unsigned sound_output_channels(void)
 void sound_fold_down(int16_t *pair, const int16_t *six, unsigned frames)
 {
     enum { surround = 181, half = 128, whole = 256 }; /* 0.707, 0.5 and 1 */
-    for (unsigned i = 0; i < frames; ++i, six += sound_output_most)
+    for (unsigned i = 0; i < frames; ++i, six += sound_output_most_channels)
         for (unsigned side = 0; side < 2; ++side) {
-            long others = (six[speaker_centre] + (long)six[speaker_rear_left + side]) * surround + six[speaker_low] * half;
+            long others = (six[speaker_center] + (long)six[speaker_rear_left + side]) * surround + six[speaker_low] * half;
             long sum = six[speaker_front_left + side] + others / whole;
             *pair++ = (int16_t)(sum > 32767 ? 32767 : sum < -32768 ? -32768 : sum);
         }
@@ -102,11 +104,11 @@ extern unsigned sound_pulse_speakers(void) __attribute__((weak));
 extern unsigned sound_alsa_speakers(void) __attribute__((weak));
 static const struct output_entry outputs[] = {
     {"pulse", &sound_pulse_host, sound_pulse_open, sound_pulse_speakers,
-     "sound: PulseAudio unavailable, using silence. Set HALO2_PORT_SOUND_OUTPUT to auto, and install its 32-bit library: "
-     "check-pc.sh names the package\n"},
+     "sound: PulseAudio unavailable, using silence. Set HALO2_PORT_SOUND_OUTPUT to auto or install the version of "
+     "libpulse.so.0 that matches this build of the game.\n"},
     {"alsa", &sound_alsa_host, sound_alsa_open, sound_alsa_speakers,
-     "sound: ALSA unavailable, using silence. Set HALO2_PORT_SOUND_OUTPUT to auto, and install its 32-bit library: "
-     "check-pc.sh names the package\n"},
+     "sound: ALSA unavailable, using silence. Set HALO2_PORT_SOUND_OUTPUT to auto or install the version of "
+     "libasound.so.2 that matches this build of the game.\n"},
 };
 #endif
 
@@ -130,7 +132,7 @@ static void tell_choice(const char *choice)
 {
     static const char *told;
     if (!told || strcmp(told, choice))
-        fprintf(stderr, "sound: auto output: %s\n", strcmp(choice, "silence") ? choice :
+        sound_tell_where("sound: auto output: %s\n", strcmp(choice, "silence") ? choice :
             "silence, as no way to the speakers opened: check-pc, beside the program, says what is missing");
     told = choice;
 }
@@ -141,11 +143,12 @@ static unsigned ask_speakers(const struct output_entry *output)
     return output->speakers ? output->speakers() : 0;
 }
 
-/* Returns true if the speaker query times out and reports the timeout
-   once per process. The connection may still be starting. When auto has
-   other outputs to try, it checks first because opening a silent server
-   can hold up the search for the others. */
-static int turn_from(const struct output_entry *output, unsigned speakers)
+/* Returns true if SPEAKERS, the answer of the speaker query, says that the
+   query timed out. Reports the timeout once per process. The connection may
+   still be starting. When auto has other outputs to try, this check comes
+   before the open, because opening a silent server can hold up the search
+   for the others. */
+static int server_is_silent(const struct output_entry *output, unsigned speakers)
 {
     static int told;
     if (speakers != sound_host_silent)
@@ -163,7 +166,8 @@ static int open_any(void)
 {
     for (unsigned i = 0; i < output_count; ++i) {
         const struct output_entry *output = &outputs[i];
-        if (!output->open || (output_count > 1 && turn_from(output, ask_speakers(output))) || output->open() <= 0)
+        if (!output->open || (output_count > 1 && server_is_silent(output, ask_speakers(output))) ||
+            output->open() <= 0)
             continue;
         sound_host_change(output->host, output->open);
         return 1;
@@ -182,13 +186,13 @@ static const struct sound_sink *opened;
      Use six channels if it reports six speakers and two otherwise.
      When auto has several outputs to try, ask even with a fixed channel
      count so a server that fails to answer can be skipped.
-   - If a library is available but no device opens, the queue starts and
+   - If no device opens but an output can try again, the queue starts and
      waits for a host. The card or server may be absent, the server may
      fail to answer, or another program may have the card. The queue keeps
      the requested channel count or uses stereo for automatic detection.
-     It starts with the requested output or, for auto, the first available
-     library. Auto then takes the first output that opens.
-   - No library: nothing is opened, and there is silence for the whole run. */
+     It starts with the requested output or, for auto, the first output
+     that can try again. Auto then takes the first output that opens.
+   - If no output opens or can try again, the device stays silent. */
 static void open_wanted(const char *wanted)
 {
     int automatic = !strcmp(wanted, "auto"), ask = !__atomic_load_n(&channels, __ATOMIC_RELAXED);
@@ -202,7 +206,7 @@ static void open_wanted(const char *wanted)
         if (!tried->open)
             continue;
         unsigned speakers = ask || (automatic && output_count > 1) ? ask_speakers(tried) : 0;
-        if (automatic && turn_from(tried, speakers)) {
+        if (automatic && server_is_silent(tried, speakers)) {
             waits = waits ? waits : tried;
             continue;
         }
@@ -233,9 +237,9 @@ static const struct sound_sink *open_host(const char *name)
     if (!sound_host_call(open_wanted, name, channels ? channels : 2, &later)) {
         if (!channels)
             __atomic_store_n(&channels, 2, __ATOMIC_RELAXED);
-        fputs(later ? "sound: no answer from the sound host yet, silence until it opens\n"
-                    : "sound: no answer from the sound host, using silence. Start the game again; if it stays "
-                      "silent, restart the PC\n", stderr);
+        sound_tell_where("%s", later ? "sound: no answer from the sound host yet, silence until it opens\n"
+                                     : "sound: no answer from the sound host, using silence. Start the game again; if it "
+                                       "stays silent, restart the PC\n");
         return later;
     }
     int automatic = !strcmp(name, "auto");
@@ -244,7 +248,7 @@ static const struct sound_sink *open_host(const char *name)
     else if (!tried)
         fprintf(stderr, "sound: no output named %s, using silence. HALO2_PORT_SOUND_OUTPUT takes " OUTPUT_NAMES "\n", name);
     else if (!opened)
-        fputs(tried->unavailable, stderr);
+        sound_tell_where("%s", tried->unavailable);
     if (opened && !channels)
         tell_speakers(tried->name);
     return opened;
@@ -277,7 +281,7 @@ int sound_output_active(void)
     return __atomic_load_n(&sink, __ATOMIC_RELAXED) != NULL;
 }
 
-/* Returns whether the mixer feeds a host output that plays on its own clock. */
+/* Returns whether the mixer feeds a host output, even while its queue waits for a device. */
 int sound_output_live(void)
 {
     const struct sound_sink *current = __atomic_load_n(&sink, __ATOMIC_RELAXED);
@@ -292,7 +296,7 @@ unsigned sound_output_behind(void)
 void sound_output_write(const int16_t *frames, unsigned count)
 {
     if (sink && !sink->write(frames, count)) {
-        fputs("sound: output stopped, using silence. Start the game again to have sound\n", stderr);
+        sound_tell_where("sound: output stopped, using silence. Start the game again to have sound\n");
         sound_output_close();
     }
 }

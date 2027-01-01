@@ -1,7 +1,9 @@
-// The looks of a part of a model, such as the helmets that a character can wear. The game chooses one of them at
-// random for each new object, among 32 at most.
+// Tests how the game chooses a look for a part of a model when it creates an object.
+// The part can be the helmet that a character wears.
+// For a visible part without variant choices, the random draw uses the first 32 looks that allow a random choice.
+// A single choice needs no draw.
 
-#include "../../../src/render_model_nodes_and_permutations.cpp"
+#include "../../../src/objects/render_model_nodes_and_permutations.cpp"
 #include "../network_limits/limits.h"
 
 enum { ROOM = k_permutation_choice_limit, FIRST_ELIGIBLE = 3, FAR_MORE = 2000, SEED_LIMIT = 400, SPREAD = 1000003 };
@@ -55,6 +57,7 @@ static void port_test(void)
 		draws_match = draws_match && look == wanted && seeds.deterministic_seed == port_seed;
 		chose_last = chose_last || look == FIRST_ELIGIBLE + ROOM - 1;
 	}
+	/* Check each choice and its seed against the draw. Only the last eligible look must occur. */
 	limit_check(draws_match && chose_last, "each of 32 is chosen by the random number");
 	limit_check(told == 0, "nothing is said");
 

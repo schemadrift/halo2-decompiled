@@ -1,14 +1,18 @@
-"""Test game_build's linker diagnostics and handling of failed SDK commands.
+"""Test game_build's linker diagnostics, failed SDK commands and stub coverage.
 
-Run pytest tests/test_game_build.py. The tests replace sdk_tools.run_once
-so they can check failures and timeouts without running the linker.
+Run pytest tests/test_game_build.py. The command tests replace sdk_tools.run_once
+to simulate failures and timeouts. The last test checks the game's sources for
+a PORT_ONLY definition matching each CONSOLE_ONLY definition in src/stubs.
 """
+import re
 import subprocess
+from pathlib import Path
 
 import pytest
 
 import game_build
 import sdk_tools
+import source_tree
 from game_build import unresolved
 
 LINK = '''object_surface_lighting.obj : error LNK2001: unresolved external symbol "void __fastcall depth_range_apply_parameters(void)" (?depth_range_apply_parameters@@YIXXZ)
@@ -52,3 +56,17 @@ def test_tool_propagates_timeout_without_retrying(tmp_path, monkeypatch):
     with pytest.raises(subprocess.TimeoutExpired):
         game_build.tool('Link.Exe', [], str(tmp_path))
     assert len(calls) == 1
+
+
+def test_the_whole_game_build_finds_what_the_stand_ins_hide_from_it():
+    """Check that each CONSOLE_ONLY definition in src/stubs has a PORT_ONLY definition in the game.
+
+    The whole-game build defines GAME_BUILD and skips the CONSOLE_ONLY definitions.
+    A missing replacement can leave an unresolved symbol even when individual functions match.
+    """
+    source = Path(game_build.ROOT, 'src')
+    hidden = [name for path in sorted(source.glob('stubs/*.cpp'))
+              for name in re.findall(r'^CONSOLE_ONLY\([^=\n]*?(\w+)\s*=', path.read_text(encoding='utf-8'), re.M)]
+    assert hidden, 'src/stubs hides nothing any more: this test can go'
+    game = '\n'.join(Path(game_build.ROOT, path).read_text(encoding='utf-8') for path in source_tree.sources())
+    assert [name for name in hidden if not re.search(rf'PORT_ONLY\([^=\n]*\b{name}\s*=', game)] == []
