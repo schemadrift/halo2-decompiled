@@ -109,6 +109,9 @@ for a switch that starts off.
    The Python reader expects each call on its own line, in ASCII, starting in column one.
    The `ROW` supplies both the file comment and the guide text. `GROUP_VARIABLES` is for the environment alone.
 2. Add the name without `HALO2_PORT_` to the space-separated list in `PLAYERS` in [settings_test.py](settings_test.py).
+   The Windows settings window makes a label and help text from the name and `ROW`.
+   To customize them, add an entry to `known[]` in [windows/settings_pages.c](windows/settings_pages.c)
+   and run `python3 port/small_tests.py settings_pages`.
 3. Include [host_settings.h](host_settings.h) where the choice takes effect. See
    `port_setting_on("HALO2_PORT_WIDESCREEN")` in [console.c](console.c). Only `1` turns it on.
    The reader supplies the default. The table never sets it for you.
@@ -133,6 +136,7 @@ The commands:
     python3 port/runtime/arm_test.py             # 32-bit ARM Linux in an emulator (see compat/not_x86)
     python3 port/runtime/settings_test.py        # the table, code, guide and Python and shell readers
     python3 -B port/runtime/save_order_test.py   # two campaign saves, a delete and interruptions on 64-bit Linux
+    python3 -B port/runtime/save_renames_order_test.py  # two players' new names and deletes on a failing disk, the same
     python3 port/runtime/settings_window_test.py # the settings window, under Wine
     python3 port/runtime/unset_values_test.py    # a variable that is read before anything set it; a minute or two
     python3 port/runtime/linux/test.py           # play.sh, check-pc.sh and make-report.sh on made-up PCs
@@ -178,9 +182,9 @@ For `pc_check_test.py` check for `0 not checked`.
 | `gamepad_test.cpp`, `gamepad_map_test.cpp`, `gamepad_twice_test.cpp` | stand-in Linux devices, maps and a pad that a program shows twice |
 | `gamepad_ports_test.cpp` | Linux: the port each gamepad gets, at first and when it comes back, and how the search goes through the devices |
 | `gamepad_halves_test.cpp` | Linux: a gamepad in two halves: each button and stick, one half alone, one that goes and comes back, two players' halves back in another order |
-| `gamepad_kinds_test.cpp` | Linux: every button, stick and trigger of thirteen kinds of pad, most with numbers of their own, some with a line in a made-up window library; a pad that has not spoken yet; a keyboard that claims a pad's button |
+| `gamepad_kinds_test.cpp` | Linux: the buttons, sticks and triggers listed for the first `PLUGGED` pads in `g_kinds`, most with numbers of their own, some with a line in a made-up window library; a pad that has not spoken yet; a keyboard that claims a pad's button |
 | `gamepad_windows_test.cpp` | stand-ins for the Windows library, joystick maps, pads of other makers and a wheel, and the reports of PlayStation pads, their adapter, the Switch Pro Controller and the Joy-Con: start and lamps, ports and pairs of pads that are there from the start, two halves as one gamepad, silent, busy and duplicate pads, stick and trigger ranges, and stopping the motors. The test advances its own clock for timed presses, searches and retries (`test_clock.h`). Its parts are the `gamepad_windows_test_*.h` beside it |
-| `gamepad_range_test.cpp` | Linux: five kinds of pad over the whole range of their sticks and triggers, through the game's own dead zone and stick shaping, held against the console's pad; round sticks at their edge in every direction |
+| `gamepad_range_test.cpp` | Linux: the pads in `g_kinds` from end to end of their sticks and triggers, sampling every seventh value on the wider stick ranges, through the game's own dead zone and stick shaping, held against the console's pad; round sticks at their edge in every direction |
 | `gamepad_script_test.cpp` | the scripted gamepad, on a clock that the test moves on (`test_clock.h`) |
 | `sse_fixup_test.cpp`, `linux/sse_refused_test.c` | every form of an aligned move, every packed instruction against the processor's own; a stack overflow; a system that refuses the calls the fix-up reads and writes memory with |
 | `linux/program_end_test.c` | the program's own interrupt, and an end that never finishes |

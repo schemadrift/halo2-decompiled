@@ -24,8 +24,8 @@ an edge therefore draw each pixel along it once.
 from the same end of an edge, so that triangles that share an edge still meet along it:
 
 - *the near plane*, for draws that use w as depth. The triangle is cut at the
-  near plane. The pixel test uses 1023/1024 of that plane's distance from the
-  eye, since rounding can put a pixel on the cut just short of the plane;
+  near plane. With valid clip planes the pixel test uses 1023/1024 of the near distance,
+  since rounding can put a pixel on the cut just short of the plane;
 - *the depth range*, for draws with the depth on z. Without this cut, casters behind a light
   are drawn through infinity and fill the shadow map. It is not made where the game asks to
   hold a depth at the range's end, as it does for the shadow of an object;
@@ -76,7 +76,10 @@ compressed blocks, cube maps, volumes, the depth buffer and the shadow maps read
 textures, and pairs of signed bytes for the water. The color sign selects which
 channels to read as signed bytes (`port_sampler_setup_format`). For each selected channel
 the device divides the signed byte by 127.5, as public tests on the console's
-hardware show. A missing channel has byte value 255, so it gives -1/127.5.
+hardware show. Reading the result as a color, directly or negated,
+[matches a console's picture](https://github.com/abaire/nxdk_pgraph_tests_golden_results/tree/main/results/Texture_signed_component_tests)
+in `NegativeEncoding`. Adding a half and filtering the texels can give different
+bytes on the console. A missing channel has byte value 255, so it gives -1/127.5.
 Depth textures ignore the color sign. The game sets it for the two channels
 of the water's ripples and for the compressed texture that takes their place
 while a level loads and the picture is still black. A texture of the wrong kind for a stage's mode is
@@ -151,11 +154,25 @@ are drawn whole there. The port puts the pattern on them too.
 ## The visibility tests
 
 The game asks how many pixels of a small draw pass their tests, for the brightness
-of its lens flares and for whether its water is drawn at all, and reads the answer
-two frames later. The software path counts as it draws. Vulkan puts a query
+of its lens flares and for whether its water is drawn at all, and normally checks the answer
+two frames later. A pending test can give an older result. The software path counts as it draws. Vulkan puts a query
 round the draw if the card can give an exact count. Otherwise the software path
 draws it. A read normally waits only for that test's work to finish.
 [When frames are skipped](measuring.md#one-frame-in-n-drawn) the answer may be an earlier count.
+
+Only pixels inside the target and its clip rectangle that pass the draw's
+tests count. A transparent pixel counts even if the blend leaves the picture
+unchanged. Turning on the alpha test can keep it out. This
+[matches a console's picture](https://github.com/abaire/nxdk_pgraph_tests_golden_results/tree/main/results/ZPass_pixel_count).
+The 32 by 32 sprite has two opaque quarters. All 1,024 pixels write depth
+until the test asks for alpha above 127, when only those 512 do.
+[The port's test](../pixel_test_depth.h) checks the counts with writes off.
+
+The water's test also replaces the stencil byte. With the stencil test enabled,
+replacement on a pass works even with the depth test off. This
+[matches a console's picture](https://github.com/abaire/nxdk_pgraph_tests_golden_results/tree/main/results/Stencil)
+in all four `REPLACE` cases. Those pictures show the byte and the result
+of testing it again, not a visibility count.
 
 ## Choices the game's code does not settle
 
@@ -169,28 +186,49 @@ Both paths follow the same choice.
   The rectangle's width is the rounded width times `(long + short / 2) / length`,
   where `length` is the distance along the line. The device uses a width of one pixel
   for an unset state, a negative width or NaN.
-  A pixel center on the right edge counts and one on the left does not. The top edge counts as usual. This matches public pictures
-  of the console's lines but for one or two pixels in a thousand.
+  A pixel center on the right edge counts and one on the left does not. The top edge counts as usual.
+  This [matches a console's picture](https://github.com/abaire/nxdk_pgraph_tests_golden_results/tree/main/results/ZPass_pixel_count)
+  for the horizontal lines. With smoothing off, the short vertical and slanting
+  lines at quarter-pixel offsets differ at some edges.
 - A point with a nonpositive size or NaN disappears. Otherwise it is a square at most
   63.875 pixels wide. For a square wider than one
   pixel, a pixel center on any edge counts. Otherwise only the top and left
-  edges count (`port_point_triangles`), as on the console.
-- A color halfway between two byte values rounds down.
+  edges count (`port_point_triangles`). For positive sizes at a whole pixel's
+  corner this [matches a console's picture](https://github.com/abaire/nxdk_pgraph_tests_golden_results/tree/main/results/ZPass_pixel_count)
+  in the `PointSizeVS` tests.
+- A color halfway between two byte values rounds down when written to the
+  target. A [filtered texture](https://github.com/abaire/nxdk_pgraph_tests_golden_results/tree/main/results/Texture_filter)
+  can differ even when the pixel program just copies the color. Halfway
+  between texels with bytes 0 and 1, the console gives 1 and the port gives 0.
+  The horizontal ramps on the console fit a weight rounded down to a multiple
+  of 1/256 and a filtered byte rounded to nearest with ties up. The port
+  keeps the fractions through the filter.
 - The depth offset is the offset plus the slope times the depth's largest
   change across a pixel, in steps of the depth word; on w the offset alone.
+  On z the difference between paired squares for whole steps of offset
+  [matches a console's picture](https://github.com/abaire/nxdk_pgraph_tests_golden_results/tree/main/results/Polygon_offset_slope)
+  in the slope sweep. The depth words themselves can differ. The port adds
+  half a step before conversion. Dropping the fraction instead fits both
+  sweeps and the [flat squares](https://github.com/abaire/nxdk_pgraph_tests_golden_results/tree/main/results/Screen_z_precision)
+  but misses depths in the
+  [sloping planes](https://github.com/abaire/nxdk_pgraph_tests_golden_results/tree/main/results/W_buffering).
 - `shadow_map_states_begin` sets the multisample mode to 2 (four samples per
   pixel) when `g_render_shadow_multisample_enabled` is on, as it is by default.
   Otherwise it sets 0. The setting affects only the back buffer. The light's
   depth map is already the target, so it gets one sample per texel either way.
 - The flicker filter and the soft display filter the game sets are taken for the
   television signal's, not the picture's: they are kept and not drawn.
-- Frame buffers of an old size live until the device goes or a buffer of that
-  size is made again, as the game keeps views of them.
+- On reset the device tracks up to eight old frame buffer blocks for the game's views.
+  It frees one matching block when making a buffer of that size and all saved blocks at release.
 - `D3DResource_IsBusy` waits for the resource's memory and returns false.
   Each fence gets the next number. A callback between draws runs on the
   calling thread after the [wait for earlier draws](device.md#a-frames-way-to-the-screen).
+  The app can skip it at shutdown or if it cannot allocate a stack.
 - Visibility test indices run from 0 to 2,047. The device refuses 2,048 and above.
 - A shadow map's compare gives 1, lit, where nothing stands before the place.
+  The chip's numbers name the two depths the other way round from the game's: the game's
+  "greater" is the chip's "less". Read that way, all but 59 of 1.26 million pixels
+  [match a console's pictures](https://github.com/abaire/nxdk_pgraph_tests_golden_results/tree/main/results/Texture_shadow_comparator).
 - The vector a dot-product mode reads from an earlier stage's texel is taken as
   the same at the pixel's neighbors when the texture's size is chosen
   (`graphics_lod.h`).
@@ -199,14 +237,23 @@ Both paths follow the same choice.
   adds the result to the texture coordinates. Public tests on the console's
   hardware give each byte as a signed number divided by 128, always signed.
   The port treats a byte as signed only when the color sign selects it, and
-  the game sets that sign for every such pair. The matrix suggests that the
+  the game sets that sign for every such pair. For a point sample with
+  that sign the displacement [matches a console's picture](https://github.com/abaire/nxdk_pgraph_tests_golden_results/tree/main/results/Texture_signed_component_tests)
+  in `BumpEnvDecode`. The matrix suggests that the
   water uses this mode, but the game's code does not prove it.
-- The depth clip control's value 0x10 holds a depth outside the range at the range's end. With
-  the depth on w it does so past the far plane alone, since the triangles are cut at the near
-  plane. 0, 1 and 0x11 leave such a pixel out. The sky needs 0x10: its model lies far past the
-  far plane.
-- If a texture coordinate is infinite or NaN at any corner, `port_fix_stage_coordinates`
-  replaces that component at all three corners. It uses a position far before
+- The depth clip control's value 0x10 keeps pixels outside the z range.
+  With depth on w it removes the far cut but leaves the near cut in place.
+  Either way, the stored depth stops at the ends of the 24-bit range.
+  Values 0, 1 and 0x11 keep the cuts. The sky needs 0x10 because its model
+  lies far past the far plane.
+  On z, keeping pixels past the far plane with 0x10 and cutting them with 0
+  [matches a console's picture](https://github.com/abaire/nxdk_pgraph_tests_golden_results/tree/main/results/Depth_Clamp)
+  in `huge_z_vertex`. That test shows which pixels survive, not their stored depths.
+- For an enabled sampler, if a texture coordinate is infinite or NaN at any corner,
+  `port_fix_stage_coordinates` replaces that component at all three corners. It uses a position far before
   the first texel, or 1 if the bad component is the divisor. The texture's
   address mode then applies as usual. For an object's shadow the white border
   keeps the floor underneath from turning black.
+  Reading the border color outside a flat texture
+  [matches a console's picture](https://github.com/abaire/nxdk_pgraph_tests_golden_results/tree/main/results/Texture_border)
+  in the outer squares of the 2D test. Its coordinates are finite.

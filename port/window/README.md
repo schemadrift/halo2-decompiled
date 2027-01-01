@@ -8,7 +8,8 @@ and [the Android defaults](../docs/settings.md#on-android).
 
 ## How it works
 
-**A frame's way.** On a desktop the first frame at `port_window_present_frame` opens the window and plugs in its gamepad.
+**A frame's way.** On a desktop the first valid frame at `port_window_present_frame` opens the window if asked.
+The keyboard and mouse get a gamepad unless a [script leaves no port free](docs/scripts_and_counts.md#a-gamepad-script-beside-the-window).
 The *backend* fits each frame to the window using SDL on Linux and the Mac or the system calls on Windows.
 Android supplies its own gamepads and can show a frame with a brightness curve or take it straight from Vulkan.
 
@@ -42,7 +43,7 @@ right stick, unless the player asks for [aiming with the mouse itself](docs/mous
 | `window_test.cpp`, `window_test_windows.c` | the two test programs, for Linux and for Windows: what each of their modes needs; the modes are in the parts `window_test_*.h` and `window_test_windows_*.h`, one subject each |
 | `window_test_library.c`, `window_test_system.c`, `window_test_room.c`, `window_test_lost.c`, `window_test_vulkan.c` | made-up surroundings: the library and the clock; Windows; the game and its addresses; a renderer that fails; a Vulkan loader |
 | `window_test_walk.c`, `window_test_library_walk.c` | random walks over the two backends |
-| `window_test_map.c`, `window_test_aim.cpp` | a player's lines under `window_map.c` alone; one player's made-up records under `mouse_look.cpp` |
+| `window_test_map.c`, `window_test_aim.cpp` | The map tests check how `window_map.c` reads a player's key map. The aim tests run `mouse_look.cpp` with one player or two local players on different controllers. |
 | `window_test_calls.c`, `window_test_clock.h`, `window_events_test.c` | advance the test clock, count clock reads and lock takings, and check event counts and timings |
 
 `port/link.py` takes the `.c` and `.cpp` files directly in this folder except `*_test.*` and `*_test_*.*`.
@@ -59,7 +60,7 @@ every 50 ms and returns 0 on other threads.
 
 | Call | What it does |
 | --- | --- |
-| `port_window_present(pixels, width, height, pitch, format)` | shows one frame (rows top first; format 0x12 or 0x1e, 32-bit blue, green, red and a byte that is not a color) and takes the window's events; 1 when it was shown |
+| `port_window_present(pixels, width, height, pitch, format)` | shows one frame (rows top first; format 0x12 or 0x1e, 32-bit blue, green, red and a byte that is not a color) and takes the window's events; 1 if the last attempt to show it succeeded |
 | `port_window_wanted()` | 1 while a window is asked for and has neither failed nor been closed: a device that must copy the picture for it can leave that out otherwise |
 | `port_window_answer()` | 1 when the window checked for events within a long frame |
 | `port_window_mouse_aims(port)`, `port_window_mouse_turn(controller, zoomed, right, down)` | `mouse_look.cpp` checks who aims directly and reports zoom for both mouse modes. Direct aim gives the turn between reads in radians, once |
@@ -114,7 +115,7 @@ Here are some of the modes. Without the 32-bit window library the modes that nee
 
 | Mode | What it checks |
 | --- | --- |
-| `off`, `no-library`, `no-display` | no window wanted, or none to have: nothing loaded, one line, the run goes on, the state file's words, and calls that cost nothing |
+| `off`, `no-library`, `no-display` | no window wanted (no line or state file), or none to have (one line and the reason in the state file), the run goes on, and calls that cost nothing |
 | `frames`, `identical`, `resize`, `renderer`, `filter`, `lost` | every pixel of what is drawn, against the rule worked out again: both formats, scales 1 to 4, the player's sizes with bars, both ways to draw, each filter, a renderer that fails |
 | `fullscreen`, `scale` | the full-screen keys and settings, the way back; the scale `auto` chooses |
 | `input`, `late-input`, `map`, `changes`, `walk` | keys, buttons, motion, wheel and focus as the game reads them; taps, play and menu maps, changes and the walk key |

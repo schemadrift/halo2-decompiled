@@ -22,8 +22,9 @@ Or follow [a shot and a scripted line](port/sound/README.md#how-it-works) from t
 
 This is a software preservation project, made by analysing the retail
 executable. Every recreated function is checked against that executable: built
-with the period-correct compiler, it must produce exactly the same bytes. That
-check is what makes the source a faithful record of the original.
+with the period-correct compiler, it must produce exactly the same bytes.
+For addresses the linker fills in, the checker [compares the targets
+separately](docs/DECOMPILING.md#what-a-match-means) when it can identify them.
 
 The last and hardest stretch was carried by
 [@andrewnakas](https://github.com/andrewnakas):
@@ -41,8 +42,8 @@ everyone who did it.
   builds the game from this source for Windows, Linux, the Mac and Android, and
   puts native code in the place of the console's libraries (the Xbox SDK's, the
   movie player and so on, which are [a project of their own](https://github.com/andrewnakas/halo2-xbox-libs)). See [what works on each system](docs/TRACKER.md#the-port) for
-  campaign, split screen, system link and films. [Five settings](port/README.md#how-it-differs-from-the-original-and-why)
-  change the game itself, and each is off until you ask.
+  campaign, split screen, system link and films. [Five groups of settings](port/README.md#how-it-differs-from-the-original-and-why)
+  change the game itself. All five are off by default.
 - **It is for you to build on.** Better graphics, new platforms, mods, online
   play, tools, research: all of that belongs in projects of your own. Fork the
   repository, take what you need under the [license](#license), and tell us
@@ -276,7 +277,7 @@ Matching is done. What goes on is making it all easy to read, and the port:
 | | Where it stands |
 | --- | --- |
 | The game's source, easy to read | Review and corrections are complete for 3,751 of 3,762 files. The [marks table](docs/TRACKER.md#how-a-file-is-marked) covers 3,751 files. Of those, 3,374 (90%) earned full marks from the first reader. The average was 4.81 out of 5. |
-| The port's code, easy to read | Review and corrections are complete for 2,160 of 2,164 files: two strict readers went through each, and every remark that holds is mended. The other four wait for the contributor who looks after that part. The [tracker](docs/TRACKER.md#how-a-file-is-marked) also has the marks from before the corrections. |
+| The port's code, easy to read | Review and corrections are complete for 2,179 of 2,183 files: two strict readers went through each, and every remark that holds is mended. The other four wait for the contributor who looks after that part. The [tracker](docs/TRACKER.md#how-a-file-is-marked) also has the marks from before the corrections. |
 | The port, playable | The campaign has been played to its end on Windows and on Android. Split screen and map packs work on Windows, Linux, Android and the Mac. System link works on Windows and Linux, and between two copies on one Mac. On Android it is in too, off at the start, and waits for its first two real phones. [What works where](docs/TRACKER.md#the-port) |
 
 **Full marks is a high bar:** a strict reader who has never seen the project
@@ -446,6 +447,9 @@ The steps here set up the comparison with the original Xbox executable.
    A clean build can compile several sources at once with
    `python tools/check.py --jobs 4`. To check selected addresses against the
    same full image, use e.g. `python tools/check.py --jobs 4 0x1a8080`.
+   Use the hex address in the `// @retail` comment above the [function definition](src/ai/behaviors/actor_behavior.cpp).
+   Read `MATCH`, `DIFF` or `MISSING` beside that address because the three
+   `matched` totals include functions you did not recheck.
    Ordinary checks compile one source at a time by default. The link still
    runs once, in the same order. Extra workers help when several sources
    need compiling. Reduce the count if memory is tight.
@@ -453,8 +457,10 @@ The steps here set up the comparison with the original Xbox executable.
    waits for outstanding SDK writers and rebuilds unfinished outputs.
    Use a local filesystem for the checkout and build outputs. Recovery
    relies on OS file locks that survive the process that started the build.
-   Use separate checkouts for simultaneous checking or permutation runs:
-   each check updates the checkout's reports and function inventory.
+   Use separate checkouts for simultaneous checking or permutation runs.
+   Plain checks update `config/functions.csv` and `build/report.json` even
+   when you select addresses. [`--fast`](docs/DECOMPILING.md#the-fast-check)
+   replaces `build/report-fast.json` and leaves the inventory and main report alone.
 6. To check an edit, follow [Working](CONTRIBUTING.md#working) from the first full check
    through the comparison of the two reports.
 
@@ -477,7 +483,7 @@ who don't.
 | --- | --- | --- |
 | Matching | done: every function of the game and of the physics library, and the library code [in its own project](https://github.com/andrewnakas/halo2-xbox-libs) | nothing |
 | Readable source | 3,751 of 3,762 files [are finished](docs/TRACKER.md#when-a-file-is-finished) | fresh eyes: whatever still stops you. [The first reader's list](docs/tracker/open_files.tsv) shows where to look first |
-| Readable port | 2,160 of 2,164 files [are finished](docs/TRACKER.md#when-a-file-is-finished) | the same, and new code as it comes in |
+| Readable port | 2,179 of 2,183 files [are finished](docs/TRACKER.md#when-a-file-is-finished) | the same, and new code as it comes in |
 | The port itself | playable on four systems | system link on Android between real phones, and on two Macs; slow phones; untried hardware; a comparison with a real console |
 | The whole-game build | links and is measured | [5 functions and one starting value](docs/RECOMPILING.md#what-is-needed-now) |
 
@@ -920,6 +926,7 @@ These licensors grant it:
   [#2591](https://github.com/kirklandsig/halo2-decompiled/issues/2591), for all
   of their contributions. So far:
   - [ultragi-st](https://github.com/ultragi-st)
+  - [andrewnakas](https://github.com/andrewnakas)
 
 What was merged before the change to the GPL on 27 October 2026 is CC0 and needs
 no permission. The contributions of everybody else have the permission for the Xbox Development Kit
