@@ -1,9 +1,9 @@
 /* port/link/map_file.c: what a map file says of itself: its header, and the
    checksum of its contents.
 
-   The game asks the same of a map (cache_header_verify,
-   src/maps/map_tags_and_load_progress.cpp) and holds its copy of one to the
-   checksum in the header (_cache_copy_state_piece_copied in
+   We check the build and minimum length as well as cache_header_verify's
+   fields (src/maps/map_tags_and_load_progress.cpp). The game checks the
+   contents against the header's checksum (_cache_copy_state_piece_copied in
    src/maps/cache_copy_state_machine.cpp, checksum_buffer_mmx). */
 
 #ifdef _WIN32
@@ -115,8 +115,8 @@ static unsigned long seconds_now(void)
 }
 
 /* whether an open map's contents have the checksum its header names, as port_map_file_agrees answers; block has
-   PORT_MAP_BLOCK bytes */
-static int contents_agree(const struct port_disc_file *file, unsigned char *block, unsigned seconds)
+   PORT_MAP_BLOCK bytes. *unread is the place of the last read */
+static int contents_agree(const struct port_disc_file *file, unsigned char *block, unsigned seconds, long long *unread)
 {
 	long long done = PORT_MAP_HEADER;
 	unsigned long sum = 0, wanted, began = seconds_now();
@@ -130,6 +130,7 @@ static int contents_agree(const struct port_disc_file *file, unsigned char *bloc
 		if (seconds && seconds_now() - began > seconds)
 			return PORT_MAP_TOO_SLOW;
 		errno = 0;
+		*unread = done;
 		if (port_disc_read(file, done, block, part) != (long)part)
 			return -1;
 		sum = port_map_checksum(sum, block, part);
@@ -138,14 +139,18 @@ static int contents_agree(const struct port_disc_file *file, unsigned char *bloc
 	return sum == wanted;
 }
 
-int port_map_file_agrees(const char *path, unsigned seconds)
+int port_map_file_agrees(const char *path, unsigned seconds, long long *unread)
 {
+	long long place;
 	unsigned char *block = malloc(PORT_MAP_BLOCK);
 	struct port_disc_file file;
 	int answer = -1, error;
+	if (!unread)
+		unread = &place;
+	*unread = 0;
 	if (block && port_disc_open(path, &file) == 0)
 	{
-		answer = contents_agree(&file, block, seconds);
+		answer = contents_agree(&file, block, seconds, unread);
 		error = errno;
 		port_disc_close(&file);
 		errno = error;

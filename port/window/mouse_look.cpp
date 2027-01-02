@@ -1,14 +1,11 @@
-/* port/window/mouse_look.cpp: turning the view by an angle, with the mouse
-   itself (HALO2_PORT_WINDOW_MOUSE_AIM=1; docs/mouse_aim.md) or by tilting a phone
-   (HALO2_PORT_TILT_AIM; port/android/host/tilt.c), the half that knows the game.
-   window_player.c adds up the mouse's motion between two of the game's reads, and
-   port/compat/not_x86/app.c adds up the phone's. tilt.c reads and scales the phone's turn.
-   Here that becomes a part of the turn of the picture that
-   the read was for, under the game's own rules for when a player may turn.
+/* port/window/mouse_look.cpp: add angles from the mouse (docs/mouse_aim.md)
+   or the phone (port/android/host/tilt.c) under the game's rules.
+   port_touch_look adds a drag before aim assist. port_mouse_look adds
+   mouse motion and tilt after it. Each takes one pad read's turn.
 
-   The same call reports who has the buttons and, for a player who
-   binds actions, which buttons do them. Only this side sees game records.
-   The game calls port_mouse_aims and port_mouse_look (include/players/mouse_aim.h). */
+   port_mouse_look also reports who has the buttons and, for a player who
+   binds actions, which buttons do them. This side reads the player and vehicle records.
+   The game calls these functions through include/players/mouse_aim.h. */
 
 #include "base_definitions.h"
 #include "globals.h"
@@ -19,6 +16,11 @@
 #include "player_control_gamepad_input.h"
 #include "player_control_view.h"
 #include "player_datum.h"
+#include "game_loop.h"
+#include "hud_status.h"
+#include "player_slot_state.h"
+#include "unit_dual_wielding.h"
+#include "weapon_objective_type.h"
 #include "unit_record.h"
 #include "unit_view_scaling.h"
 #include "window.h"
@@ -28,9 +30,9 @@
 
 /* A picture's input, as player_control_read_gamepad fills it. The turn is in
    radians, left and up positive. uninverted_pitch holds the vertical stick input
-   before inversion. For the mouse it holds the vertical turn before the game's
-   look inversion. For the phone it holds the turn after the phone's own
-   inversion setting takes effect. The sign sets the up or down flag that scripts read.
+   before inversion. For the mouse and a direct phone drag it holds the vertical
+   turn before the game's look inversion. For phone tilt it holds the turn after
+   the phone's own inversion setting takes effect. The sign sets the up or down flag that scripts read.
 
    This record and s_player_menu_buttons are the types that
    player_control_update_action_flags takes. Only the fields used here have
@@ -65,6 +67,18 @@ static bool mouse_look_is_inverted(long gamepad_index)
 	s_gamepad_preferences const &preferences = gamepads->preferences[gamepad_index];
 	return preferences.is_look_inverted ||
 		(preferences.is_flight_look_inverted && input_is_using_flight_controls(gamepad_index));
+}
+
+/* Add a direct drag after stick acceleration and seat rates, before zoom, stun and aim assist.
+   The game multiplies the rates by this same frame time. Scripts also need the hand's direction. */
+void port_touch_look(long controller, real seconds, real *rates, real *uninverted_pitch)
+{
+	real right, down;
+	if (!port_gamepad_drag(controller, &right, &down) || seconds <= 0 || window_manager_is_input_captured(controller))
+		return;
+	rates[0] -= right / seconds;
+	rates[1] += (mouse_look_is_inverted(controller) ? down : -down) / seconds;
+	*uninverted_pitch -= down;
 }
 
 /* Follow the local control's desired level, even before the unit
@@ -217,9 +231,24 @@ static port_window_actions play_actions(s_player_datum const *player)
 	actions.seat = unit->parent_seat_index;
 	if (unit->parent_index != NONE)
 	{
-		if (actions.seat != NONE && OBJECT_DATUM_AT(unit->parent_index)->object_type == _object_kind_vehicle)
+		if (actions.seat < 0)
+			return actions;
+		auto parent = OBJECT_DATUM_AT(unit->parent_index);
+		if (parent->object_type == _object_kind_vehicle)
 			vehicle_actions(actions, unit->parent_index, player->unit_index, offhand,
 				buttons[_gamepad_action_jump], buttons[mapped.b_button_action_index]);
+		else if (parent->object_type != _object_kind_biped)
+			return actions;
+
+		auto definition = (s_unit_definition const *)g_tag_instances[parent->definition_index & k_tag_index_mask].bytes;
+		auto const &seats = definition->unit.seats;
+		if (actions.seat < seats.count)
+		{
+			auto const &seat = ((s_unit_seat_definition const *)seats.address)[actions.seat];
+			/* unit_grenade_begin_throw requires a marker on every boarding seat. */
+			if (seat.flags.is_boarding_seat ? seat.grenade_marker_name != 0 : seat.flags.allows_weapons)
+				actions.button[PORT_WINDOW_GRENADE] = buttons[_gamepad_action_throw_grenade];
+		}
 	}
 	else if (unit->primary_weapon_slot != NONE && unit->secondary_weapon_slot != NONE)
 		actions.button[PORT_WINDOW_LEFT_WEAPON] = offhand;
@@ -247,6 +276,21 @@ static void report_window_controls(s_player_datum const *, bool)
 }
 #endif
 
+/* Only the touch player's own two weapons count. Check the objects as well as the
+   selected slots, since a hand can be empty while its weapon is being put away. */
+static bool touch_has_two_weapons(s_player_datum const *player)
+{
+	long index = player->unit_index;
+	if (index == NONE || !g_current_game || !g_current_game->is_running || game_is_distributed_client() ||
+		g_current_game->simulation_mode == _simulation_synchronous_client || player_slot_is_guest(player->controller_index) ||
+		!unit_is_dual_wielding(index))
+		return false;
+	auto unit = UNIT_RECORD_AT(index);
+	long weapon = unit->weapon_object_indices[unit->primary_weapon_slot];
+	return unit->parent_index == NONE && !(unit->vitality_flags & k_hud_vitality_body_depleted_flag) &&
+		weapon != NONE && !weapon_get_special_kind(weapon) && unit->weapon_object_indices[unit->secondary_weapon_slot] != NONE;
+}
+
 void port_mouse_look(long player_index, real *yaw_delta, real *pitch_delta)
 {
 	if (!mouse_look_is_local(player_index))
@@ -270,7 +314,21 @@ void port_mouse_look(long player_index, real *yaw_delta, real *pitch_delta)
 
 	/* The phone still needs to know whether to run the gyroscope and
 	   show where to drag. It uses its own look inversion setting. */
-	bool player_may_turn = may_turn && !captured;
+	int player_may_turn = may_turn && !captured;
+	/* The phone's Fire requests both weapons, never a grenade. Check this frame's
+	   unit before copying Fire. A left trigger queued by the app could first
+	   reach the game after a drop, before is_dual_fire_held could protect it. */
+	if (player_may_turn && port_gamepad_fire_both(player->controller_index) && touch_has_two_weapons(player))
+	{
+		player_may_turn = 2;
+		/* player_control_build_action passes the yaw member of this frame's input sample. */
+		auto input = (s_player_input_sample *)((byte *)yaw_delta - offsetof(s_player_input_sample, yaw_delta));
+		if (input->main_fire_pressure > input->offhand_fire_pressure)
+			input->offhand_fire_pressure = input->main_fire_pressure;
+		if (input->action_buttons & (1 << _input_primary_fire_held_bit))
+			input->action_buttons |= (1 << _input_offhand_primary_fire_bit) | (1 << _input_secondary_fire_held_bit) |
+				(1 << _input_boost_bit) | (1 << _input_offhand_trigger_14_bit);
+	}
 	if (port_gamepad_tilt(player->controller_index, player_may_turn, zoomed, &right, &down))
 		mouse_look_add_turn(player, right, down, false, yaw_delta, pitch_delta);
 }

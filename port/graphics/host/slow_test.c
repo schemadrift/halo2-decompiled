@@ -9,6 +9,7 @@
    for a nested wait and how the clocks distinguish work from sleep. */
 
 #define _GNU_SOURCE
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,7 +26,7 @@
 #define TEST_LINE_ROOM 1200
 
 /* Runs WORK in a child and returns its stderr, including the output of its exit handlers.
-   The next call reuses the buffer. Returns an empty string if the child fails. */
+   The next call reuses the buffer. A failed child must not look like a quiet log. */
 static char const *test_said(void (*work)(void))
 {
 	static char text[65536];
@@ -35,10 +36,14 @@ static char const *test_said(void (*work)(void))
 	pid_t child;
 	fflush(stdout);
 	if (pipe(ends) != 0 || (child = fork()) < 0)
+	{
+		test_check("start the log process", 0);
 		return "";
+	}
 	if (!child)
 	{
-		dup2(ends[1], 2);
+		if (dup2(ends[1], 2) < 0)
+			_exit(1);
 		close(ends[0]);
 		close(ends[1]);
 		work();
@@ -49,8 +54,9 @@ static char const *test_said(void (*work)(void))
 		used += (size_t)got;
 	text[used] = 0;
 	close(ends[0]);
-	waitpid(child, &status, 0);
-	return WIFEXITED(status) && !WEXITSTATUS(status) ? text : "";
+	if (waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status) || got != 0)
+		test_check("read the whole log from a successful child", 0);
+	return text;
 }
 
 /* Count occurrences of a marker that appears once per matching log line. */
@@ -62,7 +68,7 @@ static unsigned test_lines(char const *text, char const *with)
 	return n;
 }
 
-/* Logs a frame of so many milliseconds, all of it the game's own work.
+/* Gives the log a frame of so many milliseconds of the game's own work.
    second is the time into the run in seconds. */
 static void test_frame(unsigned ms, unsigned long second)
 {
@@ -79,6 +85,50 @@ static void test_steady(void)
 	int i;
 	for (i = 0; i < 200; i++)
 		test_frame(33, (unsigned long)i / 30);
+}
+
+/* Closing the window can run the exit handlers on another thread.
+   One frame can finish on either side of the summary. The last one
+   finishes while an earlier exit handler is still running. */
+static pthread_t game;
+
+/* The game's thread and the one that closes wait here for each other. */
+static void test_meet(void)
+{
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	static pthread_cond_t met = PTHREAD_COND_INITIALIZER;
+	static unsigned came;
+	pthread_mutex_lock(&lock);
+	const unsigned meeting = came++ / 2;
+	pthread_cond_broadcast(&met);
+	while (came / 2 == meeting)
+		pthread_cond_wait(&met, &lock);
+	pthread_mutex_unlock(&lock);
+}
+
+static void *test_draw_until_exit(void *unused)
+{
+	(void)unused;
+	test_frame(33, 0);
+	test_frame(90, 1);
+	test_meet();
+	test_frame(4300, 5); /* both the longest frame and the total cross 32 bits in nanoseconds */
+	test_meet();
+	test_frame(150, 6);
+	return NULL;
+}
+
+static void test_after_summary(void)
+{
+	test_meet();
+	pthread_join(game, NULL);
+}
+
+static void test_close_while_drawing(void)
+{
+	if (atexit(test_after_summary) || pthread_create(&game, NULL, test_draw_until_exit, NULL))
+		_exit(1);
+	test_meet();
 }
 
 /* Log a single slow frame after a steady run and a quick frame that made shaders. */
@@ -237,9 +287,9 @@ static int test_row_counts(char const *text, char const *row, char const *counts
 	return at && !strncmp(at, counts, strlen(counts));
 }
 
-/* Simulate a draw that finishes during the next tick. The second wait
-   and the draw belong to the first row. The later blank and its time
-   belong to the second, even though neither row has yet been written. */
+/* Simulate a draw that finishes during the next tick. The wait for the
+   second thread and the draw belong to the first row. The blank and its
+   pace time belong to the next tick, even though they came first. */
 static void test_two_ticks(void)
 {
 	setenv("HALO2_PORT_GRAPHICS_TIMES", "/dev/stderr", 1);
@@ -498,7 +548,7 @@ static void test_checkpoint_line_explains_the_delay(char const *text)
 		"and drew (0 draws, 0 triangles); 6 ms the game's thread stood still") != NULL);
 }
 
-/* Check that a lone wait needs no breakdown and one picture's pace needs no mention. */
+/* Check that a lone wait needs no breakdown and a display wait of half the frame goes unmentioned. */
 static void test_one_wait_omits_the_breakdown_and_pace(struct port_slow_frame *f)
 {
 	char text[TEST_LINE_ROOM];
@@ -673,7 +723,7 @@ static void test_line_distinguishes_level_shaders_from_new_shaders(struct port_s
 static void test_second_thread_reports_shader_time_separately(struct port_slow_frame *f)
 {
 	char text[TEST_LINE_ROOM];
-	/* the vertices and the drawing beside the game: 100 ms, of which the game worked 20 and waited 80 */
+	/* In a 100 ms frame the game worked 20 ms and waited 80 ms. The second thread spent 90 ms. */
 	memset(f, 0, sizeof(*f));
 	f->frame_ns = 100 * MS;
 	f->ns[PORT_TIME_GAME] = f->worked_ns = 20 * MS;
@@ -734,6 +784,11 @@ int main(void)
 	said = test_said(test_log_one_slow_frame);
 	test_line_lists_longest_causes_first(said);
 	test_summary_totals_the_causes(said);
+	said = test_said(test_close_while_drawing);
+	test_check("the exit report counts only whole frames and ends the slow frame log",
+		test_lines(said, "slow frames in this run:") == 1 && !strstr(said, "150 ms") &&
+		(strstr(said, "1 of 2, the longest 90 ms, 90 ms together: 90 ms the game's own work and its drawing\n") ||
+		 strstr(said, "2 of 3, the longest 4300 ms, 4390 ms together: 4390 ms the game's own work and its drawing\n")));
 	said = test_said(test_wait_overflow);
 	test_check("equal causes keep their order and the last wait reason collects overflow", strstr(said,
 		"8 ms shaders were put together; 8 ms waited for the card (its commands; first; second; third)") != NULL &&

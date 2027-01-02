@@ -1,7 +1,7 @@
 // Track one finger per touch control until it lifts, and turn all that into a pad's state. TouchLayout says where the
 // controls lie.
-// A drag that looks around becomes a push of the right stick (sample). Above the usual camera speed a flick keeps the stick
-// pushed for a moment after it (LookAxis).
+// A drag either turns the view directly by distance (snapshot) or pushes the right stick by speed (sample).
+// Above the usual speed a flick can keep that axis pushed for a moment (LookAxis).
 // The first sixteen places follow Pad.key, including the four directions.
 // Start at layOut() for the places, at down(), move() and up() for the fingers, and at snapshot() for what the game reads.
 package io.github.kirklandsig.halo2port;
@@ -16,7 +16,7 @@ final class Touch {
     // Below the arrows its center can come as close as 23 units from the left, at least 7.5 below the center of Down.
     // Check both positions in TouchTest.stick() if you move or resize a button on the left.
     private static final float BESIDE_BUTTONS = 22 + 9, BELOW_ARROWS = 23, BELOW_DOWN = 7.5f;
-    // A tap is held for about two of the game's frames, so that the game sees it.
+    // An ordinary tap is held for at least this long unless canceled, about two game frames.
     private static final int SHORTEST_PRESS_MS = 66;
 
     // Only these actions are offered for a double tap. Their names travel between the two processes.
@@ -35,8 +35,9 @@ final class Touch {
         boolean fingerPress;    // A finger on a trigger may be aiming without pressing it.
         boolean latched;        // A tap holds the button until the next tap, even after the finger lifts.
         long until;             // A button counts as pressed up to this time in milliseconds, even without a finger.
+        boolean paired;         // Fire lights Grenade without taking its finger or changing its hold.
 
-        boolean lit() { return fingerPress || latched; }
+        boolean lit() { return fingerPress || latched || paired; }
     }
 
     // Each half watches its own free fingers. Count even a second finger that cannot take the stick
@@ -133,7 +134,7 @@ final class Touch {
 
     // One axis of the right stick, and what a flick still has to turn there after the finger is gone.
     private static final class LookAxis {
-        // The longest time that the view keeps turning after a flick, in seconds for each step of 1.0 above the usual
+        // How much of a turn a flick can leave, in seconds at full deflection for each step of 1.0 above the usual
         // camera speed.
         private static final float FLICK_SECONDS = .2f;
         private float rest;     // in seconds of the full stick
@@ -160,21 +161,26 @@ final class Touch {
     private final Place[] lookControls;
     // The middle of the circle that is drawn round the stick. The stick itself is where the finger came down.
     float circleX, circleY;
-    private final Pad pad = new Pad(true);
+    private final Pad pad;
     private final TouchLayout layout;
     private final DoubleTap[] taps;
     private TouchLayout.Area area;
     private float restX, restY;     // the stick's place without a finger
-    private float dx, dy;       // the drag that turns the view since the last sample, in pixels
+    private float dx, dy;       // unsent drag in pixels
     private boolean turning;
     private int fingers;        // Includes fingers that landed on a control already taken.
-    private final float speed;
+    private final float speed, vertical;
+    private final boolean direct;
     private final LookAxis yaw = new LookAxis(), pitch = new LookAxis();
     private boolean flicked;    // A finger has lifted and any remaining turn may continue.
+    private boolean interruptedFlick;    // A new aiming finger can land and lift between samples.
 
     // Takes the player's camera speed, 1 for the usual one, and the layout. At 2 half the drag does the same.
     Touch(float speed, TouchLayout layout) {
+        direct = layout.direct;
+        pad = new Pad(true, direct);
         this.speed = speed;
+        vertical = layout.vertical / 10f;
         this.layout = layout;
         taps = new DoubleTap[]{new DoubleTap(true, layout.doubleTapLeft), new DoubleTap(false, layout.doubleTapRight)};
         for (int i = 0; i < places.length; i++)
@@ -244,7 +250,7 @@ final class Touch {
         return false;
     }
 
-    // Give a new finger the control under it. If another finger holds that control, the new one does nothing.
+    // Give a new finger the control under it. A second finger cannot take it over but can affect a double tap.
     // The center of the movement stick goes to where its finger comes down.
     void down(int id, float x, float y, long now) {
         int index = hit(x, y);
@@ -261,8 +267,10 @@ final class Touch {
         p.owner = id;
         p.lastX = x;
         p.lastY = y;
-        if (looks(p))
+        if (looks(p) && flicked) {
+            interruptedFlick = true;
             flicked = false;
+        }
         if (index == MOVE) {
             p.x = x;
             p.y = y;
@@ -327,8 +335,8 @@ final class Touch {
                 }
                 if (p == places[MOVE])
                     placeStickAtRest();
-                // A finger that leaves Look has flicked, even beside one that only fires. One that leaves a trigger has
-                // not while another finger may still turn the view.
+                // Lifting from Look counts as a flick even beside a finger that only fires. Lifting from a trigger
+                // counts only if no other finger can aim. A canceled lift never counts.
                 if (looks(p))
                     flicked = !canceled && (p == places[LOOK] || !looking());
             }
@@ -355,24 +363,28 @@ final class Touch {
         return false;
     }
 
-    // Convert drag speed to right-stick position. At the usual camera speed each axis reaches
-    // full deflection at 80 mm/s, whatever the screen's size and density, even on a scaled-down layout.
+    // Check held buttons and double taps, then in stick mode convert drag speed to right-stick position.
+    // At 1.0 on an axis full deflection is 80 mm/s, whatever the screen's size and density, even on a scaled-down layout.
     // The game turns no faster than that. A drag beyond full deflection can leave part of the turn for later.
-    // Above the usual speed the view can keep turning for a moment after the finger lifts.
+    // Above 1.0 on an axis (speed sideways, speed * vertical up and down) a flick can keep turning after the finger lifts.
     // When another finger comes down to look, the combined drag on Look and both triggers must
     // reach full deflection in the same direction on an axis to keep the remaining turn on that axis.
     void sample(float seconds) {
         // A hold can outlast every finger. Check even on a still screen.
         if (holding() && !area.mayLook.getAsBoolean())
             releaseHolds();
-        float travel = area.pixelsPerMm * 80 / speed * seconds;
-        float x = yaw.push(dx / travel, seconds, speed, flicked);
-        float y = pitch.push(dy / travel, seconds, speed, flicked);
-        pad.look(x, y);
-        turning = x != 0 || y != 0;
         // Even movement within the tap tolerance can steer the view. Never count that stroke as a tap.
         for (DoubleTap tap : taps)
             tap.sample(places[LOOK]);
+        if (direct)
+            return;
+        float travel = area.pixelsPerMm * 80 / speed * seconds;
+        boolean coasting = flicked && !interruptedFlick;
+        interruptedFlick = false;
+        float x = yaw.push(dx / travel, seconds, speed, coasting);
+        float y = pitch.push(dy * vertical / travel, seconds, speed * vertical, coasting);
+        pad.look(x, y);
+        turning = x != 0 || y != 0;
         flicked = flicked && (yaw.rest != 0 || pitch.rest != 0);
         dx = dy = 0;
     }
@@ -400,9 +412,24 @@ final class Touch {
                 p.latched = false;
                 area.redraw.run();
             }
-            pad.key(i, p.lit() || now < p.until);
+            pad.key(i, p.fingerPress || p.latched || now < p.until);
         }
-        return pad.snapshot();
+        // Keep Grenade independent. The game copies Fire only after checking the weapons in that frame.
+        int[] words = pad.snapshot();
+        words[Pad.TOUCH] = layout.fireBoth ? 2 : 1;
+        // Send distance on each event, including the lift. The game adds the angles between reads.
+        if (direct && area != null) {
+            float radiansPerPixel = (float)Math.toRadians(1.5) * speed / area.pixelsPerMm;
+            words[Pad.DRAG_RIGHT] = Float.floatToRawIntBits(dx * radiansPerPixel);
+            words[Pad.DRAG_DOWN] = Float.floatToRawIntBits(dy * radiansPerPixel * vertical);
+            dx = dy = 0;
+        }
+        boolean paired = layout.fireBoth && places[FIRE].lit() && area.twoWeapons.getAsBoolean();
+        if (places[GRENADE].paired != paired) {
+            places[GRENADE].paired = paired;
+            area.redraw.run();
+        }
+        return words;
     }
 
     void cancel() {
@@ -411,6 +438,7 @@ final class Touch {
         for (Place p : places) {
             p.owner = -1;
             p.fingerPress = false;
+            p.paired = false;
             p.latched = false;
             p.until = 0;
         }
@@ -418,7 +446,7 @@ final class Touch {
         turning = false;
         dx = dy = 0;
         yaw.rest = pitch.rest = 0;
-        flicked = false;
+        flicked = interruptedFlick = false;
         placeStickAtRest();
         pad.look(0, 0);
     }

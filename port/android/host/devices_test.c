@@ -1,8 +1,8 @@
-/* Test windows, gamepad slots, tilt aiming and shutdown without Android devices.
+/* Test windows, gamepad slots, drag and tilt aiming and shutdown without Android devices.
    Start at main for the order of the tests and at tilt_test for aiming and for whether the player can look around.
    A stand-in keeps a frame in flight while the app removes the window.
    Check that a failed worker limits how long stop waits and that the game
-   cannot restart until the old game thread exits. */
+   cannot restart until stop joins the monitor thread. */
 #define _GNU_SOURCE
 #include "app_internal.h"
 #include "app_calls.h"
@@ -311,9 +311,10 @@ static void may_look_test(HANDLE device)
 	{
 		tilt_settings(device, modes[i], "1", "0", "0");
 		int tilting = i != 0; /* modes[0] is off. */
-		assert(port_status().may_look && port_tilt(0, 0) == tilting && port_status().may_look);
+		assert(port_status().may_look == 1 && port_tilt(0, 0) == tilting && port_status().may_look == 1);
 		assert(!tilt_picture(device, FRAME_MS, 0, 0, &x, &y) && !port_status().may_look);
-		assert(tilt_turns(device, 0, 0, 0) && port_status().may_look);
+		assert(tilt_turns(device, 0, 0, 0) && port_status().may_look == 1);
+		assert(!tilt_picture(device, FRAME_MS, 2, 0, &x, &y) && port_status().may_look == 2);
 		set_clock += LOADING_MS * NS_PER_MS;
 		assert(!port_status().may_look);
 		assert(!port_gamepad_tilt(1, 1, 0, &x, &y) && !port_status().may_look);
@@ -341,6 +342,46 @@ static void tilt_app_pause_test(HANDLE device)
 	puts("PASS tilting after a pause of the app begins anew");
 }
 
+/* The game takes a drag before aim assist, then adds the tilt after it. */
+static void drag_test(HANDLE device)
+{
+	struct port_pad_state touch = {.touch = 2, .drag_right = .125f, .drag_down = -.25f};
+	XINPUT_STATE got;
+	float x, y, right, down;
+	tilt_settings(device, "off", "3", "1", "1");
+	port_pad(0, &touch);
+	port_pad(0, &touch);
+	assert(!XInputGetState(device, &got) && !got.Gamepad.sThumbRX && !got.Gamepad.sThumbRY);
+	assert(!port_gamepad_drag(1, &x, &y) && port_gamepad_drag(0, &x, &y) && x == .25f && y == -.5f);
+	assert(!port_gamepad_drag(0, &x, &y));
+	tilt_settings(device, "always", "2", "1", "0");
+	port_pad(0, &touch);
+	assert(port_tilt(.25f, .5f) && !XInputGetState(device, &got));
+	assert(port_gamepad_drag(0, &x, &y) && port_gamepad_tilt(0, 1, 0, &right, &down));
+	assert(x + right == -.375f && y + down == .75f);
+	port_pad(0, &touch);
+	set_clock += STANDSTILL_MS * NS_PER_MS;
+	assert(!XInputGetState(device, &got) && !port_gamepad_drag(0, &x, &y));
+	port_pad(0, &touch);
+	assert(!XInputGetState(device, &got));
+	port_gamepad_film(1);
+	port_gamepad_film(0);
+	assert(!port_gamepad_drag(0, &x, &y) && tilt_turns(device, 0, 0, 0));
+	port_pad(0, &touch);
+	assert(!XInputGetState(device, &got) && !XInputGetState(device, &got) && !port_gamepad_drag(0, &x, &y));
+	port_pad(0, &touch);
+	assert(!tilt_picture(device, FRAME_MS, 0, 0, &x, &y));
+	port_pad(0, &touch);
+	assert(!XInputGetState(device, &got) && !port_gamepad_drag(0, &x, &y));
+	assert(tilt_turns(device, 0, 0, 0));
+	port_pad(0, &touch);
+	assert(!XInputGetState(device, &got));
+	port_pad(0, &touch);
+	port_pad(0, &(struct port_pad_state){0});
+	assert(!port_gamepad_drag(0, &x, &y) && !XInputGetState(device, &got) && !port_gamepad_drag(0, &x, &y));
+	puts("PASS one drag plus tilt, no drag after a gap, missed read, menu or gamepad takeover");
+}
+
 /* Test tilt aiming and when the first player can look around.
    Control the clock so each simulated frame takes the intended time. */
 static void tilt_test(void)
@@ -353,6 +394,7 @@ static void tilt_test(void)
 	tilt_play_test(device);
 	tilt_app_pause_test(device);
 	may_look_test(device);
+	drag_test(device);
 	set_clock = 0;
 	XInputClose(device);
 }
@@ -420,7 +462,7 @@ static void gamepad_test(void)
 	assert(got.Gamepad.sThumbLX == -1234 && got.Gamepad.wButtons == start_mask);
 	assert(!got.Gamepad.bAnalogButtons[pressure_x] && got.Gamepad.bAnalogButtons[pressure_y] == 255);
 	assert(!got.Gamepad.bAnalogButtons[left_trigger] && got.Gamepad.bAnalogButtons[right_trigger] == 201);
-	/* A round stick at its edge reaches a tenth further. A drag on the touch controls does not. */
+	/* Here a round stick gains a tenth at its edge. A drag on the touch controls does not. */
 	struct port_pad_state edge = {.right_x = 29697, .right_y = 13848};
 	port_pad(slot, &edge);
 	assert(!XInputGetState(device, &got) && got.Gamepad.sThumbRX == 32667 && got.Gamepad.sThumbRY == 15233);
@@ -480,7 +522,7 @@ static void close_test(void)
 }
 
 /* With a failed worker, stop must time out and a new start
-   must fail until the old game thread exits. */
+   must fail until a later stop joins the monitor thread. */
 static void failed_worker_test(void)
 {
 	stalled = 1;

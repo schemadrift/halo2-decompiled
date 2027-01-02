@@ -43,19 +43,19 @@ static uint32_t port_vk_border_color(DWORD word)
 	return word >> 24 ? VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
 }
 
-/* Returns 1 when the shader must read level 0 by hand as in the exact path.
-   unbiased_bytes means the stage reads color bytes without a sign bias.
-   stencils means the draw writes into the stencil bytes.
-   For stencil draws, read unbiased bytes by hand from a flat linear texture
-   without mip reads. This keeps the fog edge where the software path draws it.
-   If any channel is signed, read by hand only for unbiased bytes, as when
-   reading a target (port_vk_texels_rounded in texel_formats.h explains why).
-   Otherwise, read a flat texture by hand if it uses a border other than
-   transparent black, opaque black or white with any alpha. This last rule
-   excludes shadow textures. */
-static int port_vk_light_by_hand(struct port_sampler const *s, int unbiased_bytes, int stencils)
+/* Returns 1 when the shader must filter by hand. Only flat images have the
+   right view for this. A cube map or volume that needs it goes to software.
+   floats means four floats per texel. Except for shadows, any linear filter
+   needs this path if the card cannot filter floats, even between mip levels.
+   unbiased_bytes means color bytes stored without a sign bias. Signed
+   channels need conversion. When stencils are written, filtering these bytes
+   by hand on flat linear textures without mip reads preserves the fog edge.
+   Other flat, non-shadow reads need it for borders the card cannot supply. */
+static int port_vk_light_by_hand(struct port_sampler const *s, int unbiased_bytes, int floats, int stencils)
 {
 	DWORD const black = s->border == 0 || s->border == 0xff000000u, white = (s->border & 0xffffffu) == 0xffffffu;
+	if (floats && port_vk_cannot_filter_floats(s) && s->format != PORT_SHADOW_FORMAT)
+		return 1;
 	if (stencils && unbiased_bytes && s->linear && !s->mip_reads && !s->cube && !s->volume)
 		return 1;
 	if (s->signs & 15)
@@ -77,7 +77,8 @@ static void port_vk_sampler_state_of(struct port_sampler const *s, DWORD mode, s
 	memset(state, 0, sizeof(*state));
 	state->magnified = s->mag_filter == D3DTEXF_LINEAR && !shadow ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
 	state->minified = s->min_filter == D3DTEXF_LINEAR && !shadow ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
-	state->between = numbers[PORT_LOD_MIP_LINEAR] > 0.5f ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
+	state->between = !shadow && numbers[PORT_LOD_MIP_LINEAR] > 0.5f ?
+		VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
 	state->address[0] = cube ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE : port_vk_address_mode(s->address_u);
 	state->address[1] = cube ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE : port_vk_address_mode(s->address_v);
 	state->address[2] = s->volume ? port_vk_address_mode(s->address_w) : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
@@ -135,9 +136,9 @@ static VkSampler port_vk_light_sampler(struct port_sampler const *s, DWORD stage
 }
 
 /* The numbers of the lighter way's reads, in the uniform vectors.
-   PORT_U_LIGHT_PLACE makes a place a fraction of the texture's size.
-   PORT_U_LIGHT_SCALE, a factor and a number added for each channel, makes what the
-   card read, a byte over 255, the game's value: the byte over the format's own
+   PORT_U_LIGHT_PLACE scales linear coordinates by the inverse texture size.
+   For byte texels PORT_U_LIGHT_SCALE, a factor and an addend per channel, makes
+   the card's byte over 255 the game's value: the byte over the format's own
    divisor, or twice a signed byte over 255, which the image holds plus 128
    (port_vk_texels_rounded). A stage read by hand keeps the exact way's numbers */
 static void port_vk_light_numbers(struct port_pixel_state const *pixel, struct port_shader_key const *shape,

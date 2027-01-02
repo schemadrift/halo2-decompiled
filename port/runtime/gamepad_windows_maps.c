@@ -6,7 +6,7 @@
    matches the controls to the pad and calls port_joypad_read for the
    first sample. port_joypad_read also translates each later sample.
    gamepad_windows.c assigns the ports. On Linux gamepad_evdev.c reads
-   every kind of pad.
+   pads through the kernel's event devices.
 
    The calls. winmm.dll handles up to 16 joysticks and gamepads.
    joyGetDevCapsA gives the maker, model and axis ranges. joyGetPosEx
@@ -209,10 +209,9 @@ static const char *port_joy_file_text(const char *name)
 	return text ? text : "";
 }
 
-/* Returns 1 if another program keeps the model for itself. A launcher that
-   shows a pad to its games a second time says so in two lists. The first names
-   the pads to leave alone. The second, when it is set, names the only pads
-   that are not to be left alone. */
+/* Return 1 if the launcher's lists exclude this model. The first list
+   excludes every model it names. A nonempty second list also excludes
+   every model it omits. */
 static int port_joy_kept_elsewhere(unsigned long model)
 {
 	unsigned int ids[PORT_MAP_IDS_MAX];
@@ -329,6 +328,13 @@ int port_joypad_mapped(unsigned long model)
 	size_t length;
 	int skip_reports;
 	return port_joy_map(model, &length, &skip_reports) != NULL;
+}
+
+int port_joypad_needs_map(unsigned long model)
+{
+	size_t length;
+	int skip_reports;
+	return !port_joy_map(model, &length, &skip_reports) && !skip_reports && !port_host_report_pad(model);
 }
 
 int port_joypad_skip_reports(unsigned long model)
@@ -464,8 +470,8 @@ static enum port_joy_rest port_joy_axis_rest(const struct port_joypad *pad, cons
 	return PORT_JOY_OTHER;
 }
 
-/* whether a pad has the two sticks alone, X and Y, and Z and the turn about
-   it, and both rest in the middle (a throttle or a pedal does not) */
+/* whether the four axes X, Y, Z and R all read near the middle,
+   as two sticks would at rest */
 static int port_joy_two_sticks(const struct port_joypad *pad)
 {
 	struct port_joy_state now;
@@ -479,8 +485,8 @@ static int port_joy_two_sticks(const struct port_joypad *pad)
 	return 1;
 }
 
-/* Puts the last three axes in the order the map expects: the left trigger, the
-   right trigger, the right stick's vertical axis. The pad must have all six axes.
+/* Puts the two triggers before the right stick's vertical axis for maps
+   that use this order. The pad must have all six axes.
    At rest the triggers are near their low ends and the stick near the middle.
    Returns 1 on success or 0 with the order unchanged if it cannot tell them apart. */
 static int port_joy_look_at_rest(struct port_joypad *pad)
@@ -488,6 +494,16 @@ static int port_joy_look_at_rest(struct port_joypad *pad)
 	struct { unsigned char axis; unsigned long least, most; } ordered[3], swap;
 	struct port_joy_state now;
 	int i, triggers = 0, centered = 0;
+	/* A map that gives these axes other jobs uses the numbered order. */
+	for (i = 0; i < pad->binds; i++)
+	{
+		const struct port_joypad_bind *bind = &pad->bind[i];
+		const int axis = port_joy_elements[bind->target].axis;
+		if (bind->from == 'a' && bind->number >= 3 && (port_joy_elements[bind->target].bit ||
+			(bind->number == 5 ? axis != PORT_JOY_RIGHT_Y :
+				axis != PORT_JOY_LEFT_TRIGGER && axis != PORT_JOY_RIGHT_TRIGGER)))
+			return 0;
+	}
 	if (port_joy_look(pad->id, &now) != 0)
 		return 0;
 	for (i = 3; i < PORT_JOYPAD_AXES; i++)
@@ -507,7 +523,7 @@ static int port_joy_look_at_rest(struct port_joypad *pad)
 		ordered[slot].least = pad->least[i];
 		ordered[slot].most = pad->most[i];
 	}
-	/* The lower Windows index is the left trigger. */
+	/* The lower Windows index goes to a3. The map chooses which trigger it operates. */
 	if (ordered[0].axis > ordered[1].axis)
 	{
 		swap = ordered[0];
@@ -583,8 +599,6 @@ int port_joypad_open(void *library, unsigned id, const unsigned long *models, in
 	if (i == count || (fields = port_joy_map(pad->model, &length, &skip_reports)) == NULL)
 		return 0;
 	port_joy_axes(pad, &caps);
-	if (pad->axes == PORT_JOYPAD_AXES && (caps.maker == PORT_JOY_SONY || port_joy_playstation_form(&caps)))
-		port_joy_look_at_rest(pad);
 	for (end = fields + length; fields < end; fields++)
 	{
 		const char *key, *value;
@@ -592,6 +606,8 @@ int port_joypad_open(void *library, unsigned id, const unsigned long *models, in
 		fields = port_map_field(fields, end, &key, &key_length, &value, &value_length);
 		port_joy_bind(pad, key, key_length, value, value + value_length);
 	}
+	if (pad->axes == PORT_JOYPAD_AXES && (caps.maker == PORT_JOY_SONY || port_joy_playstation_form(&caps)))
+		port_joy_look_at_rest(pad);
 	return port_joypad_read(pad, state) == 0;
 }
 

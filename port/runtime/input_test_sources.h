@@ -14,14 +14,15 @@ static uint64_t search_time;
 #define port_monotonic_ns() search_time
 #define port_monotonic_ms() ((long long)(search_time / 1000000))
 #include "input.c"
-#include "../window/window_player.c"
-#include "../window/window_map.c"
 #define PORT_ANDROID_TEST
+#include "../window/window_player.c"
+/* Keep the device logs only while a test reads them. */
+static FILE *pad_log;
+#define fprintf(stream, ...) (pad_log ? fprintf(pad_log, __VA_ARGS__) : 0)
+#include "../window/window_map.c"
 #include "../android/host/pads.c"
 #undef PORT_ANDROID_TEST
 
-/* Leave the device logs out of the search output. */
-#define fprintf(...) ((void)(0 && fprintf(__VA_ARGS__)))
 #include "gamepad_evdev.c"
 #include "gamepad_evdev_layout.c"
 #include "gamepad_evdev_binds.c"
@@ -33,7 +34,8 @@ static uint64_t search_time;
 #include "windows_pads.h"
 #define port_host_dlsym dlsym
 #define port_host_dlopen dlopen
-#define port_host_last_error() 0
+static int write_error;
+#define port_host_last_error() write_error
 #include "windows_maps.c"
 #include "gamepad_windows.c"
 #include "gamepad_reports.c"
@@ -143,8 +145,9 @@ static void report_sample(struct port_report_pad *pad)
 	port_report_take(pad, &state);
 }
 
-/* The three devices in the port search are two whole pads and one
-   pair of halves. Names survive unplugging. Device 1 can change bus. */
+/* The event and HID port searches use two whole pads and two halves
+   that play as one. Names survive unplugging. Only the event search
+   offers a cable step for device 1. */
 static struct port_report_pad *port_report_place_by_id(int id)
 {
 	for (int i = 0; i < 4; i++)
@@ -225,7 +228,7 @@ JNIEXPORT jint JNICALL JNI(port)(ARGS, jint id)
 	if (driver == 'H')
 	{
 		struct port_report_pad *p = port_report_place_by_id(id);
-		return p && p->open ? port_report_front(p)->port : -1;
+		return p && p->open ? port_report_port(port_report_front(p)) : -1;
 	}
 	return number[id] < 0 ? -1 : port_winpads[number[id]].port;
 }
@@ -244,6 +247,7 @@ JNIEXPORT void JNICALL JNI(reset)(ARGS, jint source, jboolean window, jboolean s
 	sharing = shared;
 	pressed = absent = 0;
 	memset(handles, 0, sizeof(handles));
+	memset(port_input_given, 0, sizeof(port_input_given));
 	memset(port_gamepads, 0, sizeof(port_gamepads));
 	memset(port_gamepad_keyboard, 0, sizeof(port_gamepad_keyboard));
 	memset(port_gamepad_changes, 0, sizeof(port_gamepad_changes));
@@ -263,7 +267,10 @@ JNIEXPORT void JNICALL JNI(reset)(ARGS, jint source, jboolean window, jboolean s
 			port_evdev_pads[i].fd = -1;
 	}
 	if (source == 'H')
+	{
 		memset(port_report_pads, 0, sizeof(port_report_pads));
+		memset(port_report_players, 0, sizeof(port_report_players));
+	}
 	if (source == 'X' || source == 'J')
 	{
 		memset(port_winpads, 0, sizeof(port_winpads));
@@ -415,7 +422,8 @@ JNIEXPORT jbyteArray JNICALL JNI(memory)(ARGS, jboolean window, jboolean ports)
 			else if (driver == 'H')
 			{
 				SAVE(port_report_pads[i].name[0]);
-				SAVE(port_report_pads[i].last_port);
+				const int port = port_report_pads[i].player ? port_report_pads[i].player->port : -1;
+				SAVE(port);
 				*out++ = port_report_pads[i].last_half != NULL;
 			}
 			else

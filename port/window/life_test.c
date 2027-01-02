@@ -1,8 +1,8 @@
 /* A player can always get back to a centered picture on a display that
    exists. A minimized window does no drawing. With capture on, the window
-   holds the pointer while focused except during a drag. A close either starts a
-   visible wait or ends the game. Sleep cannot eat up that wait. The end
-   releases the mouse, happens once and leaves no caller waiting.
+   holds the pointer once the desktop settles if focused and not dragging.
+   A close either starts a wait or ends the game. Each frame counts at most
+   one second toward the save timeout. The end releases the mouse and happens once.
 
    clang --target=x86_64-linux-gnu -O2 -w -Iport/platform port/window/life_test.c port/window/window_counts.c \
        port/window/window_draw.c port/window/window_map.c port/window/window_script.c \
@@ -47,7 +47,7 @@ static __typeof__(port_window_title) start_title;
 static __typeof__(port_system_input) start_input;
 static __typeof__(port_system_sizes) start_sizes;
 
-/* Hand over a fresh picture, including when the window is minimized. */
+/* Hand over the same test picture, including when the window is minimized. */
 static int show_frame(void)
 {
 	return port_window_present(pixels, 640, 480, 640 * 4, PORT_WINDOW_FORMAT_LINEAR_ARGB8888);
@@ -69,6 +69,7 @@ static void restart(void)
 	memset(&port_system_full, 0, sizeof port_system_full);
 	memset(&port_close, 0, sizeof port_close);
 	port_window_answerable = 1;
+	port_system_hidden = 0;
 	displays[1].there = 1;
 	half_seconds = 200;
 	port_room_clock.last = 100;
@@ -303,7 +304,7 @@ static const char *close_order(struct path path, unsigned *key)
 	return NULL;
 }
 
-/* Save the first frame for this capture setting, then search desktop changes and closes. */
+/* Save the starting state for this capture setting, then search desktop changes and closes. */
 static int search_desktop_and_close(void)
 {
 	start_ticks = ticks;

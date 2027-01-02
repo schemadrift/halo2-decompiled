@@ -62,7 +62,7 @@ CARD_ADVICE = {
 
 def card_program():
     """the program that lists the graphics devices (CARD_SOURCES), built
-    when it is not there or older than its sources: (its file, None), or
+    when missing or no newer than its newest source: (its file, None), or
     (None, why)"""
     sources = [ROOT / name for name in CARD_SOURCES]
     if not all(source.is_file() for source in sources):
@@ -178,16 +178,16 @@ def drivers_only_64(folders=None, cache=loader_cache, dirs=LIBRARY_DIRS):
 
 
 def installation_lines(family, version):
-    """Return package instructions with the installed NVIDIA driver number when known."""
+    """Return package instructions with the NVIDIA driver's major version when known."""
     number = (version or "").split(".")[0]
     return [line.replace("-NNN:", "-%s:" % number).replace(" (NNN: the installed driver's number)", "")
             if number.isdigit() else line for line in CARD_ADVICE[family]]
 
 
 def card_advice(cards, only_64, version=None):
-    """what a player is told when no graphics card draws: the host's cards,
-    the drivers it has in their 64-bit form alone, and what to install for
-    each maker's card. version: NVIDIA's installed driver's, when known"""
+    """what a player is told when no graphics card draws. With a known
+    maker, list the recognized cards, the 64-bit-only drivers and what
+    to install. version: NVIDIA's installed driver's, when known"""
     named = [(maker, driver) for maker, driver in cards if maker]
     if not named:
         return ["This host shows no graphics card of a maker whose Vulkan driver the port knows of%s, so there is "
@@ -229,8 +229,11 @@ def nvidia_version():
         return None
 
 
-def host_card_advice():
-    """Check this host's cards and drivers for advice when no graphics card draws."""
+def host_card_advice(why=None):
+    """Check this host's cards and drivers for advice when no graphics card draws. WHY there is no device, if there
+    is none: where Vulkan could not start, a driver is there and another one would not help."""
+    if why and why.startswith("the Vulkan loader could not start Vulkan"):
+        return []
     return card_advice(host_cards(), drivers_only_64(), nvidia_version())
 
 
@@ -240,8 +243,7 @@ def print_cards(wanted):
     or they could not be listed."""
     devices, why = graphics_devices(dict(os.environ))
     if not devices:
-        print("no graphics device for the game here: %s" % why)
-        print("\n".join(host_card_advice()))
+        print("\n".join(["no graphics device for the game here: %s" % why] + host_card_advice(why)))
         return 1
     taken = device_taken(devices, wanted)
     print("the graphics devices the host's Vulkan loader gives a 32-bit program, in its order:")
@@ -264,7 +266,7 @@ def graphics_said(devices, why, taken, wanted):
             wanted, "; ".join(device_words(device) for device in devices) or why), [], True
     if not devices:
         return "no graphics device (%s): the game draws with its own software path, on the processor, its slowest" \
-            % why, host_card_advice(), False
+            % why, host_card_advice(why), False
     others = [device_words(device) for i, device in enumerate(devices) if i != taken]
     line = device_words(devices[taken])
     if wanted:

@@ -1,4 +1,4 @@
-// SystemLink holds the Wi-Fi multicast lock between start and pause when the player enables System Link.
+// With System Link enabled, start queues a request for the Wi-Fi multicast lock and pause queues its release.
 // Play calls available separately to decide whether to show a hint about Wi-Fi or a hotspot.
 // Never delay start, pause or stop for that check.
 // online_host_android.c checks each datagram's subnet. online_host.c chooses the game's addresses.
@@ -36,7 +36,7 @@ final class SystemLink {
         radio.execute(this::release);
     }
 
-    // Try to take the lock unless the game has paused since start requested it.
+    // Try to take the lock if the game is playing when the radio thread checks.
     // Without the lock some radios filter out the game's broadcast searches.
     // Direct messages between players can still work without the lock.
     private void acquire(Supplier<WifiManager> service) {
@@ -73,11 +73,13 @@ final class SystemLink {
     // Checking only the phone's Wi-Fi connection would miss its own hotspot.
     // Keep the interface names in step with port_net_wifi_interface.
     static boolean usable(String name, InetAddress address, short prefix) {
-        if (!(address instanceof Inet4Address) || prefix < 1 || prefix > 30)
+        if (name == null || !(address instanceof Inet4Address) || prefix < 1 || prefix > 30)
             return false;
+        final String bridge = "ap_br_";
+        if (name.startsWith(bridge))
+            name = name.substring(bridge.length());
         int first = address.getAddress()[0] & 255;
-        return first > 0 && first != 127 && first < 224 && name != null
-                && name.matches("(wlan|swlan|wifi|ap|softap|br_ap)[0-9]*");
+        return first > 0 && first != 127 && first < 224 && name.matches("(wlan|swlan|wifi|ap|softap|br_ap)[0-9]*");
     }
 
     // Return true if an interface to a network, one that is up, has a usable address: not the phone's own loopback and no

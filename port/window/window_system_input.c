@@ -8,7 +8,7 @@
    A key comes by its scan code, its place on the keyboard, and is given on as
    a USB key number (HID usage) in the gamepad map. The mouse's motion is
    the system's raw input, which the pointer's speed settings do not touch.
-   While the game has the mouse, the pointer is hidden and held inside the window.
+   Capture hides the pointer and confines it when the window has room inside.
 
    What Windows does beside that, and what is done about it here: docs/desktops.md,
    "What a real Windows PC does". */
@@ -38,12 +38,14 @@
 #define PORT_SYSTEM_SCAN_OF_KEY 4u /* for map_key: a virtual key to its scan code, 0xe0 above an extended one */
 #define PORT_SYSTEM_ABSOLUTE_MAX 65535 /* last position along either axis in an absolute mouse report */
 #define PORT_SYSTEM_WHEEL_NOTCH 120
-#define PORT_SYSTEM_HOLD_MS 250u   /* the pointer's hold is looked at this often */
+#define PORT_SYSTEM_HOLD_MS 250u   /* minimum gap between checks of the hold */
 
 /* virtual keys: the first word of a key's message */
 enum
 {
 	PORT_SYSTEM_MOUSE_LEFT = 1, PORT_SYSTEM_MOUSE_RIGHT = 2, PORT_SYSTEM_PAUSE_KEY = 0x13, PORT_SYSTEM_ALT = 0x12,
+	PORT_SYSTEM_SNAPSHOT = 0x2c,
+	PORT_SYSTEM_LEFT_CONTROL = 0xa2, PORT_SYSTEM_RIGHT_CONTROL = 0xa3,
 	PORT_SYSTEM_LEFT_SHIFT = 0xa0, PORT_SYSTEM_RIGHT_SHIFT = 0xa1, PORT_SYSTEM_TEXT_KEY = 0xe7,
 	PORT_SYSTEM_LEFT_WINDOWS_KEY = 0x5b /* the right Windows key comes next */
 };
@@ -73,29 +75,28 @@ static struct
 	uint32_t message_time;
 	/* one of the system's own loops is under way: a move, a sizing, a menu */
 	int looping;
-	/* The left and right Shift and Ctrl keys held. The window tracks them by their messages.
-	   It also checks both Shift keys with Windows. */
-	int shifts[2], controls[2];
+	/* Shift presses have a separate state until Windows confirms them. */
+	int shifts[2], controls[2], print_screen;
 	unsigned buttons; /* the mouse's buttons held, a bit each */
 	int wheel_part;   /* the part of a wheel's notch turned so far */
 	/* For absolute motion, the position accounted for so far, in 1/65535 of a pixel.
 	   place_known marks a valid position. place_desktop selects all displays or just the main one. */
 	int64_t place_x, place_y;
 	int place_known, place_desktop;
-	/* the pointer is held and hidden; when its hold was last looked at. frame_press: a
-	   press on the window's frame made it active, and hold_waits: the hold that was
-	   asked for waits for the end of that press or of the system's loop */
+	/* hidden records whether we hid the pointer. hold_seen is the time of the last
+	   check of its bounds. A press on the frame (frame_press), a system loop or
+	   a change under Wine can delay capture (hold_waits). */
 	int hidden, frame_press, hold_waits;
 	int capturing; /* the latest request, including any made during the wait for Wine */
 	uint32_t hold_seen;
 	/* under Wine: a change to full screen or back is under way, or the desktop still has PORT_SYSTEM_CHANGE_MS for
-	   it. A hold waits for that too. CHANGED_AT: when the change ended, 0 while it goes on */
-	int changing;
+	   it. A hold waits for that too. CHANGED_AT: when the change ended, valid once settling begins. */
+	int changing, settling;
 	uint32_t changed_at;
-	/* under Wine, whether the desktop holds the pointer when it is asked to (port_system_motion_counts); the last
-	   mouse report the filter sees, and when the pointer was last taken again */
+	/* under Wine on Wayland, whether the filter assumes the pointer is held (port_system_motion_counts),
+	   when it last saw a mouse report and when it last tried to renew the hold */
 	int surely_held;
-	struct port_system_rect held_in; /* the window's inside at the last look */
+	struct port_system_rect held_in; /* last bounds used to check the hold */
 	uint32_t moved_at, retaken_at;
 } port_system_input;
 
@@ -125,7 +126,8 @@ int port_system_hold_waits(void)
 /* the keys that this file knows by themselves, by their USB HID usages */
 enum
 {
-	PORT_SYSTEM_ESCAPE = 41, PORT_SYSTEM_KEY_LEFT_CONTROL = 224, PORT_SYSTEM_KEY_LEFT_SHIFT = 225,
+	PORT_SYSTEM_ESCAPE = 41, PORT_SYSTEM_PRINT_SCREEN = 70,
+	PORT_SYSTEM_KEY_LEFT_CONTROL = 224, PORT_SYSTEM_KEY_LEFT_SHIFT = 225,
 	PORT_SYSTEM_KEY_RIGHT_CONTROL = 228, PORT_SYSTEM_KEY_RIGHT_SHIFT = 229
 };
 
@@ -155,33 +157,26 @@ static int port_system_made_up_control(void)
 		next.wparam == PORT_SYSTEM_ALT && (next.lparam & PORT_SYSTEM_EXTENDED) && next.time == port_system_input.message_time;
 }
 
-/* Sends the game the first Shift release that Windows can omit when both keys are down.
-   The release is missing if the window still tracks both keys but Windows reports just one down.
-   A release message from another program still counts even when the system's key state
-   does not reflect it. */
+enum { PORT_SYSTEM_SHIFT_UP, PORT_SYSTEM_SHIFT_MESSAGE, PORT_SYSTEM_SHIFT_CONFIRMED };
+
+/* Windows can omit the first Shift release. Both keys may be up by the next poll.
+   A posted press leaves the key state unchanged and needs its own release message. */
 static void port_system_check_shifts(void)
 {
-	int left, right;
-	if (!port_system_input.shifts[0] || !port_system_input.shifts[1])
-		return;
-	left = port_system_is_down(PORT_SYSTEM_LEFT_SHIFT);
-	right = port_system_is_down(PORT_SYSTEM_RIGHT_SHIFT);
-	if (left == right)
-		return;
-	port_system_input.shifts[left ? 1 : 0] = 0;
-	port_window_on_event();
-	port_window_on_key(left ? PORT_SYSTEM_KEY_RIGHT_SHIFT : PORT_SYSTEM_KEY_LEFT_SHIFT, 0);
-}
-
-/* Record which Shift keys Windows reports as down without sending
-   presses to the game. Do this when the window gains focus or a Windows
-   loop ends. The game waits for a new press. We need to track both keys
-   because Windows can omit the first release when both are down, even
-   if the window saw only one press. */
-static void port_system_shifts_now(void)
-{
-	port_system_input.shifts[0] = port_system_is_down(PORT_SYSTEM_LEFT_SHIFT);
-	port_system_input.shifts[1] = port_system_is_down(PORT_SYSTEM_RIGHT_SHIFT);
+	for (int side = 0; side < 2; side++)
+	{
+		int *state = &port_system_input.shifts[side];
+		if (*state == PORT_SYSTEM_SHIFT_UP)
+			continue;
+		if (port_system_is_down(side ? PORT_SYSTEM_RIGHT_SHIFT : PORT_SYSTEM_LEFT_SHIFT))
+			*state = PORT_SYSTEM_SHIFT_CONFIRMED;
+		else if (*state == PORT_SYSTEM_SHIFT_CONFIRMED)
+		{
+			*state = PORT_SYSTEM_SHIFT_UP;
+			port_window_on_event();
+			port_window_on_key(side ? PORT_SYSTEM_KEY_RIGHT_SHIFT : PORT_SYSTEM_KEY_LEFT_SHIFT, 0);
+		}
+	}
 }
 
 /* Translate a Windows key press or release to the key number the gamepad
@@ -212,16 +207,30 @@ static void port_system_key(uintptr_t virtual_key, intptr_t lparam, int down)
 	key = port_system_key_of(code, extended);
 	if (!key)
 		return;
-	port_window_on_key(key, down);
+	if (key == PORT_SYSTEM_PRINT_SCREEN)
+	{
+		/* Windows can report Print Screen only on release, including with Alt. */
+		if (!down && virtual_key == PORT_SYSTEM_SNAPSHOT && !port_system_input.print_screen && !port_system_input.looping)
+		{
+			port_system_player_is_here();
+			port_window_on_key(key, 1);
+		}
+		port_system_input.print_screen = down;
+	}
 	if (key == PORT_SYSTEM_KEY_LEFT_SHIFT || key == PORT_SYSTEM_KEY_RIGHT_SHIFT)
-		port_system_input.shifts[key == PORT_SYSTEM_KEY_RIGHT_SHIFT] = down;
+	{
+		const int right = key == PORT_SYSTEM_KEY_RIGHT_SHIFT;
+		port_system_input.shifts[right] = down ? PORT_SYSTEM_SHIFT_MESSAGE : PORT_SYSTEM_SHIFT_UP;
+		port_system_check_shifts();
+	}
+	port_window_on_key(key, down);
 	if (key == PORT_SYSTEM_KEY_LEFT_CONTROL || key == PORT_SYSTEM_KEY_RIGHT_CONTROL)
 		port_system_input.controls[key == PORT_SYSTEM_KEY_RIGHT_CONTROL] = down;
 }
 
 /* ---- the system's shortcuts ---- */
 
-/* Five presses of Shift (walk), holding right Shift for eight seconds or
+/* Five presses of Shift, holding right Shift for eight seconds or
    holding Num Lock for five can open a prompt that takes the game's focus.
    While the window has focus, disable the shortcuts for accessibility
    features that are off. Leave enabled features alone. Restore the
@@ -245,9 +254,17 @@ static void port_system_restore_shortcuts(void)
 {
 	int i;
 	for (i = 0; i < PORT_SYSTEM_HELP_COUNT; i++)
-		if (__atomic_exchange_n(&port_system_help_changed[i], 0, __ATOMIC_ACQ_REL))
+		if (__atomic_exchange_n(&port_system_help_changed[i], 0, __ATOMIC_SEQ_CST))
 			port_system.parameter(port_system_help_kinds[i].set, port_system_help_kinds[i].size,
 				&port_system_help_before[i], 0);
+}
+
+/* At the program's exit another thread runs this, and the focus can still come to the window after it. */
+static int port_system_exiting;
+static void port_system_shortcuts_at_exit(void)
+{
+	__atomic_store_n(&port_system_exiting, 1, __ATOMIC_SEQ_CST);
+	port_system_restore_shortcuts();
 }
 
 /* Save and disable active shortcuts only for features the player has turned off. */
@@ -255,25 +272,28 @@ static void port_system_disable_unused_shortcuts(void)
 {
 	static int at_exit;
 	int i;
-	for (i = 0; i < PORT_SYSTEM_HELP_COUNT; i++)
+	for (i = 0; i < PORT_SYSTEM_HELP_COUNT && !__atomic_load_n(&port_system_exiting, __ATOMIC_SEQ_CST); i++)
 	{
 		struct port_system_help help;
 		memset(&help, 0, sizeof(help));
 		help.size = port_system_help_kinds[i].size;
-		if (port_system_help_changed[i] || !port_system.parameter(port_system_help_kinds[i].get, help.size, &help, 0) ||
+		if (__atomic_load_n(&port_system_help_changed[i], __ATOMIC_SEQ_CST) ||
+			!port_system.parameter(port_system_help_kinds[i].get, help.size, &help, 0) ||
 			(help.flags & PORT_SYSTEM_HELP_ON) || !(help.flags & PORT_SYSTEM_HELP_SHORTCUT))
 			continue;
 		port_system_help_before[i] = help;
 		help.flags &= ~(PORT_SYSTEM_HELP_SHORTCUT | PORT_SYSTEM_HELP_ASKS);
 		if (port_system.parameter(port_system_help_kinds[i].set, help.size, &help, 0))
-			__atomic_store_n(&port_system_help_changed[i], 1, __ATOMIC_RELEASE);
+			__atomic_store_n(&port_system_help_changed[i], 1, __ATOMIC_SEQ_CST);
 	}
 	if (!at_exit)
-		at_exit = atexit(port_system_restore_shortcuts) == 0;
+		at_exit = atexit(port_system_shortcuts_at_exit) == 0;
+	if (__atomic_load_n(&port_system_exiting, __ATOMIC_SEQ_CST)) /* the exit came meanwhile */
+		port_system_restore_shortcuts();
 }
 
 /* Infers from focus loss with Ctrl held whether Windows took Escape for its Start menu.
-   The game needs Escape to pause behind the menu. This excludes move, resize and menu loops
+   Escape can pause play with the default map. The check excludes move, resize and menu loops
    and switches with Alt or a Windows key, and avoids monitoring keystrokes in other programs.
    A virus scanner can mistake a desktop-wide keyboard hook for a keylogger. */
 static int port_system_start_kept(void)
@@ -354,8 +374,8 @@ enum
 
 /* Pass a mouse button's press or release to window_player.c. Leave out a
    press during a system loop.
-   While any button is held the mouse's messages stay the window's wherever
-   the pointer goes, so a release outside it is not lost (the pointer is not
+   Ask Windows for mouse messages from the first press to the last release
+   so a release outside the window can still reach it (the pointer is not
    always held inside: HALO2_PORT_WINDOW_CAPTURE=0). */
 static void port_system_button(unsigned button, int down)
 {
@@ -395,8 +415,8 @@ static void port_system_wheel_came(int turned)
 
 /* ---- the pointer's hold ---- */
 
-/* The window's inside, on the desktop; 0 when it has none (minimized, or
-   cut to its frame). */
+/* Get the pointer's bounds on the desktop. Return 0 if the client area
+   is unavailable or empty. Under Wine leave out the last column when possible. */
 static int port_system_inside(struct port_system_rect *rect)
 {
 	struct port_system_point corner[2];
@@ -434,7 +454,7 @@ void port_system_doubt_hold(void)
 
 void port_system_hold_follows(void)
 {
-	struct port_system_rect inside = {0, 0, 0, 0}; /* as long as it is minimized */
+	struct port_system_rect inside = {0, 0, 0, 0}; /* empty fallback for a failed query */
 	port_system_inside(&inside);
 	if (!port_system_same(&inside, &port_system_input.held_in))
 		port_system_doubt_hold();
@@ -493,7 +513,7 @@ static void port_system_let_go_for_now(void)
 	port_system_input.hold_waits = 1;
 }
 
-/* Check the pointer's bounds a few times a second and restore them if
+/* Check the pointer's bounds at most once per 250 ms and restore them if
    they change while the game holds the pointer. All programs share
    these bounds. Another program or a window that Windows opens can
    change them without telling the game. */
@@ -507,8 +527,8 @@ static void port_system_keep_hold(uint32_t now)
 		port_system.clip(&wanted);
 }
 
-/* Under Wine, lets the pointer go before a change to full screen or back, at the center of the window's
-   current or saved windowed bounds. The pointer is held again once the desktop has had time for all of the change.
+/* Under Wine, release a hidden pointer before switching to full screen or back, at the center of the
+   current or saved windowed bounds. Resume capture when the wait ends if still requested.
    The reason: on a Linux desktop the window under Wine is another program's to place. GNOME moves the
    pointer that a window holds as far as the window's corner moves, but the other way. It can end outside
    the window, and the mouse then turns nothing.
@@ -530,7 +550,7 @@ void port_system_change_begins(const struct port_system_rect *small)
 	if (!port_system.wine_version)
 		return;
 	port_system_input.changing = 1;
-	port_system_input.changed_at = 0;
+	port_system_input.settling = 0;
 	if (port_system_input.hidden)
 		port_system_let_go_in(small);
 }
@@ -538,6 +558,7 @@ void port_system_change_begins(const struct port_system_rect *small)
 void port_system_change_ends(void)
 {
 	port_system_input.changed_at = port_system_now();
+	port_system_input.settling = 1;
 }
 
 /* Resume pointer confinement if the game requested it and the wait is over.
@@ -546,7 +567,7 @@ void port_system_change_ends(void)
    buttons must be up. */
 static void port_system_end_hold_waits(void)
 {
-	if (port_system_input.changing && port_system_input.changed_at &&
+	if (port_system_input.changing && port_system_input.settling &&
 		port_system_now() - port_system_input.changed_at >= PORT_SYSTEM_CHANGE_MS)
 		port_system_input.changing = 0;
 	if (!port_system_hold_waits() || port_system_input.looping || port_system_input.changing ||
@@ -563,9 +584,9 @@ static void port_system_end_hold_waits(void)
    been over that window and the mouse is present when confinement starts.
    Moving or resizing the window can silently release the pointer. It can
    then leave the window and the view stops turning.
-   Renew confinement when the player starts moving the mouse after the
-   window opens, moves or changes size, or an input device comes or goes.
-   Wait for two mouse reports less than 100 ms apart before renewing
+   A change in the window's bounds or a change in the input folder
+   detected after a pause puts the hold in doubt. With the pointer
+   hidden, wait for two reports less than 100 ms apart before renewing
    it. A report can count even if the mouse does not move. Entering the
    window can produce a single motion of hundreds of pixels, and Wine
    generates a motion when the window gains focus.
@@ -574,7 +595,7 @@ static void port_system_end_hold_waits(void)
 #define PORT_SYSTEM_DEVICES "\\\\?\\unix/dev/input" /* Linux's folder of input devices, by Wine's name for it */
 #define PORT_SYSTEM_PAUSE_MS 100u /* without a mouse report: the next one starts a new row, and a mouse may be new */
 #define PORT_SYSTEM_RETAKEN_MS 100u
-#define PORT_SYSTEM_LEAP 50 /* more than a hand's first motion after a rest */
+#define PORT_SYSTEM_LEAP 50 /* limit per axis after a pause */
 static int port_system_motion_counts(const struct port_system_raw_input *input)
 {
 	const uint32_t now = port_system_now();
@@ -603,17 +624,19 @@ static int port_system_motion_counts(const struct port_system_raw_input *input)
 
 /* ---- what the window tells ---- */
 
-/* Forget held buttons, Shift keys, partial wheel turns and the last absolute mouse position. */
+/* Forget held buttons, Shift keys, Print Screen, partial wheel turns and the last absolute mouse position. */
 static void port_system_clear_input(void)
 {
 	port_system_input.buttons = 0;
-	port_system_input.shifts[0] = port_system_input.shifts[1] = 0;
+	port_system_input.shifts[0] = port_system_input.shifts[1] = PORT_SYSTEM_SHIFT_UP;
+	port_system_input.print_screen = 0;
 	port_system_input.wheel_part = 0;
 	port_system_input.place_known = 0;
 }
 
 /* Release mouse capture on focus loss if a button is held. Clear the
-   saved input state and forget any press on the window's frame. */
+   saved presses, including any on the frame, except for Ctrl. The caller
+   clears Ctrl after reporting the loss. */
 static void port_system_let_input_go(void)
 {
 	if (port_system_input.buttons && port_system.leave_mouse)
@@ -629,10 +652,7 @@ void port_system_focus_came(int gained)
 {
 	const int start = !gained && port_system_start_kept();
 	if (gained)
-	{
-		port_system_shifts_now();
 		port_system_disable_unused_shortcuts();
-	}
 	else
 	{
 		port_system_let_input_go();
@@ -647,9 +667,9 @@ void port_system_focus_came(int gained)
 	}
 }
 
-/* Clears the game's input at both ends of a Windows move, resize or menu loop,
-   which can consume key and button releases. Frees the pointer during the loop
-   but leaves mouse capture to Windows because releasing it here would end the loop. */
+/* Release the game's keys and buttons at both ends of a Windows move, resize
+   or menu loop, which can consume releases. A wheel notch in progress finishes.
+   Free the pointer but leave mouse capture to Windows so the loop can continue. */
 void port_system_loop(int on)
 {
 	if (on == port_system_input.looping)
@@ -659,7 +679,11 @@ void port_system_loop(int on)
 	port_system_input.looping = on;
 	port_system_clear_input();
 	if (!on)
-		port_system_shifts_now();
+	{
+		/* The loop may have consumed a release. Keep only Ctrl presses the game saw. */
+		port_system_input.controls[0] &= port_system_is_down(PORT_SYSTEM_LEFT_CONTROL);
+		port_system_input.controls[1] &= port_system_is_down(PORT_SYSTEM_RIGHT_CONTROL);
+	}
 	port_window_on_loop(on);
 }
 

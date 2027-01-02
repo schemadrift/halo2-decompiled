@@ -5,7 +5,7 @@
 
    Cases outside this check                         Why a second warning can be missed
    Lose, read on the same open handle, lose again  No name lookup reaches drives.c between the losses.
-   Lose a pack or t:, reconnect it, lose it again  Neither has a probe that confirms its return.
+   Lose a pack or t:, reconnect it, lose it again  Only the map watcher confirms a return, for a map the game gave up.
    Lose d:, read another file, lose d: again       If the menu stays unreadable, the probe cannot confirm recovery. */
 #define _GNU_SOURCE
 #include <assert.h>
@@ -38,13 +38,17 @@ static int test_time(clockid_t clock, struct timespec *time)
 #define PORT_SYMBOL(name, symbol)
 #include "../errors.c"
 #include "../paths.c"
+#include <sys/statvfs.h>
+static int unknown_space;
+#define statvfs(path, disk) (unknown_space ? (errno = EIO, -1) : statvfs(path, disk))
 #include "../drives.c"
+#undef statvfs
 #define nanosleep(delay, left) ((void)0)
 #include "../lost_files.c"
 #include "../../window/window_test_search.h"
 
-/* Use the real paths and file calls, with a switch for a lost folder
-   and another for a file that opens but cannot be read. */
+/* Use the real path code. Stand in for folder lookups, and let a
+   file open even when its reads will fail. */
 const struct port_map_copy port_map_copies[PORT_MAP_COPIES];
 int port_disc_in_image(const char *path) { return 0; }
 int port_disc_look(const char *path, struct port_disc_status *status)
@@ -67,7 +71,20 @@ void port_disc_close(struct port_disc_file *file) { close(file->descriptor); }
 void port_host_player_say(const char *prefix, const char *text) { warnings++; }
 void port_host_player_note(const char *prefix, const char *text) { notes++; }
 void port_player_log_back(void) {}
-void port_player_say_end(const char *prefix, const char *text) { abort(); }
+
+/* The trial folder has no saves to count. */
+long port_saves_count(const char *folder, uint64_t *bytes)
+{
+	*bytes = 0;
+	return 0;
+}
+
+/* A successful trial write says nothing about the free space. */
+void port_player_say_end(const char *prefix, const char *text)
+{
+	assert(unknown_space && strstr(text, "could not check") && !strstr(text, "There is room"));
+	unknown_space = 0;
+}
 
 static char drive;
 
@@ -164,7 +181,7 @@ static const char *replay(struct path path, unsigned *key)
 	return NULL;
 }
 
-/* Two losses an hour apart, then ten brief interruptions in three seconds. */
+/* Two losses an hour apart. On u: and d: add ten brief interruptions in three seconds. */
 static void twice(void)
 {
 	reset();
@@ -192,6 +209,32 @@ static void twice(void)
 		fault(ENOENT);
 		assert(warnings == 3);
 	}
+}
+
+/* The map watcher asks whether reads of a drive have failed in this run. A file that is not there is no such failure, nor
+   is a failed write. It tells of a pack's return once, and a second loss has its line again. */
+static void failed_reads(void)
+{
+	assert(!port_drive_make('d', "./d") && !port_drive_make('u', "./u"));
+	gone = silent = 0;
+	port_drive_fault('d', ENOENT, PORT_DRIVE_READ);
+	port_drive_fault('u', EIO, PORT_DRIVE_WRITE);
+	assert(!port_drive_read_failed('d') && !port_drive_read_failed('u'));
+	port_drive_fault('d', EIO, PORT_DRIVE_READ);
+	assert(port_drive_read_failed('d') && !port_drive_read_failed('u') && !port_drive_read_failed('t'));
+	gone = 1;
+	warnings = notes = 0;
+	port_pack_file_fault("elsewhere/pack/a.map", ENOENT);
+	assert(port_drive_read_failed('t') && warnings == 1);
+	gone = 0;
+	port_drive_back('t');
+	port_drive_back('t');
+	assert(notes == 1);
+	seconds += 3600;
+	gone = 1;
+	port_pack_file_fault("elsewhere/pack/a.map", ENOENT);
+	assert(warnings == 2);
+	gone = 0;
 }
 
 /* A test write from the save retry code can also establish recovery.
@@ -303,6 +346,7 @@ int main(void)
 	FILE *menu = fopen("d/Maps/MainMenu.map", "w");
 	assert(menu && fputc('x', menu) == 'x' && !fclose(menu));
 	int failed = 0;
+	failed_reads();
 	for (const char *p = "udzn"; *p; p++)
 	{
 		drive = *p;
@@ -316,6 +360,9 @@ int main(void)
 		else
 			twice();
 	}
+	unknown_space = 1;
+	port_drives_want_room('u', 1);
+	assert(!unknown_space);
 	copies_return();
 	gone = silent = 0;
 	const int errors[] = {EIO, ENXIO, ENODEV, ESTALE, ETIMEDOUT, EHOSTDOWN, EHOSTUNREACH, ENETDOWN, ENETUNREACH,

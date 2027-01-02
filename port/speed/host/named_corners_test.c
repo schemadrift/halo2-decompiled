@@ -10,8 +10,8 @@
    compares the triangles in order.
 
    The test generates random draws of every primitive the cull accepts.
-   Indexed draws have 3 to 90 corners that refer to up to 40 vertices.
-   Other draws use each of 1 to 40 vertices once. Some vertices need
+   Indexed draws start with 3 to 90 corners among up to 40 vertices.
+   Other draws start with 1 to 40 vertices. Some vertices need
    clipping, some share a position and some have a NaN texture coordinate.
    The test varies the cull mode, depth test and depth clipping. Some
    rectangles leave many triangles outside. In one draw in six the test
@@ -159,7 +159,7 @@ static unsigned test_device(D3DPRIMITIVETYPE kind, struct port_vertex_out const 
 	struct port_triangle **at)
 {
 	static struct port_triangle between[2048];
-	unsigned made = port_assemble(kind, list, count, a, 512, 1.0f, 0);
+	unsigned made = port_assemble(kind, list, count, a, 512, 1.0f, 0, near);
 	*at = a;
 	if (pixel->depth == D3DZB_USEW)
 	{

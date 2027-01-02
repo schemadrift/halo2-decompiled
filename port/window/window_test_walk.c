@@ -5,8 +5,10 @@
    mouse, and another program to go to.
 
    Start at main. Each turn, step chooses a player action, run_frames presents
-   eleven frames, and rules checks the result. The first part of the file
-   supplies the simulated PC and the gamepad that the game reads.
+   eleven frames, and rules checks the result. A drag also runs eleven frames
+   and checks the rules before moving. While Wine settles, rules skips the
+   checks. The first part supplies the simulated PC and the gamepad that
+   the game reads.
    The walk links without the game's menu code, so the window always
    uses the play map, just as in the standalone graphics tests.
 
@@ -17,9 +19,11 @@
    Full screen covers its display.
 
        made_up_walk SEED STEPS [wine] [v]
+       made_up_walk keys shifts|printscreen|fullscreen|look
 
-   A seed always gives the same steps. The first rule broken is printed with the
-   steps before it (v: every step as it is made). HALO2_PORT_WINDOW_THREAD says
+   The seed fixes the sequence of random numbers. The steps also depend on
+   the window's state. The first rule broken is printed with up to 16 steps,
+   including that step (v prints each step). HALO2_PORT_WINDOW_THREAD says
    who takes the window's messages, as in the game.
 
    With wine the test simulates Wine on a desktop that takes its time to make
@@ -158,6 +162,10 @@ static void run_sent(void)
 
 enum { WALK_SEND_WAIT_SECONDS = 20 };
 
+/* two_threads_test.c: what happens on the window's thread just before a message of another thread reaches it,
+   and again as soon as that message is answered */
+static void (*at_send)(uint32_t message, uintptr_t wparam, int answered);
+
 /* Send the window a message and wait for its answer, which goes into *result.
    Return 1 if the answer came in time. On the thread that opened the window
    the message is handled at once. The caller's own timeout is not used. The
@@ -169,16 +177,22 @@ static intptr_t PORT_SYSTEM_CALL my_send(void *window, uint32_t message, uintptr
 {
 	struct sent *one;
 	struct timespec until;
+	int answered;
 	if (port_host_thread_id() == queue.owner)
 	{
 		*result = (uintptr_t)handle(message, wparam, lparam);
 		return 1;
 	}
+	if (at_send)
+		at_send(message, wparam, 0);
 	clock_gettime(CLOCK_REALTIME, &until);
 	until.tv_sec += WALK_SEND_WAIT_SECONDS;
 	one = new_message(message, wparam, lparam);
 	pthread_mutex_lock(&queue.lock);
-	return send_and_wait(one, &until, result);
+	answered = send_and_wait(one, &until, result);
+	if (at_send)
+		at_send(message, wparam, 1);
+	return answered;
 }
 
 /* Send a player or system message and wait for the window to handle it
@@ -387,6 +401,8 @@ static const char *my_wine_version(void)
 {
 	return "made up";
 }
+static void set_focus(int on);
+static int leaves_as_it_opens; /* the program's text window comes in front of the window at once */
 /* (the window that opens has the focus) */
 static int PORT_SYSTEM_CALL my_show(void *window, int how)
 {
@@ -403,7 +419,11 @@ static int PORT_SYSTEM_CALL my_show(void *window, int how)
 	{
 		pc.focus = 1;
 		handle(PORT_SYSTEM_SET_FOCUS, 0, 0);
+		if (leaves_as_it_opens)
+			set_focus(0);
 	}
+	else if (how == PORT_SYSTEM_HIDE)
+		pc.style &= ~PORT_SYSTEM_VISIBLE;
 	return 1;
 }
 static intptr_t PORT_SYSTEM_CALL my_dispatch(const struct port_system_message *message)
@@ -630,6 +650,7 @@ static int PORT_SYSTEM_CALL my_set_placement(void *window, const struct port_sys
 {
 	lock_pc();
 	pc.normal = placement->normal;
+	pc.style |= PORT_SYSTEM_VISIBLE; /* the system shows the window too */
 	apply_restore_rect();
 	unlock_pc();
 	if (placement->show == SHOWN_MAXIMIZED)
@@ -890,8 +911,8 @@ static int broken(const char *rule)
 
 /* Return 1 if the gamepad matches the input the game should see.
    Losing focus or starting a move or resize clears the expected input,
-   even for keys still down. The stick goes to 32767. The walk key
-   pushes it only part of the way. */
+   even for keys still down. With W down, a positive push below 32000
+   counts as walking. */
 static int input_rules(void)
 {
 	return check_walk_pad(want, want_shot, want[SLOW] ?
@@ -899,9 +920,9 @@ static int input_rules(void)
 }
 
 /* Return 1 if the pointer keeps its rules, or report the first broken one and return 0.
-   With the focus the pointer is hidden and held in the window's inside (not looked at while the
-   left button is down, which may be on the title bar). Without it, and while the window is held
-   by its title bar, the pointer has the whole desktop. */
+   Check for a hidden pointer held inside a focused window when it has an inside,
+   is not minimized or being dragged or resized, and the left button is up.
+   Without focus or during a drag or resize the pointer has the whole desktop. */
 static int pointer_rules(void)
 {
 	const rect_t all = desktop();
@@ -1004,7 +1025,7 @@ static void drag(void)
 	int x = pick(3000) - 100;
 	const int y = pick(600), width = pc.at.right - pc.at.left, height = pc.at.bottom - pc.at.top;
 	if (!displays[1].there && x > 1100)
-		x = 1100; /* the pointer comes no further on the first display */
+		x = 1100; /* leave 180 pixels of display from the left edge of the window */
 	did("dragged by its title bar to %d, %d", x, y);
 	pc.left = 1;
 	if (!pc.focus)
@@ -1128,7 +1149,7 @@ static void press_fullscreen_key(void)
 	tell(PORT_SYSTEM_KEY_UP, F11, key_message_parameter(F11_SCAN, 0));
 }
 
-/* Maximize or restore the window when its title bar is available. */
+/* Maximize or restore when the title bar is available and Wine has settled. */
 static void click_maximize_button(void)
 {
 	did("the maximize button");
@@ -1243,6 +1264,117 @@ static void step(void)
 		pc.left = 0; /* a button held as the focus goes comes up elsewhere */
 }
 
+static void check_keys(const char *what, int passed)
+{
+	printf("%s keys %s\n", passed ? "PASS" : "FAIL", what);
+	broken_rules += !passed;
+}
+
+static void shift_checks(void)
+{
+	enum { together, late_release, late_state };
+	static const struct
+	{
+		int first, last, timing;
+		const char *what;
+	} cases[] = {
+		{SLOW, OTHER_SHIFT, together, "releasing left then right before the next poll restores full speed"},
+		{OTHER_SHIFT, SLOW, together, "releasing right then left before the next poll releases X too"},
+		{SLOW, OTHER_SHIFT, late_release, "a poll can see both keys up before the last message"},
+		{SLOW, OTHER_SHIFT, late_state, "a poll can confirm a Shift press after the message"}
+	};
+	enum { pad_x = 2 };
+	setenv("HALO2_PORT_WINDOW_MAP", "x:rshift", 1);
+	run_frames();
+	press(WALK_ON, 1);
+	for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+	{
+		if (cases[i].timing == late_state)
+		{
+			press(OTHER_SHIFT, 1);
+			tell(PORT_SYSTEM_KEY_DOWN, SHIFT, key_message_parameter(LEFT_SHIFT_SCAN, 1));
+			lock_pc();
+			pc.keys[LEFT_SHIFT] = 1;
+			unlock_pc();
+		}
+		else
+		{
+			press(SLOW, 1);
+			press(OTHER_SHIFT, 1);
+		}
+		run_frames();
+		check_keys("both Shifts walk and press X", pad.left_y > 0 && pad.left_y < 32767 && pad.analog[pad_x]);
+		press(cases[i].first, 0);
+		if (cases[i].timing == late_release)
+		{
+			lock_pc();
+			pc.keys[key[cases[i].last].side] = 0;
+			unlock_pc();
+		}
+		else
+			press(cases[i].last, 0);
+		run_frames();
+		check_keys(cases[i].what, pad.left_y == 32767 && !pad.analog[pad_x]);
+		if (cases[i].timing == late_release)
+			press(cases[i].last, 0);
+	}
+
+	/* Posted messages leave the system's key state alone. */
+	tell(PORT_SYSTEM_KEY_DOWN, SHIFT, key_message_parameter(LEFT_SHIFT_SCAN, 1));
+	tell(PORT_SYSTEM_KEY_DOWN, SHIFT, key_message_parameter(RIGHT_SHIFT_SCAN, 1));
+	tell(PORT_SYSTEM_KEY_UP, SHIFT, key_message_parameter(RIGHT_SHIFT_SCAN, 0));
+	run_frames();
+	check_keys("a posted left Shift waits for its release", pad.left_y > 0 && pad.left_y < 32767 && !pad.analog[pad_x]);
+	tell(PORT_SYSTEM_KEY_UP, SHIFT, key_message_parameter(LEFT_SHIFT_SCAN, 0));
+	run_frames();
+	check_keys("the posted release ends the walk", pad.left_y == 32767);
+}
+
+static void print_screen_checks(const char *mode)
+{
+	enum { print_screen = 0x2c, scan = 0x137, alt_scan = 0x54, alt_context = 1 << 29 };
+	static const struct
+	{
+		int alt, paired, looping;
+		const char *what;
+	} cases[] = {
+		{0, 0, 0, "Print Screen with only a release counts once"},
+		{1, 0, 0, "Alt and Print Screen with only a release count once"},
+		{0, 1, 0, "a Print Screen press with its release counts once"},
+		{0, 0, 1, "a Print Screen release during a move does nothing"}
+	};
+	const int full = !strcmp(mode, "fullscreen"), look = !strcmp(mode, "look");
+	if (full)
+		setenv("HALO2_PORT_WINDOW_FULLSCREEN_KEY", "printscreen", 1);
+	else if (look)
+		setenv("HALO2_PORT_LOOK_KEY", "printscreen", 1);
+	else
+		setenv("HALO2_PORT_WINDOW_MAP", "a:printscreen", 1);
+	run_frames();
+	for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+	{
+		const int was_full = port_window.fullscreen, tap = !cases[i].looping;
+		const unsigned looks = port_window_look_presses();
+		if (cases[i].looping)
+			loop_begins();
+		if (cases[i].paired)
+			tell(PORT_SYSTEM_KEY_DOWN, print_screen, key_message_parameter(scan, 1));
+		if (cases[i].alt)
+			tell(PORT_SYSTEM_ALT_KEY_UP, print_screen, key_message_parameter(alt_scan, 0) | alt_context);
+		else
+			tell(PORT_SYSTEM_KEY_UP, print_screen, key_message_parameter(scan, 0));
+		before_read(0);
+		const int acted = port_window.fullscreen == (full && tap ? !was_full : was_full) &&
+			port_window_look_presses() == looks + (look && tap) && pad.analog[PAD_A] == (!full && !look && tap ? 255 : 0);
+		before_read(0);
+		const int quiet = !pad.analog[PAD_A];
+		before_read(0);
+		check_keys(cases[i].what, acted && quiet && !pad.analog[PAD_A]);
+		if (cases[i].looping)
+			loop_ends();
+	}
+}
+
 int main(int count, char **words)
 {
 	const int steps = count > 2 ? atoi(words[2]) : 1000;
@@ -1257,6 +1389,15 @@ int main(int count, char **words)
 	pc.helps[1] = 0x1e;
 	pc.helps[2] = 0x7e;
 	pc.room = desktop();
+	if (count == 3 && strcmp(words[1], "keys") == 0)
+	{
+		if (!strcmp(words[2], "shifts"))
+			shift_checks();
+		else
+			print_screen_checks(words[2]);
+		printf("done %d\n", broken_rules);
+		return broken_rules != 0;
+	}
 	did("the window opens");
 	run_frames();
 	my_client(THE_WINDOW, &inside);

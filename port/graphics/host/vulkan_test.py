@@ -23,7 +23,7 @@ def main():
         sys.exit(why)
 
     # These host tests normally link the 32-bit device. Run them here too
-    # so a host without 32-bit libraries can check the same draws.
+    # so a host without 32-bit libraries can check vertices and texture data.
     device = sorted((folder / "obj").glob("*.o"))
     env = test_settings.fresh(MALLOC_ARENA_MAX="1", MALLOC_MMAP_MAX_="0", HALO2_PORT_RASTER_THREADS="2")
     for name in ("boundaries_test", "stream_test", "decode_test"):
@@ -38,7 +38,7 @@ def main():
     subprocess.run([*card_tests.LAYER_CC, "-I", folder / "platform", GRAPHICS / "host/vulkan_test.c",
                     *objects, "-Wl,--wrap=port_pixel_push_words,--wrap=port_triangle_perspective,--wrap=pthread_create",
                     "-Wl,--wrap=fopen,--wrap=fwrite,--wrap=fclose,--wrap=fsync,--wrap=port_file_replace",
-                    "-Wl,--wrap=pthread_cond_wait,--wrap=pthread_cond_clockwait",
+                    "-Wl,--wrap=pthread_cond_wait,--wrap=pthread_cond_clockwait,--wrap=port_window_room_driver",
                     "-no-pie", "-lm", "-ldl", "-lpthread", "-o", program], check=True)
     requested_slots = 5  # The backend raises this to 8, its minimum.
     requested_megabytes = 4096 + 3  # The backend keeps the low twelve bits, which give 3 MB.
@@ -51,10 +51,10 @@ def main():
         sys.stderr.write(orders.stderr[-2000:])
         sys.exit("Vulkan order search failed")
     result = subprocess.run([program], env=env, stderr=subprocess.PIPE, text=True)
-    # The test submits the same stencil difference twice. Only the eighth difference
+    # The two stencil differences have distinct coordinates. Only the eighth difference
     # should produce a report. The ninth should produce none.
     stencil = "most apart (0 depth steps) at 4, 2: 00123400 against 00123401"
-    if result.returncode or result.stderr.count(stencil) != 1:
+    if result.returncode or result.stderr.count("most apart (0 depth steps)") != 1 or stencil not in result.stderr:
         sys.stderr.write(result.stderr)
         sys.exit("Vulkan tests failed or the stencil report did not identify the differing pixel")
 

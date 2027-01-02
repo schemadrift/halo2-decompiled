@@ -5,17 +5,17 @@
    and the place it was called with, however late the second thread comes to it
    (HALO2_PORT_SECOND_THREAD=late: when the game's thread waits for room or for queued calls to finish).
 
-   Two rows are what the game asks before it writes: vertices after a busy test, texels after a lock; and
-   other calls that have to find the device's work done are made with a draw in the queue. Then the
-   states read back, a visibility test's count, a texture released while it is set, a picture rounded
-   another way, and more calls than the queue holds.
+   Two rows are what the game asks before it writes: vertices after a busy test, texels after a lock.
+   Then the states read back, a visibility test's count, other calls that have to find the device's
+   work done, a texture released while it is set, a picture rounded another way, and more calls than
+   the queue holds.
 
    next_tick reuses memory after a swap and sixty_pictures measures
    whether a 12 ms tick and a 27 ms draw run together. "pace" times
    300 intervals and "lost" needs the watch to lose the first submission.
 
-   With the word "broken" the game's side writes over vertices that a queued draw still needs and does not
-   ask: HALO2_PORT_SECOND_THREAD=check has to find that.
+   With the word "broken" the game's side writes over vertices after the reader finishes but before
+   the device checks the memory. HALO2_PORT_SECOND_THREAD=check has to find that.
 
    Start with the rows table. It pairs each drawing function with the function that gives the expected
    color of each cell. rows_picture draws and checks those rows. main runs the other tests afterward.
@@ -79,7 +79,7 @@ static void corners(corner_words *to, int cell, int row, DWORD color, DWORD othe
 	}
 }
 
-static void given_rectangle(int cell, int row, DWORD color)
+static void begin_rectangle(int cell, int row, DWORD color)
 {
 	corner_words four[4];
 	corners(four, cell, row, color, color);
@@ -91,6 +91,11 @@ static void given_rectangle(int cell, int row, DWORD color)
 		D3DDevice_SetVertexData4f(texture_program[0].from, coordinates[0], coordinates[1], coordinates[2], coordinates[3]);
 		D3DDevice_SetVertexData4f(D3DVSDE_VERTEX, four[i].place[0], four[i].place[1], four[i].place[2], four[i].place[3]);
 	}
+}
+
+static void given_rectangle(int cell, int row, DWORD color)
+{
+	begin_rectangle(cell, row, color);
 	D3DDevice_End();
 }
 
@@ -129,7 +134,7 @@ static void indexed_rectangle(int first)
 
 /* ---- the rows, each with one thing the game writes over ---- */
 
-/* Give each test its own row of vertices so queued draws can still read the preceding rows. */
+/* Give the four rows that use the buffer separate vertices so queued draws can still read them. */
 enum
 {
 	CORNERS_PER_ROW = 4 * CELLS,
@@ -569,7 +574,6 @@ static void visibility_pictures(void)
 	begin_picture();
 	given_rectangle(0, 0, WHITE);
 	check("a visibility test's count, two pictures later", count_of(VISIBILITY_INDEX) == PIXELS_PER_CELL);
-	/* the same test again, and at once its new count */
 	draw_counted_cells(VISIBILITY_INDEX, 3);
 	check("a visibility test's count in the picture that ended it", count_of(VISIBILITY_INDEX) == 3 * PIXELS_PER_CELL);
 	D3DDevice_Swap(0);
@@ -581,8 +585,8 @@ static void __cdecl called_back(DWORD)
 }
 
 /* Checks the calls that have to find the device's work done.
-   It queues a draw before each call and checks that every queued call
-   has run when that call returns (port_calls_away is 0). */
+   Draw before each call and check that no calls remain queued
+   when it returns (port_calls_away is 0). */
 static void asking_picture(void)
 {
 	static D3DCubeTexture *cube;
@@ -639,7 +643,7 @@ static void asking_picture(void)
 }
 
 /* Makes the calling thread round floats down, or as usual when DOWN is false.
-   On x86 the bits 0x6000 of the control word choose the rounding, and 0x2000 is down.
+   On x86 bits 0x6000 of MXCSR choose the SSE rounding mode, and 0x2000 is down.
    On ARM bits 22 and 23 choose it, and the value 2 is down. As usual is 0 on both. */
 static void round_down(bool down)
 {
@@ -738,6 +742,7 @@ static void full_picture(void)
 /* Put one known-length draw in the real queue. The test has the game's
    calling convention, the queue and the callback have the host's. */
 extern "C" void *__cdecl port_second_call(void (__cdecl *run)(void const *), __SIZE_TYPE__ bytes);
+extern "C" int __cdecl port_second_ready(void);
 extern "C" void __cdecl port_second_wait(void);
 extern "C" void __cdecl port_gamepad_film(int shown);
 
@@ -788,10 +793,10 @@ static bool sixty_pictures(bool queued)
 /* Read the front buffer after reusing a resource. The first call of
    each new tick must protect the old draw by itself. No test helper
    that drains the queue comes between Swap and the reuse. */
-static bool front_is(DWORD color)
+static bool front_is(DWORD color, int cell = 0)
 {
 	D3DSurface *front = D3DDevice_GetBackBuffer2(-1);
-	DWORD const pixel = surface_word_at(front, CELL_WIDTH / 2, CELL_HEIGHT / 2);
+	DWORD const pixel = surface_word_at(front, cell * CELL_WIDTH + CELL_WIDTH / 2, CELL_HEIGHT / 2);
 	D3DResource_Release(front);
 	return (pixel | 0xff000000u) == color;
 }
@@ -838,19 +843,58 @@ static void lock_movie_texture(void)
 
 static void reuse_bitmap_page(void)
 {
+	static struct
+	{
+		char const *what;
+		bool after_swap, protect;
+	} const uses[] = {
+		{ "a bitmap page after the cache tests it", true, false },
+		{ "a page lent for a screen capture during the picture", false, true },
+		{ "a page lent for a movie after the swap", true, true }
+	};
 	static D3DTexture cached;
+	for (unsigned i = 0; i < sizeof(uses) / sizeof(uses[0]); i++)
+	{
+		begin_picture();
+		cached = *texture;
+		cached.Data = (DWORD)port_video_physical(texels[0]);
+		fill(texels[0], color_of(4));
+		texture_colors();
+		D3DDevice_SetTexture(0, &cached);
+		given_rectangle(0, 0, WHITE);
+		if (uses[i].after_swap)
+			swap_picture();
+		fill(texels[1], CLEARED); /* a different page is free immediately */
+		if (uses[i].protect)
+			XPhysicalProtect(texels[0], SIDE * SIDE * 4, PAGE_READWRITE);
+		else
+			D3DResource_IsBusy(&cached);
+		bool const ready = !port_calls_away;
+		fill(texels[0], color_of(6));
+		if (!uses[i].after_swap)
+		{
+			given_rectangle(1, 0, WHITE);
+			swap_picture();
+			check("the new bitmap at the same address without a lock", front_is(color_of(6), 1));
+		}
+		check(uses[i].what, front_is(color_of(4)) && ready);
+	}
+
 	begin_picture();
-	cached = *texture;
-	cached.Data = (DWORD)port_video_physical(texels[0]);
-	fill(texels[0], color_of(4));
+	cached.Data = (DWORD)port_video_physical(texels[1]);
+	fill(texels[1], color_of(7));
 	texture_colors();
 	D3DDevice_SetTexture(0, &cached);
-	given_rectangle(0, 0, WHITE);
+	begin_rectangle(0, 0, WHITE);
+	/* immediate_primitive_end advances the push pointer without EndPush. */
+	DWORD *end = D3DDevice_MakeSpace();
+	end[0] = D3DPUSH_ENCODE(D3DPUSH_SET_BEGIN_END, 1);
+	end[1] = 0;
+	((struct port_device_words *)PORT_LOAD(void *, D3D__pDevice))->push = PORT_STORE(end + 2);
+	XPhysicalProtect(texels[1], SIDE * SIDE * 4, PAGE_READWRITE);
+	fill(texels[1], CLEARED);
 	swap_picture();
-	fill(texels[1], CLEARED); /* a different page is free immediately */
-	D3DResource_IsBusy(&cached);
-	fill(texels[0], CLEARED);
-	check("a bitmap page after the cache tests it", !port_calls_away && front_is(color_of(4)));
+	check("the last push command reads the bitmap before its page changes hands", front_is(color_of(7)));
 }
 
 static void rewrite_palette(void)
@@ -983,8 +1027,7 @@ static void lost_picture(void)
 		open && !port_calls_away && losses[0] == 1 && port_frames_kept_back() == 1);
 }
 
-/* Overwrites vertices that a queued draw still needs, without waiting for the buffer.
-   The second thread's memory check must catch the overwrite. */
+/* Change the vertices after the draw. The memory check must catch the overwrite. */
 static void broken_picture(void)
 {
 	begin_picture();
@@ -1031,8 +1074,13 @@ int main(int argc, char **argv)
 		target_surfaces[i] = D3DTexture_GetSurfaceLevel2(target_textures[i], 0);
 	}
 	char const *mode = getenv("HALO2_PORT_SECOND_THREAD");
-	bool const queued = port_vulkan_on() && mode && *mode && strcmp(mode, "0");
-	if (paced)
+	bool const requested = port_vulkan_on() && mode && *mode && strcmp(mode, "0");
+	bool const queued = requested && port_second_ready();
+	if (requested && !queued)
+		printf("second thread unavailable\n");
+	if (argc > 1 && requested && !queued)
+		;   /* The extra runs exercise queued calls only. Still check release below. */
+	else if (paced)
 		paced_pictures();
 	else if (argc > 1 && !strcmp(argv[1], "lost"))
 		lost_picture();

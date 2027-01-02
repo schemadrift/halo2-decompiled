@@ -18,7 +18,8 @@
    changes pointer capture. At session end, a separate window thread waits
    for the game thread to ask it to hide the window.
 
-       window_test_system all|no-placement|refused|wine|busy 0|1
+       made_up_system all|no-placement|refused|wine 0|1
+       made_up_system_threads busy 1
 
    all           the regular checks, including both displays, with working
                  calls to read and set the window's placement (how it is
@@ -33,9 +34,9 @@
                  messages on another, for the compiler's race detector
 
    The number is HALO2_PORT_WINDOW_THREAD. With 1 the window has a thread of its
-   own. A late answer fails the timing check. The shutdown checks run after
-   that check. One deliberately blocks the window thread to see how soon the
-   game can quit without an answer.
+   own. A late answer fails the timing check. Except in wine and busy modes,
+   the shutdown checks follow it. With a separate thread one check blocks
+   that thread to see how soon the game can quit without an answer.
 
    test.py runs this program. It prints "PASS <part> <what>" or
    "FAIL <part> <what>". */
@@ -65,6 +66,8 @@ static int made_up_close(void *library);
 #define dlopen made_up_open
 #define dlsym made_up_call
 #define dlclose made_up_close
+static void (*exit_function)(void); /* what the backend leaves for the program's exit */
+#define atexit(function) (exit_function = (function), 0)
 #define _WIN32 1
 #include "window_system_calls.c"
 #include "window_system_input.c"
@@ -98,8 +101,8 @@ static int finished(void)
 /* two more windows: the one that the backend opens beside its own under Wine, and another program's */
 #define THE_FOCUS_KEEPER ((void *)(uintptr_t)0x40)
 #define ANOTHER_PROGRAM ((void *)(uintptr_t)0x50)
-/* two messages of this system's own: the window is shown (wparam 1) or hidden (wparam 0); and a
-   hook of another program's stops the window's thread, until end_checks clears thread_stuck */
+/* SHOWN_OR_HIDDEN reports a show (wparam 1) or hide (wparam 0).
+   STUCK simulates a hook that stops the window thread until end_checks clears thread_stuck. */
 #define SHOWN_OR_HIDDEN 0x18
 #define STUCK 0x7fff
 /* what SetThreadExecutionState is asked for */
@@ -121,7 +124,8 @@ enum { STICKY_KEYS, TOGGLE_KEYS, FILTER_KEYS };
 #define KEY_PREVIOUSLY_DOWN (1u << 30)
 #define KEY_RELEASE_BIT (1u << 31)
 
-static const struct port_system_rect display_place = {0, 0, 1280, 1024}, second_place = {1280, 0, 3840, 1440};
+static const struct port_system_rect display_place = {0, 0, 1280, 1024};
+static struct port_system_rect second_place = {1280, 0, 3840, 1440};
 
 static struct
 {
@@ -143,7 +147,7 @@ static struct
 	/* the displays: the second one is plugged in; the task bars are at the top; what was last
 	   asked of the display's rest */
 	int second, bar_on_top;
-	int framed_large; /* the window got its frame while it covered the display */
+	int framed_large; /* the window got its frame at the first display's size */
 	uint32_t display_kept;
 	/* what a check makes the system refuse: to say a window's placement, and to set one */
 	int no_placement, refuse_placement;
@@ -152,8 +156,10 @@ static struct
 	int left_held, control_held, shifts[2];
 	/* the shortcuts of the keyboard: the flags of the three helps (sticky, toggle and filter
 	   keys), the presses of a shift key in a row, and what the shortcuts opened: the question of
-	   the sticky keys, the start menu */
+	   the sticky keys, the start menu. How often a help was set, and whether the program's exit
+	   comes just before the next time */
 	uint32_t helps[3];
+	int help_sets, exits_at_set;
 	int shift_presses, questions, start_menus;
 	/* the session's end is told and not answered yet; the window was hidden by then */
 	int session_ends, hidden_in_time;
@@ -175,12 +181,14 @@ static struct
 	int motion;
 	int devices_changed;
 	const char *devices;
-	/* the milliseconds that go by at each asking for the time; and the focus is lost as the backend next waits */
+	/* milliseconds per clock reading, and whether the next reading
+	   with a cursor count of zero should take away the focus */
 	uint32_t tick;
 	int leaves_in_wait;
-} made_up = {.tick = 500}; /* half a second, so that nothing that the backend does now and then is put off */
-/* Guards made_up when the checks and the window thread share it. The one exception is
-   session_ends, which the queue's lock guards. Release the lock
+} made_up = {.tick = 500}; /* half a second, enough for the pointer check */
+/* Guards the window, display and input state in made_up that the test,
+   presenting and window threads use concurrently.
+   The queue's lock guards session_ends. Release made_up_lock
    before calling the backend's window procedure because it calls back into this code.
    A check can read the result without the lock once the window thread finishes the
    work in question. Unless it times out, tell waits for the message it sends.
@@ -188,8 +196,8 @@ static struct
    thread to wait for another message. */
 static pthread_mutex_t made_up_lock = PTHREAD_MUTEX_INITIALIZER;
 
-/* two more things of the window's thread, under the queue's lock: it stands in a hook that does
-   not return, and it has asked for a timer, every so many milliseconds */
+/* two more things of the window's thread, under the queue's lock: it stands in a hook until
+   end_checks lets it go, and it has asked for a timer, every so many milliseconds */
 static int thread_stuck;
 static uint32_t timer_asked;
 
@@ -285,6 +293,9 @@ static void *PORT_SYSTEM_CALL my_create(uint32_t extended, const char *class_nam
 	queue.owner = port_host_thread_id();
 	made_up.style = style;
 	made_up.at = made_up.normal = at;
+	/* a window created visible has the focus before the call returns */
+	if (made_up.wine && style & PORT_SYSTEM_VISIBLE)
+		made_up.procedure(THE_WINDOW, PORT_SYSTEM_SET_FOCUS, 0, 0);
 	return THE_WINDOW;
 }
 /* Wine takes WINDOW for the one in front, and tells the game's window what that means for it. */
@@ -538,8 +549,8 @@ static int PORT_SYSTEM_CALL my_metric(int index)
 }
 /* Reads the main display's work area or reads or sets the flags for Sticky Keys,
    Toggle Keys or Filter Keys. Returns 1 on success. Returns 0 for an unknown
-   request, a keyboard setting of the wrong size or a request to save a change
-   in the player's profile. Requests to set flags have odd numbers.
+   request, a keyboard setting of the wrong size or any nonzero update
+   flags when setting a keyboard feature. Requests to set flags have odd numbers.
    Each keyboard setting starts with its size and flags. The flag 0x1 enables the feature,
    0x4 enables its shortcut and 0x8 makes the shortcut ask first.
    Four timing values follow the flags for Filter Keys. */
@@ -555,7 +566,13 @@ static int PORT_SYSTEM_CALL my_parameter(uint32_t what, uint32_t number, void *v
 		return 0;
 	else
 	{
+		if (what & 1 && made_up.exits_at_set)
+		{
+			made_up.exits_at_set = 0;
+			exit_function();
+		}
 		pthread_mutex_lock(&made_up_lock);
+		made_up.help_sets += what & 1;
 		if (what == SET_STICKY_KEYS || what == SET_TOGGLE_KEYS || what == SET_FILTER_KEYS)
 			made_up.helps[help] = words[1];
 		else
@@ -595,7 +612,8 @@ static int16_t PORT_SYSTEM_CALL my_key_now(int key)
 {
 	int held;
 	pthread_mutex_lock(&made_up_lock);
-	held = (key == PORT_SYSTEM_MOUSE_LEFT && made_up.left_held) || (key == CONTROL && made_up.control_held) ||
+	held = (key == PORT_SYSTEM_MOUSE_LEFT && made_up.left_held) ||
+		((key == CONTROL || key == 0xa2 /* left Ctrl */) && made_up.control_held) ||
 		(key == PORT_SYSTEM_LEFT_SHIFT && made_up.shifts[0]) || (key == PORT_SYSTEM_RIGHT_SHIFT && made_up.shifts[1]);
 	pthread_mutex_unlock(&made_up_lock);
 	return held ? (int16_t)0x8000 : 0;
@@ -720,7 +738,7 @@ void port_window_on_key(unsigned key, int down)
 }
 void port_window_on_button(unsigned button, int down) {}
 void port_window_on_message_time(unsigned milliseconds) {}
-static int motion_counted; /* what the mouse turned the view by */
+static int motion_counted; /* horizontal mouse motion reported to the test */
 void port_window_on_motion(int dx, int dy)
 {
 	__atomic_add_fetch(&motion_counted, dx, __ATOMIC_RELAXED);
@@ -820,7 +838,7 @@ void port_window_draw(unsigned char *area, size_t area_pitch, const unsigned cha
 /* ---- the checks ---- */
 
 /* Processes the events of a later frame. If the window has its own thread, this
-   sends it a timer message and waits until it has handled all sent and posted
+   posts a timer message and waits until it has handled all sent and posted
    messages and is waiting for another. */
 static void later(void)
 {
@@ -1024,8 +1042,8 @@ static void shift_checks(void)
    its old size and position. If the player unplugs it, as when undocking a
    laptop, the window keeps its apparent size and moves to the center of the
    remaining work area.
-   Try a window near the middle of the second display and one that extends
-   onto the first. Test each both maximized and at its normal size. */
+   Try a window wholly on the second display and one that extends onto
+   the first. Test each both maximized and at its normal size. */
 static void display_checks(int bar_on_top)
 {
 	const struct port_window_backend *window = &port_window_system_backend;
@@ -1080,6 +1098,34 @@ static void display_checks(int bar_on_top)
 	my_place(THE_WINDOW, NULL, before.left, before.top, before.right - before.left, before.bottom - before.top, 0);
 }
 
+/* A maximized window on a second display that gets smaller during full screen, and is smaller
+   than the main one. Back from there it fills the work area as it is now. */
+static void smaller_display_checks(void)
+{
+	const struct port_system_rect before = made_up.at, usual = second_place;
+	struct port_system_rect work;
+	made_up.second = 1;
+	second_place.right = second_place.left + 1100;
+	second_place.bottom = 900;
+	my_place(THE_WINDOW, NULL, 1400, 100, 500, 400, 0);
+	maximize();
+	port_window_system_backend.fullscreen(1);
+	second_place.right = second_place.left + 800;
+	second_place.bottom = 600;
+	tell(PORT_SYSTEM_DISPLAY_CHANGE, 32, 0);
+	later();
+	port_window_system_backend.fullscreen(0);
+	later();
+	later();
+	work = work_of(1);
+	check("displays", "maximized on a second display that got smaller during full screen: the window fits it again",
+		made_up.style & MAXIMIZED && made_up.at.right == work.right + FRAME && made_up.at.bottom == work.bottom + FRAME);
+	restore();
+	second_place = usual;
+	made_up.second = 0;
+	my_place(THE_WINDOW, NULL, before.left, before.top, before.right - before.left, before.bottom - before.top, 0);
+}
+
 /* the display is kept on for a player at a gamepad, but not for a window put away in the task
    bar */
 static void rest_checks(void)
@@ -1101,6 +1147,31 @@ static double seconds(void)
 	struct timespec now;
 	clock_gettime(CLOCK_MONOTONIC, &now);
 	return (double)now.tv_sec + (double)now.tv_nsec * 1e-9;
+}
+/* The console window is closed: another thread runs the exit functions, and the desktop hands the
+   focus to the game's window meanwhile. */
+static void shortcuts_at_exit_checks(void)
+{
+	static const uint32_t usual[3] = {0x1fe, 0x1e, 0x7e};
+	int sets;
+	memcpy(made_up.helps, usual, sizeof(usual));
+	go(1);
+	check("end", "with the focus the shortcuts are off", memcmp(made_up.helps, usual, sizeof(usual)) != 0);
+	exit_function();
+	check("end", "the program's exit gives the player's shortcuts back", !memcmp(made_up.helps, usual, sizeof(usual)));
+	sets = made_up.help_sets;
+	go(0);
+	go(1);
+	/* set and put back at once would leave them off if the system ends the program in between */
+	check("end", "and the focus that comes back after that leaves them alone",
+		!memcmp(made_up.helps, usual, sizeof(usual)) && made_up.help_sets == sets);
+	go(0);
+	port_system_exiting = 0;
+	made_up.exits_at_set = 1;
+	go(1);
+	check("end", "an exit that comes while the focus turns them off gives them back too",
+		!made_up.exits_at_set && !memcmp(made_up.helps, usual, sizeof(usual)));
+	go(0);
 }
 static void *session_ends(void *unused)
 {
@@ -1136,7 +1207,7 @@ static void end_checks(void)
 	check("end", "the session ends as the game's thread hides the window: that thread is answered before the system is, "
 		"which may end the program with its answer", made_up.hidden_in_time);
 
-	/* the window's thread stands in a hook that does not return */
+	/* Keep the window thread in a hook until the call to hide it returns. */
 	my_post(THE_WINDOW, STUCK, 0, 0);
 	pthread_mutex_lock(&queue.lock);
 	while (!thread_stuck)
@@ -1254,8 +1325,8 @@ static void draw_size_checks(void)
 }
 
 /* Full screen and back, from a window that is not maximized and from one that is. FIRST: where
-   the window opened. ALL: the system says and sets a window's placement; REFUSED: it says it and
-   does not set it. */
+   the window opened. ALL means the system reads and sets a placement.
+   With REFUSED it refuses to set one on the maximized window's return. */
 static void full_screen_checks(const struct port_system_rect *first, int all, int refused)
 {
 	const struct port_window_backend *window = &port_window_system_backend;
@@ -1348,7 +1419,7 @@ static void wine_change(int on, const struct port_system_rect *small)
 }
 
 /* Full screen and back. TURNS counts the extra calls to later before the two that let the pointer be held again.
-   Below 0 the desktop makes the frame without hiding the window. */
+   Below 0, skip the desktop's simulated hide and restore. */
 static void wine_there_and_back(int turns)
 {
 	const struct port_system_rect small = made_up.at;
@@ -1581,7 +1652,6 @@ static void hold_checks(void)
 	later();
 	check("system", "and held in the window's inside once the button is up", is_held());
 
-	/* minimized by its menu */
 	tell(PORT_SYSTEM_MENU_BEGINS, 0, 0);
 	minimize(1);
 	tell(PORT_SYSTEM_MENU_ENDS, 0, 0);
@@ -1619,6 +1689,12 @@ int main(int count, char **words)
 	check("system", "the window has a thread of its own unless the setting says 0", own_threads ==
 		(strcmp(thread_word, "0") != 0) && (queue.owner != port_host_thread_id()) == (strcmp(thread_word, "0") != 0));
 	window->pump();
+	if (made_up.wine)
+	{
+		check("wine", "the window opens with the focus: the pointer is hidden once it is held, so that it is locked",
+			is_held() && made_up.locked);
+		tell(PORT_SYSTEM_KILL_FOCUS, 0, 0);
+	}
 	if (strcmp(mode, "busy") == 0)
 		return busy();
 	first = made_up.at;
@@ -1637,6 +1713,8 @@ int main(int count, char **words)
 	gone_display_checks(&first, all);
 	for (bar_on_top = 0; all && bar_on_top < 2; bar_on_top++)
 		display_checks(bar_on_top);
+	if (all)
+		smaller_display_checks();
 	pointer_checks();
 	wheel_checks();
 	hold_checks();
@@ -1650,6 +1728,7 @@ int main(int count, char **words)
 	check("system", "a thread of the window's own asked for the timer at which it looks after the window",
 		(timer_asked != 0) == (own_threads != 0));
 	check("system", "and the window had nothing to say in the log", notes == 0);
+	shortcuts_at_exit_checks();
 	end_checks();
 	return finished();
 }

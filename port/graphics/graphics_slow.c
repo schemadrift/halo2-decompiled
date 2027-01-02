@@ -13,19 +13,20 @@
    judges the frame and writes the line.
 
    A frame is slow when it takes longer than HALO2_PORT_SLOW_FRAMES says
-   (milliseconds; unset 60, about two of the game's frames; 0: no lines and
-   nothing measured for them) and more than half as long again as the
+   (milliseconds, unset 60, about two of the game's frames, 0 disables
+   these lines) and more than half as long again as the
    frames before it: a computer that is slow all the time would otherwise
    get a line for every frame, and none of them would tell anything.
 
    The lines are held back when many come at once (PORT_SLOW_LINES, one
    more every PORT_SLOW_EVERY seconds): the next one says how many were
-   left out. At the program's end one line sums them all up.
+   left out. If any were slow, one line sums them up at exit.
 
    A picture that takes 45 ms again and again is no slow one beside those
    before it. A rate that stays low has a line of its own, with the time of
    a picture by its parts (the last section). */
 
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -127,7 +128,7 @@ static char const *const port_slow_work[PORT_WORKS] = {
 	"memory or another thread", "its checkpoint", "a level's data", "a map's copy on its way to the disk", "a save", "a file"
 };
 
-/* Divide the game thread's time outside the separately timed steps into
+/* Divide the game thread's time outside the rare steps into
    time waiting for another thread, time working and time without a processor.
    The game waits in busy loops, so subtract both the elapsed time and the
    processor time of those loops first. Where the host has no processor
@@ -162,7 +163,7 @@ static uint64_t port_slow_beside(struct port_slow_frame const *f, int part, uint
 }
 
 /* a frame's time by its causes. On the game thread, the parts timed only when
-   all parts are measured (the vertices, a draw's triangles) count toward its work */
+   all parts are measured (the vertices, a draw's triangles) go into port_slow_rest */
 static void port_slow_split(struct port_slow_frame const *f, uint64_t out[SLOW_CAUSES])
 {
 	struct port_slow_rest const rest = port_slow_rest(f);
@@ -334,26 +335,34 @@ void port_slow_text(char *out, size_t room, struct port_slow_frame const *f)
 
 /* ---- the frames ---- */
 
-static struct
+/* Exit can run on another thread while the game still finishes frames.
+   Keep the totals together and write both kinds of line outside the lock. */
+static pthread_mutex_t port_slow_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct port_slow_run
 {
 	unsigned long frames, slow, left_out;
 	uint64_t usual, longest, slow_ns, causes[SLOW_CAUSES];
 	double lines_left;                   /* fractions accrue between frames */
 	unsigned long second;                /* last update of lines_left, in seconds */
-	int at_exit;
+	int at_exit, done;
 } port_slow;
 
 static void port_slow_at_exit(void)
 {
+	struct port_slow_run run;
 	char text[900];
 	uint64_t ns;
 	int most, any = 0;
-	if (!port_slow.slow)
+	pthread_mutex_lock(&port_slow_lock);
+	run = port_slow;
+	port_slow.done = 1;
+	pthread_mutex_unlock(&port_slow_lock);
+	if (!run.slow)
 		return;
 	text[0] = 0;
 	port_slow_add(text, sizeof(text), "graphics: slow frames in this run: %lu of %lu, the longest %lu ms, %lu ms together",
-		port_slow.slow, port_slow.frames, port_slow_ms(port_slow.longest), port_slow_ms(port_slow.slow_ns));
-	while ((most = port_slow_take_cause(port_slow.causes, &ns)) >= 0)
+		run.slow, run.frames, port_slow_ms(run.longest), port_slow_ms(run.slow_ns));
+	while ((most = port_slow_take_cause(run.causes, &ns)) >= 0)
 		port_slow_add(text, sizeof(text), "%s%lu ms %s", any++ ? ", " : ": ", port_slow_ms(ns), port_slow_short[most]);
 	fprintf(stderr, "%s\n", text);
 }
@@ -361,8 +370,7 @@ static void port_slow_at_exit(void)
 /* Return 1 if the frame exceeds LIMIT and takes more than one and a
    half times the usual time. The first frame sets *usual and returns 0.
    Update *usual after every frame. Count at most twice the previous
-   usual time so one long stop changes the average little, but a lasting
-   slowdown shows up within a few seconds. */
+   usual time so one long stop changes the average little. */
 int port_slow_judge(uint64_t *usual, uint64_t frame_ns, uint64_t limit)
 {
 	int const slow = *usual && frame_ns > limit && frame_ns > *usual + *usual / 2;
@@ -381,13 +389,18 @@ static void port_steady_frame(struct port_slow_frame const *f);
    Keep the pending reason until the next wait for the card. */
 void port_slow_frame(struct port_slow_frame *f)
 {
+	pthread_mutex_lock(&port_slow_lock);
+	if (port_slow.done)
+	{
+		pthread_mutex_unlock(&port_slow_lock);
+		return;
+	}
 	uint64_t const before = port_slow.usual;
 	uint64_t split[SLOW_CAUSES];
-	int i;
+	int i, write_line = 0;
 	port_slow.frames++;
 	if (port_slow_judge(&port_slow.usual, f->frame_ns, port_slow_over()))
 	{
-		char text[1200];
 		if (!port_slow.at_exit)
 		{
 			port_slow.at_exit = 1;
@@ -414,11 +427,17 @@ void port_slow_frame(struct port_slow_frame *f)
 			port_slow.lines_left -= 1;
 			f->left_out = port_slow.left_out;
 			port_slow.left_out = 0;
-			port_slow_format(text, sizeof(text), f, split);
-			fprintf(stderr, "%s\n", text);
+			write_line = 1;
 		}
 		else
 			port_slow.left_out++;
+	}
+	pthread_mutex_unlock(&port_slow_lock);
+	if (write_line)
+	{
+		char text[1200];
+		port_slow_format(text, sizeof(text), f, split);
+		fprintf(stderr, "%s\n", text);
 	}
 	port_steady_frame(f);
 	memset(port_slow_counts, 0, sizeof(port_slow_counts));
@@ -427,8 +446,8 @@ void port_slow_frame(struct port_slow_frame *f)
 
 /* ---- a rate that stays low ----
 
-   The game makes 30 pictures a second (25 at 50 Hz). Between measurements
-   we check the rate every two seconds by adding up frame times.
+   The game aims for 30 pictures a second (25 at 50 Hz). Between measurements
+   we check the rate after accumulating at least two seconds of frame times.
    Below 28 pictures a second at 60 Hz, or proportionally fewer at 50 Hz,
    we time every part of the next PORT_STEADY_MEASURED frames.
    If their rate is low too, we log the average time per frame for the

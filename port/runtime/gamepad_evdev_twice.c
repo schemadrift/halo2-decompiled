@@ -11,6 +11,7 @@
 
 #define _GNU_SOURCE
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "gamepad_evdev.h"
@@ -20,7 +21,7 @@
    it (nanoseconds) */
 #define PORT_EVDEV_COPY_AFTER 150000000ull
 #define PORT_EVDEV_COPY_BEFORE 40000000ull
-/* so long says the link that plays nothing before the gamepad's other link may take over (milliseconds) */
+/* how long the newer link must be quiet before the older one may take over (milliseconds) */
 #define PORT_EVDEV_LINK_QUIET_MS 2000
 /* A program's pad that plays is found to be a copy after so many presses in a row
    that a real pad shares, at distances that differ by no more than the spread
@@ -48,12 +49,12 @@ unsigned port_evdev_down(const struct port_evdev_pad *pad, unsigned short *butto
 }
 
 /* Finds a port for a pad that has none and gives the game the pad's state,
-   after the press that waited, if there is one. The pad stays without a port
-   if none is free. The caller holds the lock.
+   after any buttons saved from the press that waited. The pad stays without
+   a port if no claim succeeds. The caller holds the lock.
 
-   A virtual pad first takes the lowest port whose real pad has sent nothing.
-   That real pad then has no port. The flag "spoke" in port_evdev_last says
-   that a port's real pad has sent something. A real pad that reclaims its
+   A virtual pad first tries the lowest port whose real pad has "spoke"
+   clear in port_evdev_last. That real pad then has no port. A non-sync
+   event outside a gap sets the flag. A real pad that reclaims its
    remembered port keeps the flag. A new claimant that gets a port through
    port_gamepad_claim clears it. */
 static void port_evdev_play(struct port_evdev_pad *pad)
@@ -129,10 +130,17 @@ static void port_evdev_note_match(struct port_evdev_pad *copy, struct port_evdev
 	}
 	if (copy->shares < PORT_EVDEV_COPY_SHARES)
 		return;
+	/* The cable may have taken over since the matching press. */
+	struct port_evdev_pad *link;
+	if (pad->port < 0 && !pad->half && (link = port_evdev_link(&pad->who)) && link->port >= 0)
+		pad = link;
 	copy->shares = 0;
 	copy->port = -1;
 	port_gamepad_disconnect(port);
 	port_gamepad_disconnect(pad->port);
+	/* Leave only one remembered port for a pad that can change links. */
+	if (pad->port >= 0 && pad->port < PORT_EVDEV_PORTS && pad->who.number[strspn(pad->who.number, "0:-")])
+		port_evdev_remember(pad->port, NULL);
 	port_evdev_put(pad, port_gamepad_claim_port(port));
 	if (pad->port >= 0 && pad->port < PORT_EVDEV_PORTS)
 	{
@@ -147,22 +155,28 @@ static void port_evdev_note_match(struct port_evdev_pad *copy, struct port_evdev
 
 /* Return true if this real pad shared the virtual pad's press at WHEN.
    Count the match only if the virtual pad has a port.
-   Use the first matching timestamp in the history. */
+   Prefer the delay nearest the middle of this run, or zero for a new run. */
 static int port_evdev_try_match(struct port_evdev_pad *copy, struct port_evdev_pad *pad, uint64_t when)
 {
-	int i;
-	if (pad->fd < 0 || pad->is_virtual)
+	const long long delay = copy->like == pad && copy->shares ? (copy->least + copy->most) / 2 : 0;
+	long long best = 0;
+	int i, found = 0;
+	if (pad->fd < 0 || pad->is_virtual || port_evdev_lone_half(pad))
 		return 0;
 	for (i = 0; i < PORT_EVDEV_STIRS; i++)
 	{
 		const uint64_t matched = pad->stirred[i];
 		if (port_evdev_times_match(when, matched))
 		{
-			port_evdev_note_match(copy, pad, (long long)(when - matched));
-			return 1;
+			const long long after = (long long)(when - matched);
+			if (!found || llabs(after - delay) < llabs(best - delay))
+				best = after;
+			found = 1;
 		}
 	}
-	return 0;
+	if (found)
+		port_evdev_note_match(copy, pad, best);
+	return found;
 }
 
 /* Checks a report's new presses for signs that a program's pad copies a real
@@ -227,6 +241,10 @@ void port_evdev_look(struct port_evdev_pad *pad)
 			return;
 	if (!pad->pressed)
 	{
+		pad->beside = 0;
+		for (int i = 0; i < PORT_EVDEV_MAX; i++)
+			if (port_evdev_pads[i].fd >= 0 && !port_evdev_pads[i].is_virtual && !port_evdev_lone_half(&port_evdev_pads[i]))
+				pad->beside |= 1u << i;
 		pad->pressed = when;
 		pad->press_buttons = buttons;
 		memcpy(pad->press_analog, analog, sizeof(analog));
@@ -239,9 +257,7 @@ void port_evdev_look(struct port_evdev_pad *pad)
 int port_evdev_settle(void)
 {
 	uint64_t now = port_monotonic_ns();
-	int i, real = 0, waiting_for_match = 0;
-	for (i = 0; i < PORT_EVDEV_MAX; i++)
-		real |= port_evdev_pads[i].fd >= 0 && !port_evdev_pads[i].is_virtual;
+	int i, waiting_for_match = 0;
 	for (i = 0; i < PORT_EVDEV_MAX; i++)
 	{
 		struct port_evdev_pad *pad = &port_evdev_pads[i];
@@ -253,7 +269,7 @@ int port_evdev_settle(void)
 			continue;
 		}
 		pad->shares = 0;
-		pad->apart = real; /* (with none there it may be the copy of one that sleeps) */
+		pad->apart = pad->beside != 0; /* A pad that woke during the wait could still be the original. */
 		if (pad->port < 0)
 			port_evdev_play(pad);
 		pad->pressed = 0;

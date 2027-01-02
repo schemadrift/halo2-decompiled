@@ -1,6 +1,6 @@
 /* The calls by which an app runs the game as a library, libgame.so. Seven
-   are for every system. Android has five more, for the window, the
-   gamepads, their motors, a tap during a film and the phone's turn.
+   are for every system. Android has five more, for the window, gamepads
+   and drags, vibration, a tap during a film and the phone's turn.
    Begin with port_start. docs/app_library.md has more on the seven.
 
    The host owns the process. One game at a time, with a fresh image on
@@ -57,7 +57,8 @@ struct port_progress
 #if defined(__ANDROID__) || defined(PORT_ANDROID_TEST)
 	struct port_pictures pictures;
 	/* 1 while the first player can look around in a level: not in a menu,
-	   a pause, a film or a scene that holds the view. */
+	   a pause, a film or a scene that holds the view. 2 when touch Fire
+	   also fires both weapons then. */
 	int may_look;
 #endif
 };
@@ -135,6 +136,7 @@ struct port_pad_state
 	uint8_t analog[8];
 	int16_t left_x, left_y, right_x, right_y;
 	uint8_t touch;
+	float drag_right, drag_down; /* slot zero, touch only: radians since the previous snapshot, zero for stick aiming */
 };
 struct port_motors { uint16_t left, right; };
 /* port_pad gives the game what the gamepad in a slot holds. port_rumble

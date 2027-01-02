@@ -9,8 +9,9 @@
    room     the memory the queue's lists hold, during and after long draws
    wrap     the queue's draw numbers past 2^32
    half     and past 2^31, where a signed number turns negative
-   sliver   thin triangles' depths and colors lie between their corners'
+   sliver   how far thin triangles' depths and blue values stray outside their corners' ranges
    zcut     the cut at the depth range, a corner behind the eye among them
+   rain     a trail across the eye keeps its width and blends only once
    blue     which product's blue goes to its register's alpha
    range    the depth clip control's three values
    sum      the final combiner's sum of two registers (V1 + R0) past 1
@@ -25,7 +26,7 @@
    counted  with the check on, each triangle counts once if any texture stage
             has a calculated level of detail above 0.25
 
-   Each check prints a line of test.h's; a line "note ..." has the counts. */
+   Each check prints a line of test.h's; some tests also print counts or colors on "note ..." lines. */
 
 #include "test_scenes.h"
 #include "graphics_shader_internal.h"   /* combiner flags */
@@ -409,7 +410,7 @@ static void sliver_part(void)
 			}
 			read_back();
 			port_backend_read_depth_buffer((unsigned char *)words, sizeof(words));
-			/* how far each pixel's color and depth lie outside its corners' */
+			/* how far each pixel's blue and depth lie outside its corners' */
 			for (long i = 0; i < WIDTH * HEIGHT; i++)
 				if (g_pixels[i] >> 24)
 				{
@@ -550,6 +551,60 @@ static void zcut_part(void)
 	}
 }
 
+/* At w = 100 the line from (380.25, -900) to (420.25, 900) reaches x = 580.25.
+   The end at w = 0 has the same position there, given before division as in the game.
+   The strip at y = 160 is the opposite-sign edge in the console test w_zero_len_line_strip. */
+static void rain_part(void)
+{
+	static struct
+	{
+		char const *what;
+		DWORD test;
+		float y, x, w, front_x, front_w, z, front_z;
+		int row, right;
+	} const cases[] = {
+		{ "rain crossing the near plane", D3DZB_USEW, 240.5f, 380.25f, -900, 420.25f, 900, 0, 0, 240, 580 },
+		{ "the trail starts on the eye plane", D3DZB_USEW, 240.5f, 0, 0, 420.25f, 900, 0, 0, 240, 580 },
+		{ "the console's strip goes right in row 159 alone", 0, 160, 220, -8.24472f, 420, 0.980577f, 0, 0, 159, WIDTH },
+		{ "a strip crosses the eye with no depth test", 0, 240.5f, 380.25f, -900, 420.25f, 900, 0, 0, 240, WIDTH },
+		{ "the strip reaches z zero", 1, 240.5f, 380.25f, -900, 420.25f, 900, -500, 400, 240, 580 },
+		{ "the strip reaches the largest z", 1, 240.5f, 380.25f, -900, 420.25f, 900, -400, 500, 240, 580 }
+	};
+	show_vertex_color();
+	D3DDevice_SetDepthClipPlanes(100, DEPTH_STEPS, D3DSDCP_SET_VERTEXPROGRAM_PLANES);
+	float width = 1.0f;
+	D3DDevice_SetRenderState(D3DRS_LINEWIDTH, *(DWORD *)&width);
+	D3DDevice_SetRenderState(D3DRS_ALPHABLENDENABLE, 1);
+	D3DDevice_SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+	D3DDevice_SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+	D3DDevice_SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+	for (auto const &c : cases)
+	{
+		clear_all(0x80000000);
+		depth_states(c.test, D3DCMP_LESSEQUAL, 0, 1);
+		bool const reverse = c.test == 1;
+		D3DDevice_Begin(c.test == D3DZB_USEW ? D3DPT_LINELIST : D3DPT_LINESTRIP);
+		D3DDevice_SetVertexDataColor(TEST_COLOR_INPUT, 0x80ffffff);
+		if (reverse)
+			set_window_vertex(c.front_x, c.y, c.front_z, c.front_w);
+		if (c.w == 0)
+			D3DDevice_SetVertexData4f(D3DVSDE_VERTEX, 56.25f, 0, 0, 0);
+		else
+			set_window_vertex(c.x, c.y, c.z, c.w);
+		if (!reverse)
+			set_window_vertex(c.front_x, c.y, c.front_z, c.front_w);
+		D3DDevice_End();
+		read_back();
+		int wrong = 0;
+		for (int y = 0; y < HEIGHT; y++)
+			for (int x = 0; x < WIDTH; x++)
+				wrong += g_pixels[y * WIDTH + x] != (y == c.row && x >= 420 && x < c.right ? 0x80808080u : 0x80000000u);
+		if (wrong)
+			printf("note %d pixels differ\n", wrong);
+		TEST_CHECK("rain", c.what, !wrong);
+	}
+}
+
 static void range_part(void)
 {
 	static DWORD const values[] = { 1, CLAMP_DEPTH, 0 };
@@ -651,7 +706,7 @@ static void blue_part(void)
 	}
 }
 
-/* the pixel of a final combiner with these flags and inputs, over an R0 of white and a constant of a half */
+/* the final combiner's RGB with these flags and inputs, a white R0 and a constant of 128/255 */
 static DWORD summed(DWORD flags, DWORD abcd)
 {
 	clear_all(0xff000000);
@@ -670,14 +725,14 @@ static DWORD summed(DWORD flags, DWORD abcd)
 
 static void sum_part(void)
 {
-	/* A is the constant (a half). B is V1 + R0. Flag 0x40 inverts V1 from 0 to 1,
+	/* A is the constant (128/255). B is V1 + R0. Flag 0x40 inverts V1 from 0 to 1,
 	   so the sum is 2. Adding flag 0x80 clamps it to 1 before multiplication. */
 	enum { V1_PLUS_R0 = 14 };   /* PORT_REG_V1R0 in graphics_plan.h */
 	DWORD const half_times_sum = combiner_inputs(C0, V1_PLUS_R0);
 	DWORD const open = summed(PORT_FINAL_INVERT_V1, half_times_sum);
 	DWORD const held = summed(PORT_FINAL_INVERT_V1 | PORT_FINAL_CLAMP_SUM, half_times_sum);
 	DWORD const alone = summed(PORT_FINAL_INVERT_V1, combiner_inputs(0, 0, 0, V1_PLUS_R0));
-	/* The inverse of the sum gives zero with or without clamping. */
+	/* With the sum unclamped, its inverse should give a black pixel. */
 	DWORD const inverse = summed(PORT_FINAL_INVERT_V1, combiner_inputs(C0, INVERT_INPUT | V1_PLUS_R0));
 	printf("note a half times the sum: no flag %06lx, flag %06lx; the sum alone %06lx; a half times its inverse %06lx\n",
 		(unsigned long)open, (unsigned long)held, (unsigned long)alone, (unsigned long)inverse);
@@ -719,7 +774,7 @@ static void square_with(DWORD bits, int corners, bool vary_w)
 	D3DDevice_End();
 }
 
-/* Clear the window, draw the square of square_with and return how many of its inner pixels are not the wanted color.
+/* Clear the back buffer, draw the square of square_with and count its inner pixels with the wrong RGB.
    The parameter address is the texture's address mode. */
 static long count_wrong_square_pixels(DWORD bits, int corners, bool vary_w, DWORD address, DWORD wanted)
 {
@@ -753,7 +808,7 @@ static void nowhere_part(void)
 	D3DDevice_SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
 	for (unsigned k = 0; k < sizeof(kinds) / sizeof(kinds[0]); k++)
 	{
-		/* the white border leaves the picture; clamped, the first texel (0) blackens it */
+		/* The white border leaves RGB unchanged. Clamping to the first texel gives black */
 		DWORD const bits = kinds[k].bits;
 		long const wrong_equal_w = count_wrong_square_pixels(bits, ALL_CORNERS, false, D3DTADDRESS_BORDER, 0x204060);
 		long const wrong_varying_w = count_wrong_square_pixels(bits, ALL_CORNERS, true, D3DTADDRESS_BORDER, 0x204060);
@@ -849,7 +904,7 @@ static void fill_busy_texture(D3DTexture *texture, DWORD color)
 	fill(texture, SMALL, [color](int, int) { return color; });
 }
 
-/* Queue twelve full-screen draws that read the bound texture. */
+/* Send twelve full-screen draws that read the bound texture. */
 static void queue_texture_draws(void)
 {
 	for (int i = 0; i < 12; i++)
@@ -1263,7 +1318,7 @@ static void draw_strip(strip_stream *stream, WORD *order, int count, strip_metho
 	read_back();
 }
 
-/* Compare both strip draws with the triangle list and count the visible pixels in that list. */
+/* Compare both strip draws with the triangle list and count the nonblack pixels in that list. */
 static void compare_strip(strip_stream *stream, int run, strip_results *results)
 {
 	static DWORD want[WIDTH * HEIGHT];
@@ -1294,13 +1349,11 @@ static void compare_strip(strip_stream *stream, int run, strip_results *results)
 	results->blank += here == 0;
 }
 
-/* Check that sending the corners one by one gives the triangle list's picture. */
 static void strips_by_corner_match_triangles(strip_results const *results)
 {
 	TEST_CHECK("strips", "strips of quads given corner after corner are their triangles as a list", !results->by_corner_unlike);
 }
 
-/* Check that indexing the vertex stream gives the triangle list's picture. */
 static void indexed_strips_match_triangles(strip_results const *results)
 {
 	TEST_CHECK("strips", "strips of quads through indices are too", !results->indexed_unlike);
@@ -1482,6 +1535,7 @@ int main(int count, char **words)
 		{ "half", wrap_part },
 		{ "sliver", sliver_part },
 		{ "zcut", zcut_part },
+		{ "rain", rain_part },
 		{ "blue", blue_part },
 		{ "range", range_part },
 		{ "sum", sum_part },

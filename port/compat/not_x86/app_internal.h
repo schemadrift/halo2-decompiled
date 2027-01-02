@@ -1,6 +1,6 @@
 /* The host and the game image share one session. The host keeps
    the session alive so it can read the final status and log after
-   unloading the image. */
+   unloading the image. On Android the input lock also guards pending drags and tilt. */
 #ifndef PORT_APP_INTERNAL_H
 #define PORT_APP_INTERNAL_H
 #include "app.h"
@@ -20,15 +20,19 @@ struct port_pad_slot
 	struct port_pad_state state;
 	struct port_motors motors;
 };
+/* A drag waits for a read, then for aim assist. A controller taking over clears both. */
+struct port_drag { float right, down; };
 /* How far the phone was turned since the game's last read of the first
    pad, in radians, and whether the first player can look around.
-   may_look is 1 if the last picture let the player turn the view. Each picture
-   that does so sets played. The app's side clears it and notes the time in
+   may_look is 1 if the last picture let the player turn the view, or 2 when
+   touch Fire fires both weapons. Each picture that lets the player turn the
+   view sets played. The app's side clears it and notes the time in
    played_at (in_play in app.c), since the game's clocks stop in a pause.
    wanted is 1 if the player's settings ask for tilting. */
 struct port_tilt_turn
 {
 	float right, down;
+	struct port_drag pending_drag, read_drag;
 	int may_look, played, wanted;
 	uint64_t played_at;
 };

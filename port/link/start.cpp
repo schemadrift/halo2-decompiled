@@ -5,10 +5,11 @@
    The end. A console restarts when its game ends, so the destructors of the game's
    static objects never run there, and some of them crash: the network observer's
    does once a system link game was joined. A PC's C library runs all that was registered for
-   the end, the latest first. The destructors were registered before main. So main
-   registers port_link_end before anything else, and that ends the process: what the
-   port registers later (the sound's end, the stop of the gamepads' motors) runs
-   before it, and the destructors never do.
+   the end, the latest first. On Linux and Windows, main registers port_link_end
+   after the global destructors are registered and before port_link_begin. What
+   the port registers later (the sound's end, the stop of the gamepads' motors)
+   runs before port_link_end ends the process. The phone app uses the call to
+   mark entry to main instead (port/compat/not_x86/app_image.c).
 
    On Linux time_limit.c has the ways to end a run from outside, and an exit of its
    own that lets one thread alone end the program. thread_start.c lists the threads.
@@ -26,8 +27,8 @@
    Each file slot before those records takes 0x804 bytes for a handle and a
    map header (include/maps/cache_file_record.h). We need the size to locate the
    records but never read the slots.
-   Use the game's table header so a change to its name or layout stops the
-   build. A weak declaration alone could leave the table missing. */
+   Use the game's table header to check the table's name, size and offset
+   of current. A weak declaration alone could leave the table missing. */
 struct s_cache_file
 {
 	unsigned char unread[0x804];
@@ -35,12 +36,20 @@ struct s_cache_file
 #include "cache_file_table.h"
 #include "cache_copy_requests.h"
 extern __typeof__(g_cache_file_table) g_cache_file_table __attribute__((weak));
+/* the game's box that speaks of a dirty or damaged disc, and what is loaded behind it */
+#include "disc_error_overlay.h"
+#include "main_map_resources.h"
+extern __typeof__(g_disc_error_active) g_disc_error_active __attribute__((weak));
+extern __typeof__(g_main_map_state) g_main_map_state __attribute__((weak));
+extern long g_disc_error_image_buffer __attribute__((weak));
+extern void __stdcall disc_error_on_buffer_reclaim(long address, long unused) __attribute__((weak));
 extern "C" int __cdecl port_link_map_given_up(char const *path, int ends) __attribute__((weak));
 extern "C" void __cdecl port_link_maps_watch(void (__cdecl *look)(void)) __attribute__((weak));
+extern "C" int __cdecl port_drive_read_failed(char drive) __attribute__((weak));
 /* the graphics device's: has call called on the game's thread before each picture */
 extern "C" void __cdecl port_graphics_before_picture(void (__cdecl *call)(void)) __attribute__((weak));
 
-/* standstill.c: is told once a second how many pictures the game has finished */
+/* standstill.c: gets the picture count after each pass over the maps */
 #include "shader_pass_parameters.h"
 extern __typeof__(g_render_frame_count) g_render_frame_count __attribute__((weak));
 extern "C" void __cdecl port_link_pictures(unsigned long drawn) __attribute__((weak));
@@ -57,8 +66,8 @@ extern "C" int __cdecl port_link_main(int argc, char **argv) __asm__("main");
 extern "C" int __cdecl port_link_main(int argc, char **argv) __asm__("_main");
 #endif
 
-/* the C library's: on_exit registers a function for the end that is given the
-   status, and _exit ends the process at once, with none of them run */
+/* On Linux and Windows, on_exit registers a function that gets the exit
+   status. _exit ends the process at once, with none of them run. */
 extern "C" int __cdecl on_exit(void (__cdecl *function)(int status, void *data), void *data);
 extern "C" void __cdecl _exit(int status);
 #ifdef __ELF__
@@ -125,7 +134,7 @@ static void port_link_finish()
 
 static int port_link_return()
 {
-	/* Use time_limit.c's exit. Returning would call the C library's own exit. */
+	/* On Linux use time_limit.c's exit. Returning would use libc's. */
 	exit(0);
 	return 0;
 }
@@ -135,11 +144,11 @@ static void port_link_finish() { fflush(0); }
 static int port_link_return() { return 0; }
 #endif
 
-/* The maps that the game gave up. The game's own thread writes this list once a picture (hand_over_maps), and the
-   thread that reports them (look_at_maps) reads the list and none of the game's records, which may be half written then.
-   Neither thread ever waits for the other. A map gets its place when it is given up for the first time and keeps it. Its
-   path is written before given_up_count has the place and never again. From then on only the state changes, and only the
-   thread named beside a state may end it. */
+/* The maps that the game gave up. During play the game's own thread updates the list before each picture
+   (hand_over_maps). The watch (look_at_maps) reads the list and none of the game's records, which may be half written.
+   The game need not wait for the watch. Given room, a map gets its place when it is first given up and keeps it.
+   Its path is written before given_up_count has the place and never again. From then on only the state changes, and
+   only the side named beside a state may end it. */
 enum e_given_up_state
 {
 	_given_up_not_now = 0, /* the game's: the map is not given up, or not any more */
@@ -153,7 +162,7 @@ struct s_given_up_map
 	long state; /* e_given_up_state */
 };
 
-/* Far more than a run gives up: the report itself keeps 8 in mind (data_given_up.c). A map without a place is not reported. */
+/* The report itself keeps 8 in mind (data_given_up.c). A map without a place is not reported. */
 enum { k_given_up_map_count = 64 };
 static s_given_up_map given_up_maps[k_given_up_map_count];
 static long given_up_count;
@@ -195,23 +204,41 @@ static s_given_up_map *given_up_place(char const *path)
 	return map;
 }
 
+/* 1 if the last picture had the box about the disc and no menu behind it. The game opens the menu there after a level that
+   could not be loaded. Where the menu itself could not be loaded as the game started, nothing comes. */
+static long is_box_alone;
+
+/* Takes the box down. The game itself never does, and A or Start on it ends the program: a console can only start again.
+   Its picture is 0 until the game has unpacked it, and after the game took that memory back. */
+static void close_disc_box(void)
+{
+	if (g_disc_error_image_buffer)
+		disc_error_on_buffer_reclaim(g_disc_error_image_buffer, 0);
+	g_disc_error_active = false;
+}
+
 /* The graphics device calls this on the game's thread before each picture (port_graphics_before_picture).
-   First it does what the report asked for: it clears the count of a map that the game is to try again. The game checks
-   which map to request every frame, so it tries that one then. If another map has the record by now, the game does so with
-   nothing to clear. Then it puts the maps that are given up into the list. The game itself stops retrying at the limit in
-   map_location_get and names no file. While no map is given up this only reads the eight records. */
+   First it clears the failure count for each requested retry that still has a record. This lets the game try the
+   map again if it requests it. The box about the disc goes then too, so a retry waits until the menu is behind it. Last it
+   puts the maps that are given up into the list. The game itself stops retrying at the limit in map_location_get and names
+   no file. */
 static void __cdecl hand_over_maps(void)
 {
 	if (!&g_cache_file_table)
 		return;
+	bool const is_box_up = &g_disc_error_active && &g_main_map_state && g_disc_error_active;
+	bool const is_alone = is_box_up && g_main_map_state != _main_map_caches_active;
+	write_shared(&is_box_alone, is_alone);
 	long const count = read_shared(&given_up_count);
 	for (long i = 0; i < count; i++)
 	{
-		if (read_shared(&given_up_maps[i].state) != _given_up_try_again)
+		if (is_alone || read_shared(&given_up_maps[i].state) != _given_up_try_again)
 			continue;
 		for (int k = 0; k < k_cache_copy_failure_record_count; k++)
 			if (is_same_map(given_up_maps[i].path, g_cache_file_table.failures[k].path))
 				g_cache_file_table.failures[k].failure_count = 0;
+		if (is_box_up)
+			close_disc_box();
 		write_shared(&given_up_maps[i].state, _given_up_not_now);
 	}
 	for (int i = 0; i < k_cache_copy_failure_record_count; i++)
@@ -224,18 +251,25 @@ static void __cdecl hand_over_maps(void)
 	}
 }
 
-/* Report each map the game gave up copying, by the list of its last picture. Pass ends through so the report can
-   distinguish shutdown. The report reads the file and can take seconds. Where its answer is that the game should try
-   again, the game's thread hears of it with its next picture, and the map is not reported again before that. */
+/* Check the states in the shared list, passing ends through so the report can distinguish shutdown.
+   Checking a file can take seconds. A retry request stays in the list until the game's thread takes it,
+   and the map is not reported again before that.
+   While nothing is behind the box, no map is looked at once a read of the drive has failed: the game loads neither its menu
+   nor its fonts again, so no line may say that it goes on. The player has to start it anew. */
 static void look_at_maps(int ends)
 {
 	if (!port_link_map_given_up)
 		return;
 	long const count = read_shared(&given_up_count);
 	for (long i = 0; i < count; i++)
-		if (read_shared(&given_up_maps[i].state) == _given_up_now &&
-			port_link_map_given_up(given_up_maps[i].path, ends))
+	{
+		long const state = read_shared(&given_up_maps[i].state);
+		char const drive = given_up_maps[i].path[0] == 't' ? 't' : 'd';
+		if ((state == _given_up_now || (ends && state == _given_up_try_again)) &&
+			(ends || !read_shared(&is_box_alone) || !port_drive_read_failed || !port_drive_read_failed(drive)) &&
+			port_link_map_given_up(given_up_maps[i].path, ends) && !ends)
 			write_shared(&given_up_maps[i].state, _given_up_try_again);
+	}
 }
 
 /* Check for maps the game gives up copying and pass the renderer's frame counter
@@ -251,9 +285,9 @@ static void __cdecl look_while_it_runs(void)
 static unsigned long game_thread; /* the thread that runs main, which is the game's own */
 
 /* Ends the process with STATUS, or on Linux by the signal that asked for the end. It runs after what the port
-   registered and before the game's destructors, which never run (the head of this file). First it reports the maps
-   that the game gave up: if the game's own thread ends the run, all of them, else those of its last picture, since the
-   game may still be running then. On ELF builds it also reports the SSE fix-up's counts if available. It flushes the
+   registered later and before the global destructors, which never run (the head of this file). It checks the
+   shared list for maps the game gave up, refreshing it first only if it can tell this is the game's own thread.
+   On ELF builds it also reports the SSE fix-up's counts if available. It flushes the
    streams and does not return. */
 static void __cdecl port_link_end(int status, void *data)
 {

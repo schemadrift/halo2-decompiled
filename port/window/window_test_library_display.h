@@ -74,6 +74,28 @@ static void part_unplugged(void)
 	check("unplugged", "and so on X11, which puts it back itself", back_from_full("x11", 2, 1) == 0);
 }
 
+/* The desktop's own key or menu made the window full screen, so nothing was noted as it began. */
+static void part_unplugged_desktop(void)
+{
+	int shown;
+	driver_name = "wayland";
+	library.displays = 2;
+	present();
+	library.flags |= FLAG_FULL;
+	shown = library.shown;
+	queue_event(DISPLAY_EVENT)[EVENT_SUBTYPE] = DISPLAY_DISCONNECTED;
+	library.displays = 1;
+	frames(1);
+	tap(KEY_F11);
+	frames(3);
+	check("unplugged", "Wayland, full screen by the desktop's own key and the display unplugged: F11 shows the window "
+		"anew, once", library.shown == shown + 1 && library.hidden == library.shown);
+	library.flags |= FLAG_FULL;
+	tap(KEY_F11);
+	frames(3);
+	check("unplugged", "and the next way back leaves it alone", library.shown == shown + 1);
+}
+
 /* Check that one press of F11 is enough after the desktop's own key or menu
    switched the window to full screen or back. This is for Wayland, where SDL
    hears of such a switch. On X11 it does not. */
@@ -206,8 +228,8 @@ static void part_minimized_rest_asked(void)
 	check("rest", "a player who lets the screen saver come keeps it", library.saver);
 }
 
-/* Checks that a restored window follows a change in frame size made while
-   it was minimized. Windows can report a size of zero for a minimized window. */
+/* Simulate a minimized window by giving it zero size. Check that it follows
+   the smaller frame size, restoring the old window size first if still zero. */
 static void part_size_while_minimized(void)
 {
 	static unsigned char large[2 * WIDTH * 2 * HEIGHT * 4];
@@ -328,7 +350,7 @@ static void wayland_desktop(void)
 
 /* Checks which video drivers the window tries on a Wayland desktop, optionally
    with an environment setting. Each pair of brackets holds the driver hint for
-   one attempt. Empty brackets leave the choice to the library. */
+   one attempt. Empty brackets mean no hint, even if SDL_VIDEODRIVER is set. */
 static void wayland(const char *name, const char *value, const char *failing_driver,
 	const char *expected_attempts, const char *what)
 {
@@ -363,7 +385,7 @@ static void part_wayland_no_opengl_no_x(void)
 	wayland_desktop();
 	library.failing_driver = "x11";
 	check("wayland", "without OpenGL and without an X server there is no window, and the game goes on", !present() &&
-		said("no window (no display") == 1);
+		said("no window (no display") == 1 && no_promise_to_continue());
 	check("wayland", "one line names both, and none a window of the X server's", said("OpenGL is not here") == 1 &&
 		said("no window of an X server opens (the made-up library's reason)") == 1 && said("X server's instead") == 0);
 }
@@ -374,7 +396,7 @@ static void part_wayland_no_opengl_asked(void)
 	setenv("SDL_VIDEODRIVER", "wayland", 1);
 	check("wayland", "without OpenGL, and with a player's own SDL_VIDEODRIVER for Wayland: no window, and the line names both",
 		!present() && said("OpenGL is not here") == 1 && said("SDL_VIDEODRIVER asks for Wayland") == 1 &&
-		said("X server's instead") == 0);
+		said("X server's instead") == 0 && no_promise_to_continue());
 }
 static void part_wayland_other(void)
 {
@@ -391,7 +413,7 @@ static void part_no_wayland(void)
 	check("wayland", "on another desktop nothing is asked for", present() && strcmp(library.drivers, "[]") == 0);
 }
 
-/* Check that the renderer waits and the window reports the expected rate
+/* Check that the refresh wait is on and the window reports the expected rate
    in its status and opening line. An unknown rate has no number in the log. */
 static void refresh(int rate, int expected_rate, const char *words, const char *what)
 {
@@ -422,8 +444,7 @@ static void part_refresh_unknown(void)
 }
 
 /* Give the window the focus (1) or take it away (0) under this driver, and
-   present a frame. Return whether the renderer then waits for the display's
-   refresh. */
+   present a frame. Return the renderer's refresh wait setting. */
 static int waits_with_focus(const char *driver, int focus)
 {
 	driver_name = driver;
@@ -505,7 +526,8 @@ static void unseen(const char *driver, const char *setting, int expected_reports
 		unlink(name);
 		unsetenv("HALO2_PORT_WINDOW_STATE_FILE");
 		check("unseen", what, shown && times_told == expected_reports &&
-			(!expected_reports || (strstr(told, "no display: ") == told && strstr(told, driver))) &&
+			(!expected_reports || (strstr(told, "no display: ") == told && strstr(told, driver) &&
+				no_promise_to_continue())) &&
 			got > 0 && strstr(state, expected_reports ? "none: no display: " : "open: ") == state);
 	}
 }
@@ -530,5 +552,5 @@ static void part_unseen_none(void)
 	library.loader_says = "libSDL2-2.0.so.0: cannot open shared object file: No such file or directory";
 	present();
 	check("unseen", "no window at all: the player is told the reason", times_told == 1 &&
-		strcmp(told, "the window library libSDL2-2.0.so.0 is not there") == 0);
+		strcmp(told, "the window library libSDL2-2.0.so.0 is not there") == 0 && no_promise_to_continue());
 }

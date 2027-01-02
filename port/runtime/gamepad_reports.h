@@ -1,6 +1,6 @@
 /* port/runtime/gamepad_reports.h defines what the Windows gamepad report
    readers share. Start with port_report_kind for the operations each kind
-   of pad supplies and port_report_pad for the state of one device.
+   of pad supplies. Each port_report_pad reads one path of a port_report_player.
    The lock declarations below the pad table give the locking order.
 
    gamepad_reports.c finds pads, reads their reports and assigns ports.
@@ -15,7 +15,7 @@
 #include "runtime.h"
 #include "host_windows.h"
 
-#define PORT_REPORT_MOST 2048 /* no report of these pads is longer */
+#define PORT_REPORT_MOST 2048 /* largest report the reader or sender accepts, in bytes */
 
 /* a pad's state in the game's terms */
 struct port_report_state
@@ -47,11 +47,11 @@ struct port_switch_pad
 	int step, tries;   /* the step, and how often it or the lamp report was tried */
 	long long sent_at;
 	int answered;      /* 1 more than the last step that was answered */
-	int told_silent;   /* the player has read that it does not answer */
+	int told_silent;   /* the log has warned that the pad does not answer */
 	int speaks;        /* the pad reports by itself */
 	int full;          /* and did so in full before it was asked to */
 	int sits;          /* what sits in this side of the charging grip: 1 a left half, 2 a right one */
-	int lamps, lamps_shown; /* the port its lamps were set for, from 1 on, and the one it has answered for */
+	int lamps, lamps_shown; /* requested player number, from 1, and its value at the last lamp reply */
 	unsigned char turn; /* its reports are numbered */
 	unsigned char measures[2][22], measured[2]; /* what it told of its sticks: the maker's and the player's */
 	int ends[4][3];    /* and from that each axis's least, middle and most */
@@ -83,8 +83,8 @@ struct port_report_kind
 	   NOW is the steady clock in milliseconds. Return the length in bytes,
 	   0 to wait, or -1 to let the caller send motor reports. */
 	long (*begin)(struct port_report_pad *pad, int port, long long now, unsigned char *report);
-	/* Build a report in the zeroed buffer REPORT to leave the pad as it
-	   was found for other programs. Return its length in bytes or 0 if
+	/* Build a report in the zeroed buffer REPORT to restore the pad's
+	   report format if needed. Return its length in bytes or 0 if
 	   there is nothing to send. The callback itself may be NULL. */
 	unsigned long (*leave)(struct port_report_pad *pad, unsigned char *report);
 	/* NULL for a whole pad. For a Joy-Con, identify the side from the
@@ -107,29 +107,40 @@ struct port_report_overlapped
 	void *event;
 };
 
+/* All paths of one pad share this record. The turn lock protects it.
+   Changes visible to the search also take the table lock. */
+struct port_report_player
+{
+	unsigned long model;
+	uint64_t number; /* Bluetooth address, or 0 for a pad known only by its path */
+	struct port_report_pad *link[2]; /* the open paths that have reported, Bluetooth and cable */
+	struct port_report_pad *active;  /* which one plays, or NULL */
+	int port; /* the player's current or last port, including one held by the copy */
+	int copy; /* the Xbox copy took over */
+	int apart; /* the pad made a press the library's pads did not share */
+	long long gone; /* when the last link left the port */
+	struct port_report_state last; /* last state given to the game */
+};
+
 struct port_report_pad
 {
 	const struct port_report_kind *kind;
 	int open;      /* a thread reads it, */
 	long long opened; /* since then, */
 	unsigned arrival; /* its place in the order in which the paths were found */
-	uint64_t number; /* the pad's Bluetooth address, or 0 if it does not tell (port_report_number) */
+	uint64_t number; /* what this path reports at startup (port_report_number) */
+	struct port_report_player *player;
 	long long reported; /* when its last state came */
 	int spoke;     /* and has had a state from it, or heard that no pad is there */
-	int in_line;   /* it could play, but one that came with it goes first */
-	int port;      /* the backend's port, or -1 */
-	int last_port; /* the port it had last, or -1 */
+	int in_line;   /* waiting for an earlier entry or for halves to report */
 	int swap_xy;
 	int told_out;  /* it was said why it does not play */
-	long long gone; /* when it left its port */
-	/* The reader compares presses with the library's pads to detect a
-	   duplicate. The search also clears apart when the device path changes. */
-	int apart;         /* this pad has made a press the library's pads did not share */
+	/* Each reader compares its own presses with the library's pads. */
 	int shared;        /* consecutive presses matching the same library pad */
 	int pushed;        /* matching presses with a stick pushed */
 	int least, most;   /* smallest and largest delays in this run of matches */
 	int distance;      /* library press time minus this pad's press time, in ms */
-	int push;          /* a stick is pushed on the current press */
+	int push;          /* a stick was pushed at the last check for a match */
 	int like;          /* number of the matching library pad, or -1 */
 	int like_before;   /* library pad that matched the first press of the run */
 	unsigned presses;  /* press count for this place in the table */
@@ -138,7 +149,7 @@ struct port_report_pad
 	struct port_report_state press; /* the state at that press */
 	struct port_report_state compared; /* the last state that port_report_compare was given */
 	int by_press;      /* that press is what brings the pad into a port */
-	unsigned down;     /* the buttons of the last report */
+	unsigned down;     /* buttons in the last state compared, cleared on leaving */
 	unsigned long model;
 	void *file;
 	void *preparsed_data; /* Windows' description of the controls in this pad's reports */
@@ -146,8 +157,7 @@ struct port_report_pad
 	/* The turn lock covers a report and the check for silence. */
 	unsigned heard;          /* start of the silence timer in milliseconds, 0 for short reports */
 	int silent;              /* waiting for a report or a restart */
-	struct port_report_state last;
-	/* a half's: which one it is, once a report of it was read, its other half,
+	/* a half's: which one it is, once its first state was read, its other half,
 	   and its own share of the state (gamepad_reports_halves.c) */
 	enum port_report_half half;
 	struct port_report_pad *other_half;
@@ -160,7 +170,7 @@ struct port_report_pad
 	unsigned sent;            /* the speeds last sent */
 	long long sent_at;
 	int stops;                /* a stop is to be sent so many times more */
-	int ended;                /* it has had its last report: the program ends, or the pad is gone */
+	int ended;                /* normal sending has ended for this pad */
 	long long looked_at;      /* last check for silence */
 	int waits;                /* the pad has not taken the last report yet, */
 	int waits_motors;         /* one for its motors, */
@@ -169,12 +179,13 @@ struct port_report_pad
 	struct port_report_overlapped pending_write;
 	unsigned char report[PORT_REPORT_MOST]; /* the report, which has to stay until then */
 	int refused;              /* consecutive motor report failures, or the limit if the pad does not open */
+	int stop_tries;           /* attempts to stop the last running speeds */
 	unsigned char turn;       /* a PlayStation 5 pad without a cable wants its reports numbered */
 	struct port_switch_pad begun; /* the start-up of one of Nintendo's */
-	char name[PORT_HOST_PAD_NAME]; /* kept when it goes: the same path again is the same pad in the same socket */
+	char name[PORT_HOST_PAD_NAME]; /* path kept for a returning pad's port and partner */
 };
 
-#define PORT_REPORT_REFUSED_MOST 3 /* after this many consecutive motor report failures the writes rest */
+#define PORT_REPORT_REFUSED_MOST 3 /* failures before resting, with a fresh allowance to stop running motors */
 
 extern const struct port_report_kind port_playstation_kind;
 extern const struct port_report_kind port_switch_kind;
@@ -200,7 +211,7 @@ void port_report_places(const struct port_report_pad *pad, unsigned places, unsi
 
 /* Ask hid.dll for one usage value or the list of pressed button numbers.
    Both calls pass pad->length bytes and return 1 on success.
-   *COUNT gives the capacity of PRESSED on entry and the number filled on return. */
+   *COUNT gives the capacity of PRESSED on entry and the number filled on success. */
 int port_report_value(const struct port_report_pad *pad, const void *report, unsigned short use, unsigned long *value);
 int port_report_buttons(const struct port_report_pad *pad, const void *report, unsigned short *pressed,
 	unsigned long *count);
@@ -209,7 +220,7 @@ int port_report_buttons(const struct port_report_pad *pad, const void *report, u
 
 #define PORT_REPORT_PADS 8 /* four that play, each in two halves */
 extern struct port_report_pad port_report_pads[PORT_REPORT_PADS]; /* (one with no name yet was never used) */
-extern int port_report_beside; /* a gamepad of the library plays */
+extern int port_report_beside; /* a library pad had a port at the last update */
 
 /* The locks, in the order in which they are taken: */
 /* One sender at a time. Emergency shutdown can send without the lock after a short wait. */
@@ -244,24 +255,25 @@ extern struct port_report_calls
 } port_report_calls;
 
 /* gamepad_reports.c */
+/* The port this path plays in, or -1. The caller holds the turn lock. */
+int port_report_port(const struct port_report_pad *pad);
 /* Open an existing pad for shared access, to read (PORT_ACCESS_READ) or to
    write (PORT_ACCESS_WRITE). Each byte of its name gives one wide character.
-   Returns NULL where another program keeps the pad for itself. */
+   Returns NULL if the open fails. */
 void *port_report_open_file(const char *name, unsigned long access, unsigned long flags);
 /* Return 1 if a pad that sends steady reports has fallen silent.
    It may be out of reach, have an empty battery or lack a half in the grip.
    Windows can take a long time to report this, so the game would keep
-   using the last state. A silent pad leaves its port and receives no
-   new reports. When it supplies a state again, it can try to reclaim
-   its port. The caller holds the sending and turn locks. */
+   using the last state. On timeout the pad leaves its port. The sender
+   skips normal writes while it is silent. A new state can reclaim its
+   port. The caller holds the sending and turn locks. */
 int port_report_is_silent(struct port_report_pad *pad, long long now);
 /* Return 1 if the pad is open, still within its startup time limit
    and has supplied neither a game state nor a report that its wireless
    adapter has no pad. The caller holds the turn and table locks. */
 int port_report_begins(const struct port_report_pad *pad);
 
-/* gamepad_reports_send.c: the pad was pulled out or switched off: it is sent
-   nothing more */
+/* gamepad_reports_send.c: stop sending and close the writer after a read fails */
 void port_report_send_no_more(struct port_report_pad *pad);
 
 /* gamepad_reports_twice.c. Whether a gamepad of the library shares this pad's
@@ -269,18 +281,16 @@ void port_report_send_no_more(struct port_report_pad *pad);
    thread that reads the pad calls it, and so does the sender for a press whose
    time is up (port_report_judge_press) */
 int port_report_compare(struct port_report_pad *pad, const struct port_report_state *state);
-/* The pad releases any port it has so the matching library pad can try to take it. */
+/* Let the matching library pad play at the player's port. */
 void port_report_give_way(struct port_report_pad *pad);
 /* Whether a press has waited long enough for the sender to end the comparison. A pad that goes on reporting can be
    judged sooner, by its first state report at least PORT_REPORT_AFTER_MS after the press (port_report_compare).
-   On a busy PC that report comes late, and so does the library's side of the press. This wait is longer, so that the
-   sender does not judge before both are there. */
+   The extra wait gives the library more time to report the press on a busy PC. */
 int port_report_press_is_due(const struct port_report_pad *pad);
-/* Ends the comparison of a press whose time is up and hands the pad's last state on to the game. The sender calls it, since a
-   pad that reports only changes says nothing more once the button is up. The turn lock held (gamepad_reports.c) */
+/* If the comparison is due, finish it and try to publish the last state. The sender calls this
+   since a pad that reports only changes may say nothing more. The turn lock held (gamepad_reports.c) */
 void port_report_judge_press(struct port_report_pad *pad);
-/* Clear the press under comparison, the last button state and the run
-   of matching presses. Keep the total press count for this table slot. */
+/* Cancel pending comparisons and claims. Keep the last button state. */
 void port_report_forget_presses(struct port_report_pad *pad);
 
 /* gamepad_reports_halves.c: the record that has a pad's port */
@@ -295,8 +305,7 @@ struct port_report_pad *port_report_join(struct port_report_pad *pad, struct por
    partner. Call this when a table entry changes hands or a half takes
    a new partner. The caller holds the table lock. */
 void port_report_forget_half(struct port_report_pad *pad);
-/* Tell the player a half is waiting. If another pair's half is waiting
-   too, explain how to pair them. */
-void port_report_tell_half(const struct port_report_pad *pad, int other_pair_waiting);
+/* Split a pair and tell the player how the remaining half can play. Both locks held. */
+void port_report_part(struct port_report_pad *pad);
 
 #endif

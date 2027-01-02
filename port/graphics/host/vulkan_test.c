@@ -102,8 +102,8 @@ static void PORT_VKAPI test_device_memory(VkPhysicalDevice physical, VkPhysicalD
 }
 
 /* Open the device for a request as the port makes it, or refuse. It asks for one queue at priority 1: at the start from the last
-   family, which can compute, with exact queries and the anisotropic filter and without depth clamp, and as it probes a lost
-   card from the first family with no features. */
+   family that fits, which can compute, with exact queries and the anisotropic filter and without depth clamp, and as it
+   probes a lost card from the first family with no features. */
 static VkResult PORT_VKAPI test_open_device(VkPhysicalDevice physical, VkDeviceCreateInfo const *info,
 	void const *allocator, VkDevice *device)
 {
@@ -381,6 +381,7 @@ static void test_differences(void)
 	/* The eighth difference gets a line and the ninth does not. The runner expects exactly one. */
 	port_target_counts.depth_different = 7;
 	port_vk_compared_tell(&image, &found);
+	found.first.column = 3;  /* A report of the ninth cannot stand in for the eighth. */
 	port_vk_compared_tell(&image, &found);
 }
 
@@ -548,6 +549,12 @@ static void test_sampling(void)
 	port_vk_light = 1;
 	test_check("a stage that the lighter way reads by hand takes one read, where the exact way takes four", good &&
 		PORT_FIXED_SPREAD_OF(port_vk_fixed_of(&sampler, 1, 0, 0, NULL, 1)) == 1);
+	sampler.format = PORT_SHADOW_FORMAT;
+	sampler.mag_filter = sampler.min_filter = sampler.mip_filter = D3DTEXF_LINEAR;
+	port_vk_sampler_state_of(&sampler, PORT_MODE_VOLUME, &state);
+	test_check("shadow comparisons leave all three sampler filters at nearest",
+		state.magnified == VK_FILTER_NEAREST && state.minified == VK_FILTER_NEAREST &&
+		state.between == VK_SAMPLER_MIPMAP_MODE_NEAREST);
 	port_vk_light = 0;
 }
 
@@ -1113,6 +1120,83 @@ static void test_image_in_use(void)
 	wait_result = VK_SUCCESS;
 }
 
+static void test_pair_shapes(void)
+{
+	DWORD const volume = (0x28 << 8) | (1 << 16) | (3 << 4) | (1 << 28);
+	struct D3DBaseTexture header = { .Data = PORT_PHYSICAL_START };
+	struct port_level_pass const pass = { 0 };
+	struct port_vk_shape_record record;
+	struct port_vulkan_texture texture;
+	struct port_sampler s;
+	BYTE const pair[] = { 0, 0, 0xfe, 0xc0 };
+	BYTE bytes[4];
+	float by[4];
+	port_graphics.textures[0] = &header;
+	D3D__TextureState[0][D3DTSS_COLORSIGN] = 12u << 28;
+	for (int linear = 0; linear <= 1; linear++)
+	{
+		header.Format = linear ? (0x17 << 8) | (1 << 16) | (2 << 4) : volume;
+		port_sampler_setup(0, &s, PORT_IMAGE_VOLUME);
+		s.bits = linear ? pair + 2 : pair;
+		port_vk_texture_init_from_sampler(&texture, &s, port_vk_texel_encoding(&s, by), by);
+		test_check(linear ? "signed linear pair in a volume" : "signed swizzled pair in a volume",
+			s.on && s.volume && s.depth == (linear ? 1 : 2) && texture.texel_bytes == PORT_VK_BYTE_TEXEL &&
+			port_vk_texels_rounded(&s, 0, !linear, bytes) &&
+			!memcmp(bytes, (BYTE[]){254, 64, 126, 192}, 4) && texture.biased == 12);
+	}
+	header.Format = (0x28 << 8) | (1 << 16) | (2 << 4) | PORT_FORMAT_CUBEMAP;
+	port_graphics.has_pixel_shader_program = 1;
+	port_graphics.pixel_shader_program.PSTextureModes = PORT_MODE_CUBE;
+	D3D__TextureState[0][D3DTSS_ADDRESSU] = D3DTADDRESS_BORDER;
+	D3D__TextureState[0][D3DTSS_MAGFILTER] = D3DTEXF_LINEAR;
+	port_vk_float_linear = 1;
+	test_check("a filterable cube gets a pipeline", port_vk_pass_record(&pass, &record) && record.shape.reads == 1);
+	port_vk_float_linear = 0;
+	test_check("a cube needing software takes no pipeline slot", !port_vk_pass_record(&pass, &record));
+	port_graphics.pixel_shader_program.PSTextureModes = PORT_MODE_FLAT;
+	test_check("a flat float texture can filter by hand", port_vk_pass_record(&pass, &record) &&
+		(record.shape.fixed[0] & PORT_FIXED_SET));
+	header.Format = volume;
+	port_graphics.pixel_shader_program.PSTextureModes = PORT_MODE_VOLUME;
+	test_check("a volume rounded to bytes keeps its pipeline", port_vk_pass_record(&pass, &record) &&
+		record.shape.reads == 1 && !(record.shape.fixed[0] & PORT_FIXED_SET));
+	port_graphics.has_pixel_shader_program = port_graphics.pixel_shader_program.PSTextureModes = 0;
+	port_graphics.textures[0] = NULL;
+	memset(D3D__TextureState[0], 0, sizeof(D3D__TextureState[0]));
+}
+
+/* Staging may still supply floats after the first choice of bytes. */
+static void test_pair_filtering(void)
+{
+	static struct
+	{
+		char const *what;
+		DWORD format, mag, min, mip, address;
+		DWORD can_filter, bytes, by_hand_if_floats;
+	} const cases[] = {
+		{ "the card can filter pairs as floats", 0x28, 2, 2, 2, D3DTADDRESS_WRAP, 1, 16, 0 },
+		{ "point reads keep floats", 0x17, 1, 1, 0, D3DTADDRESS_CLAMP, 0, 16, 0 },
+		{ "magnifying pairs in rows", 0x17, 2, 1, 0, D3DTADDRESS_CLAMP, 0, 4, 1 },
+		{ "minifying swizzled pairs", 0x28, 1, 2, 0, D3DTADDRESS_WRAP, 0, 4, 1 },
+		{ "filtering between levels alone", 0x28, 1, 1, 2, D3DTADDRESS_WRAP, 0, 4, 1 },
+		{ "a border keeps its own color", 0x28, 2, 2, 0, D3DTADDRESS_BORDER, 0, 16, 1 }
+	};
+	int const linear = port_vk_float_linear;
+	for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); i++)
+	{
+		struct port_sampler s = { .format = cases[i].format, .kind = PORT_TEXEL_PAIR + 12,
+			.mag_filter = cases[i].mag, .min_filter = cases[i].min, .mip_filter = cases[i].mip,
+			.address_u = cases[i].address };
+		float by[4];
+		port_vk_float_linear = cases[i].can_filter;
+		test_check(cases[i].what, port_vk_texel_encoding(&s, by) == cases[i].bytes &&
+			(cases[i].bytes != 4 || port_vk_byte_signs(&s) == 12) &&
+			port_vk_light_by_hand(&s, 0, 1, 0) == cases[i].by_hand_if_floats);
+	}
+	test_pair_shapes();
+	port_vk_float_linear = linear;
+}
+
 /* Check both paths at the boundary of the table of formats that failed byte encoding. */
 static void test_texel_encoding(void)
 {
@@ -1132,6 +1216,7 @@ static void test_texel_encoding(void)
 	port_vk_bytes_refused[s.format] = 1;
 	test_check("a refused format needs floats on the exact path", port_vk_texel_encoding(&s, by) == 16);
 	port_vk_light = 1;
+	test_pair_filtering();
 	test_check("the lighter path rounds a refused format", port_vk_texel_encoding(&s, by) == 4);
 	port_vk_bytes_refused[s.format] = 0;
 	s.format = sizeof(port_vk_bytes_refused);
@@ -1141,7 +1226,7 @@ static void test_texel_encoding(void)
 	port_vk_texture_bytes_mode = mode;
 }
 
-/* Reuse a view only for the target's layout. A mip read also needs the next level.
+/* Reuse a view only for the target's layout. A swizzled mip read needs a target for each level.
    In the calls, 7 to 11 are draw numbers and 16 is the address of the target that the draw draws into. */
 static void test_target_reads(void)
 {
@@ -1361,7 +1446,7 @@ static void test_worker_ends_beside_the_game(void)
 	port_vk_level_seconds = -1.0;
 }
 
-/* After a film the menus' shapes are made beside the game, by all threads and only until the time limit. */
+/* After a film all workers can make menu shapes beside the game. Only the extra workers leave when that time ends. */
 static void test_level_after_a_film(void)
 {
 	DWORD *scenario = port_video_alloc(PORT_VIDEO_PAGE, PORT_VIDEO_PAGE);
@@ -1435,7 +1520,7 @@ static VkResult PORT_VKAPI test_make_pass(VkDevice device, VkRenderPassCreateInf
 	return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 }
 
-/* Only optimal tiling with the sampled-image bit permits a texture read. */
+/* The backend checks the sampled-image bit for optimal tiling even when linear tiling has it. */
 static void PORT_VKAPI test_format(VkPhysicalDevice device, uint32_t format, VkFormatProperties *properties)
 {
 	properties->linearTilingFeatures = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
